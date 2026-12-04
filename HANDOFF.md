@@ -1,6 +1,6 @@
 # HANDOFF — dsh-zcode-memory
 
-> 交接文档。最后更新：2026-12-05（第四轮：主动记忆 autoRemember + 查看器/工作区补齐）。状态：读取/写入主通路达到 ZCode 水平；v0.4.1 已装 headless / dsh-tui，desktop 手动接入待重启。
+> 交接文档。最后更新：2026-12-05（第五轮：后台自动抽取 + context 行修复 + 原生对齐）。状态：**v0.5.0 已实现并通过真实 headless 闭环**；headless / dsh-tui 走 symlink 即时生效，desktop 需重启加载。**剩余工作只有 desktop 实机验收、可选 P2 与发布**，见 §17。
 
 ## 1. 项目是什么
 
@@ -27,8 +27,8 @@
 | 交互命令 | ✅ | `/memory list / search / read / status`：不经过模型、不花 token；TUI/桌面可用 |
 | 陈旧提醒 | ✅ | 召回/打开时 `ageDays`/`stale`：>30 天提示"当时的事实，引用前验证" |
 | 当前日期 | ✅ | 注入段带本地日期（`今天是 YYYY-MM-DD`），保存记忆时相对时间可正确换算；2026-12-05 实跑发现并修复 |
-| 自动抽取 | ✅ 指令级 | 与 ZCode 相同：注入段写清保存时机（可复用/durable、先查重、绝对日期、[[link]]），模型主动 `memory_save`；无后台抽取器（ZCode 也没有） |
-| 主动记忆 | ✅ 工具后提示 | `tools/post-execute` 追加一次模型可见的“检查是否值得记忆”（`autoRemember`，每会话 60s 一次）；不需要用户说“记住”；实测环境事实主动保存，一次性任务不误存 |
+| 自动抽取 | ✅ 后台 | v0.5：对齐 ZCode `memoryExtractionScheduler`，`agent/turn-stopping` 后调度一次 `ctx.llm` 抽取（默认开）；跳过 direct-memory-write / 用户文本过短 / 子代理 / 无 cwd |
+| 主动记忆 | ✅ 默认关 | 旧版 `tools/post-execute` 提示，v0.5 起默认关闭；开启时用 `source.kind=zcode-memory` + `form=notice`，DSH 渲染为 context 行而非用户气泡 |
 | 设置 UI | ❌ | DSH 只从原生 Schemastery `Config` 自动生成表单，零依赖插件无法导出；只能改 profile config |
 | 语义检索 | ❌ | 关键词 + 同义词，不是向量；主通路是"索引标题 → memory_read"，口语直查靠模型改写查询兜底 |
 | 会话去重 | ❌ | 同一 query 可重复召回（结果确定但费 token） |
@@ -59,7 +59,8 @@ dsh-zcode-memory/
 | 自愈 | `memory_reindex` + `displayTitle` `dice` `renderReindex` |
 | 工具 | `memory_read` `memory_recall` + `registerWriteTools`（save/update/delete/list/status/reindex） |
 | 交互命令 | `registerMemoryCommand`：`/memory list/search/read/status`（`ctx.commands`，不经过模型） |
-| 主动记忆 | `registerAutoRemember`：`tools/post-execute` 追加模型可见检查上下文（60s 节流） |
+| 主动记忆 | `registerAutoRemember`：`tools/post-execute` 追加模型可见检查上下文（默认关） |
+| 自动抽取 | `registerAutoExtract`：`session/event` 缓冲 + `agent/turn-stopping` 调度 + `runExtraction`（`ctx.llm` JSON） |
 | 工作区树 | `listWorkspaces`：`/memory projects [工作区]` + 跨工作区 `read <工作区>/<标题>` |
 
 ## 4. 关键设计决策（都踩过坑）
@@ -92,8 +93,8 @@ dsh-zcode-memory/
 9. **主召回通路是"索引 → memory_read"，不是关键词搜索**
    ZCode 的模型是看着 MEMORY.md 里的中文标题直接 Read 文件；关键词打分只是兜底。所以注入段先教 `memory_read`，`memory_recall` 用于"不确定名字"。headless 实测模型会直接调 `memory_read("GitHub 推送网络绕行")`，一次读对。
 
-10. **自动抽取 = 指令，不是后台服务**
-    ZCode 本身没有 `turn/end` 抽取器，靠 system prompt 指令让模型主动保存。DSH 的 `turn/end` 是 SessionEvent（挂在 `ctx.on("session/event")` 里过滤），`agent/turn-stopping` 还能 `agent.steer()` 强制再走一步——但做成后台抽取会多花每轮 token、且偏离 ZCode 行为，故不做。注入段只写"何时该存、先查重、绝对日期、[[link]]"。
+10. **自动抽取 = 后台调用，不是 turn/end 阻塞器**
+    v0.4 以前认为“ZCode 没有后台抽取器”，v0.5 在 `zcode.cjs` 中证伪：ZCode 有 `memoryExtractionScheduler`，默认开启，turn 完成后起一个受限子代理（最多 5 轮）只读最近消息并更新记忆。插件改为 `agent/turn-stopping` 只记录快照，`agent/status` 进入 idle 的**同步事件**里启动 `agent.runMaintenance`，用一次 `ctx.llm` JSON 调用产出 create/update 列表，再走现有写入层。不能在 turn-stopping 里 `whenIdle().then(...)`：headless 会在 whenIdle 后立刻退出，maintenance 还没启动就被 abort（实测正文为空）。用户发新消息时 `agent/inbox/inserted` 立即 abort 抽取，避免新输入卡在 inbox。
 
 11. **设置页被零依赖约束挡住**
     DSH 的 `SettingsForms` 只从插件导出的**原生 Schemastery `Config`** 生成（`isNativeConfigSchema`：`Symbol.for("schemastery")` + `type` + `meta`）。`link:` 安装是 symlink，裸 `import "@deepseek-ai/schemastery"` 会从真实路径解析而失败。要么放弃零依赖，要么没有表单——目前选后者。
@@ -149,6 +150,8 @@ dsh-zcode-memory/
 | `C:\Users\Lenovo\AppData\Local\Temp\fixcheck.mjs` | 子目录链接、非 md 保留、重复行、幂等、短名、预算、fallback 隔离 |
 | `C:\Users\Lenovo\AppData\Local\Temp\finalcheck.mjs` | `_archive` 残留、缩进重复行收敛、maxChars 类型边界、update/delete 缩进行 |
 | `C:\Users\Lenovo\AppData\Local\Temp\indent5.mjs` | 缩进索引行不重复追加 |
+| `C:\Users\Lenovo\AppData\Local\Temp\zc-extract-test.mjs` | v0.5 自动抽取：create/update、索引同步、node_type、跳过条件 |
+| `C:\Users\Lenovo\AppData\Local\Temp\zc-index-warn.mjs` | v0.5 索引 200 行 WARNING + 年龄提示 |
 
 复跑：
 ```bash
@@ -210,7 +213,8 @@ node "C:/Users/Lenovo/AppData/Local/Temp/mr-test.mjs"
 **明确不做**
 - 不 fork memory-palace 另起 schema（会与 ZCode 协议永久分叉）
 - 不硬删记忆（只归档）
-- 不做 `turn/end` 后台抽取器（ZCode 没有，且每轮多花 token）
+- 不做 `turn/end` **同步**抽取器（会阻塞回合关闭）；v0.5 用 `agent/turn-stopping` 调度 + `runMaintenance` 后台调用，见 §16
+- 不做 semantic-recall 注入：当前 ZCode 发行版里该分支是常量 `kV=scc(false)`，运行时不可达；插件与原生默认（default-index）保持一致
 
 ## 9. 发布路径（已执行，2026-12-05）
 
@@ -276,7 +280,7 @@ dsh --profile headless --json "根据 ZCode 记忆回答：..."
 1. 先读本文件 + `README.md`，再看 `index.js` 顶部注释。
 2. 代码在 `D:\DeepSeek-Workspace\dsh-zcode-memory`，已 symlink 装进 headless profile，改文件即生效。
 3. 跑基线（路径见 §6）：`wtest.mjs`、`zcs-shmoke2.mjs`、`eval-recall.mjs`。注意这三个脚本**直接调 execute()，会绕过 DSH 的输出 schema 校验**——改 output 后必须另用 `validateJsonSchemaValue` 验一遍（这是曾经漏掉 P0 的地方）。
-4. 下一优先级：自动抽取（先确认 DSH 是否暴露 `turn/end` hook）→ 语义 selector → 设置页 → 会话去重。
+4. 下一优先级：真实 headless 验证 v0.5 自动抽取（一回合后检查新文件）→ 直接 Write 记忆文件的补戳 → 桌面版 UI 验证（context 行）→ 按需实现 semantic-recall（原生当前不可达）。
 5. 发布前：`git init`、补 `package.json` 的 repository/keywords、README 徽章、建仓、topics、dsh-market 收录（§9）。
 6. 测试与审查一律交子代理，同一迭代复用 2–3 次，主会话只收结论（§6）。
 
@@ -410,3 +414,172 @@ ZCode 记忆主通路（索引常驻 → 模型点名 `memory_read` → 需要�
 | 桌面版验证 | 已接入未重启 | 重启桌面版后看插件是否加载；有备份可回退 |
 
 **结论**：插件层能补的差距（主动记忆、工作区树、跨工作区读取、静态 HTML 查看器、标题定位、交互命令）已补齐；剩下的只有内嵌设置页/GUI 面板，属于 DSH 客户端 UI 工程，不是记忆协议本身的问题。
+
+## 16. 第五轮：对齐原生记忆行为（v0.5.0，2026-12-05）
+
+### 16.1 起因
+
+用户截图指出：`autoRemember` 的 `[memory] ...` 提示以**用户气泡**形式出现在对话里，每 60 秒一次。检查发现消息对象是 `{ role: "user", source: { kind: "user" } }`，DSH 聊天 UI 按 `source.kind === "user"` 判定真人输入，所以渲染成用户气泡。这轮同时重新审计了 ZCode 原生记忆实现，修正了 HANDOFF 里“ZCode 没有后台抽取器”的错误结论。
+
+### 16.2 原生实现复核（代码证据见 `D:\zcode\resources\glm\zcode.cjs`）
+
+| 能力 | 原生实现 | 与插件原实现的关系 |
+|---|---|---|
+| 索引注入 | `MEMORY.md` 去 frontmatter/HTML 注释，**200 行 / 25,000 字符**截断，超限追加 WARNING；链接原样保留 | 插件 v0.5 起默认 25k 预算 + 200 行上限 + WARNING；仍去链接（省 token，插件用标题打开记忆） |
+| 检索分支 | `resolveProjectMemoryRetrievalBranch` 硬编码 `kV=scc(false)` = `default-index`；`semantic-recall` 代码存在但**运行时不可达** | 插件原本的“索引 + memory_read”正是原生默认；不需要补向量召回 |
+| 自动召回（死代码） | manifest（200 条）→ 小模型 JSON 选 5 条 → 单条 200 行/4096B → `relevant_memory`（user role + `<system-reminder>` 包装，`isMeta`）→ 单会话 61,440 字符 | 若未来 ZCode 开启该分支，插件可照此补；当前不做 |
+| 自动抽取 | `memoryExtractionScheduler`：**turn 完成后**触发，默认开启；跳过本轮已有 memoryRoot 内 Write/Edit、或没有 ≥3 词用户文本；后台子代理最多 5 轮，工具限制在记忆目录，60s drain 超时；空结果 `Nothing to save.` | 插件 v0.4 及以前完全没有；v0.5 用一次 `ctx.llm` JSON 调用实现同等触发/跳过/落盘 |
+| 写入戳 | Write/Edit 落到 memoryRoot 下 `.md` 时自动补 `metadata.node_type="memory"` 与 `originSessionId` | 插件 `renderMemory` 已写；直接 Write 绕过插件时仍未补 |
+| 记忆类型 | user / feedback / project / reference；feedback/project 要求 **Why:** 与 **How to apply:**；索引每行 ~200 字符 | v0.5 已写进注入段与抽取 prompt |
+| 记忆 Notes | 单独的 “Memory, notes and feedback” 段：只存 applicable + durable，不存已完成工作流水账、计划/状态摘要 | v0.5 合并进注入段的保存规则 |
+
+### 16.3 v0.5 实现
+
+- **`registerAutoExtract`**：
+  - `session/event` 维护每会话最近 `autoExtractMaxMessages` 条消息：真人 `user/message`、`assistant/message` 和截断后的 `tool/result`；同时记录 `tool/call` 的记忆写入标记。
+  - `agent/turn-stopping` 只做判断与调度：本轮有 `memory_save/update/delete` 或写 memoryRoot 的 `write/edit/apply_patch/bash` → 跳过并推进游标；用户文本不足 3 词（中文按字数/2 估算）→ 跳过并推进游标；子代理 / 无 cwd / 无 `ctx.llm` / 无模型选择 → 跳过。
+  - `agent/turn-stopping` 只记录快照；`agent/status` 进入 idle 的同步事件里调用 `agent.runMaintenance`（这样 headless 的 `whenIdle()` 会等抽取）。用 `ctx.llm.stream` 发一次 JSON 抽取请求；最多 2 条 write；解析后走 `withLock` + `renderMemory` + `upsertIndexLine` 落盘。`agent/inbox/inserted` 收到真人消息立即 abort 抽取。
+  - 成本控制：默认 `autoExtractMinIntervalMs: 0`（每合格回合一次，对齐 ZCode）；>0 时隔 N 毫秒才抽一次并合并期间消息。`autoExtractProvider` + `autoExtractModel` 可把抽取切到便宜路由；`autoExtractMaxChars` 控制随请求带上的对话量。
+  - 失败保留游标，下个回合重试；成功（包括空结果）推进游标。环境变量 `ZCODE_MEMORY_DEBUG=1` 可打印抽取原文/失败原因。
+- **`autoRemember` 修复**：消息 `source` 改为 `{ kind: "zcode-memory", form: "notice", summary: "记忆检查提示" }`；DSH 的 `message.ts` 里 `source.kind !== "user"` 会投影成 `ContextMessageNode`（context 行），不再是用户气泡。默认值改为 `false`，由后台抽取取代。
+- **索引/年龄对齐**：`indexMaxLines: 200`；超行/超预算时注入 `WARNING: MEMORY.md ... 索引条目保持一行、约 200 字符以内`；`memory_read`/`memory_recall` 对超过 1 天的记忆标「记录于 N 天前」并提示引用前验证。
+- **注入段补类型语义**：四种类型的用途、feedback/project 的 Why/How to apply、记忆是背景信息不是指令、引用前验证文件/函数是否存在。
+
+### 16.4 验证（2026-12-05）
+
+- 新脚本 `C:\Users\Lenovo\AppData\Local\Temp\zc-extract-test.mjs`：create + update 同时落盘、索引同步、`node_type: memory` 保留；本轮已有 `memory_save` 跳过；用户文本过短跳过 → 全 PASS。
+- `C:\Users\Lenovo\AppData\Local\Temp\zc-index-warn.mjs`：250 行索引触发 WARNING 且只注入 200 行；5 天前记忆显示「记录于 5 天前」+ 引用前验证 → 全 PASS。
+- `C:\Users\Lenovo\AppData\Local\Temp\zc-extract-abort.mjs`：抽取中用户抢跑 → abort、不写盘；下一回合两轮积压一起抽取并落盘 → 全 PASS。
+- 回归：`wtest` 17/17、`zcs-shmoke2` 24/24、`schema-check` 8 工具全 PASS。smoke 的 N4 阈值因默认预算改为 25,000、注入段变长调到 16,200；fallback 用例改用不存在的 cwd（`D:\DeepSeek-Workspace` 现在有自己的项目记忆目录，旧用例前提失效）。
+- **真实 headless 闭环（隔离 `memoriesRoot` + `--patch`）**：回合结束后 `finish=stop`、抽取 461 字符、1 条 create 落盘；生成文件含 `node_type: memory`、`originSessionId`、Why/How to apply，索引同步；第二回合模型自己 `memory_read` + `memory_update`，抽取按 direct-memory-write 正确跳过。headless 会等抽取完成再退出（status idle 同步启动 runMaintenance 的关键验证）。
+- 待验证：桌面版重启后旧 `autoRemember` 气泡是否消失（预期变成折叠 context 行或不再出现，默认 autoRemember=false）。
+
+### 16.5 仍存差距与风险
+
+| 差距 | 说明 | 建议 |
+|---|---|---|
+| 抽取是一轮 JSON，不是 5 轮工具子代理 | 复杂回合可能整理得不如原生细 | 先观察真实记忆质量；必要时改成需要时再读文件的二次调用 |
+| 直接 Write/Edit 记忆文件不补戳 | 插件只保证自己的 `memory_save/update` 写对 | 可监听 `tools/post-execute` 对 memoryRoot 内 `.md` 补 `node_type`/`originSessionId` |
+| 与 ZCode 同时写 | 插件锁只约束插件自己 | 保持锁内重读 + 原子写；接受最后写入者生效 |
+| semantic-recall 未实现 | 原生当前不可达，非缺口 | 若 ZCode 未来启用，按 §16.2 的 manifest/selector/61440 预算实现 |
+| 内嵌 GUI 查看器 | 仍是 `/memory export` 静态页 | 需要 DSH client UI 插件 |
+
+### 16.6 第三轮专项审查（2026-12-05，v0.5.0 发布前）
+
+审查结论：**无 P0**；3 个必现 P1 + 1 个条件性严重问题，已全部修复；P2 修了低风险的几项。
+
+| 级别 | 问题 | 修法 |
+|---|---|---|
+| P1 | 工具结果挤掉用户消息，工具密集回合 `items.some(user)` 为 false → 静默不抽取 | `trimSessionLog` 先丢 tool、再丢 assistant、最后才丢 user；判定改为看 `st.userScore` / `items.length`，不再依赖 user 是否还在窗口里 |
+| P1 | 跳过分支把游标推到全局 `lastSeq`，吞掉更早回合的积压 | 记录 `turnStartSeq`；有 `olderBacklog` 时跳过不推进游标；待抽取窗口改为**从最旧开始**取一窗，游标只推进到实际送入模型的 `throughSeq`，剩余下轮继续 |
+| P1 | 无人值守的 update/create 用部分标题匹配，会把事实写进错误记忆 | 新增 `findMemoryFileExact`（slug / name / 索引标题精确匹配）；自动 update 找不到精确目标就跳过、绝不 create；create 仅精确同名才转 update |
+| P1（条件性） | adapter 不响应 abort 时 `for await` 永久挂起，maintenance 卡死、下轮输入被 latch | `streamLlmText` 加 `Promise.race` 硬超时（timeout+2s）并在 finally abort；`startPending` 启动前检查 `agent.inbox.nextTurn/nextStep`，有排队输入就不启动；连续失败 3 次推进游标并退避 |
+| P2 | `indexMaxLines: 0` / `autoExtractMinUserWords: 0` 不可达 | `normCfg` 显式支持 0 |
+| P2 | `originSessionId` 未 yaml 转义 | 统一走 `yamlScalar` |
+| P2 | 索引行可长达 ~520 字符 | `indexLine` 的 description 截到 160 |
+| P2 | `write/edit` 相对路径按进程 cwd 解析 | `isMemoryWriteCall` 增加 session cwd 基准 + `*** Add/Update File:` 解析 |
+| P2 | `resolveWriteDir` 命中路径不建目录 | 命中分支也 `mkdirSync(recursive)` |
+| P2 | `findMemoryFile` direct 分支不拒绝 symlink | 改为 `lstatSync().isSymbolicLink()` 拒绝后再返回 |
+
+新增测试 `C:\Users\Lenovo\AppData\Local\Temp\zc-extract-abort.mjs`：抽取进行中用户抢跑 → 不写盘、游标不前进；下一回合把两轮积压一起抽取 → 落盘 + 索引同步。`zc-extract-test.mjs` 已改为走真实的 `status: running → idle → agent/status → runMaintenance` 链路。修复后真实 headless 再次跑通（新记忆文件 + 索引）。
+
+仍未处理的 P2（已知、非阻塞）：纠正型 update 只追加不替换（避免覆盖，但端口 8080→9090 会并存）、`proseScore` 中文门槛偏严（约 6 字）、JSON 解析只取首尾括号、WARNING 的字符数是去链接前的、跨进程写竞态、部分写入需 `memory_reindex` 自愈、`inject: ["llm"]` 要求 profile 挂载 dsh-llm。
+
+## 17. v0.5 交接：还需要做什么（2026-12-05）
+
+### 17.1 当前状态
+
+- **代码**：v0.5.0 已实现（`index.js` 约 2,500 行），未提交、未 push；`package.json` 已是 0.5.0。
+- **已验证**：沙箱抽取/更新/跳过/abort 测试、`wtest` 17/17、`smoke` 24/24、`schema` 8 工具、`index-warn`、真实 headless 自动落盘 + 索引同步。
+- **已生效**：`headless` / `dsh-tui` 是 symlink，改文件即生效。
+- **未生效**：`desktop` 进程仍加载旧模块，**必须重启桌面版**（DSH 不热更插件代码，只热更配置）。
+- **未做**：git commit/push、npm 发布、desktop 实机验收。
+
+### 17.2 必做（按顺序，约 15 分钟）
+
+1. **重启桌面版**：完全退出 DSH/ZCode Desktop 再打开。验收三条：
+   - **A. 气泡消失**：普通回合不再出现 `[memory] 这轮工具执行…` 用户气泡。默认 `autoRemember:false`；即使 profile 显式开了，也只应出现折叠的 context 行（标签 `zcode-memory`）。
+   - **B. 自动落盘**：在一个真实项目回合里说一条可复用事实（不要用“记住”二字），回合结束后 1–3 秒内检查对应项目目录：
+     `C:\Users\Lenovo\.zcode\cli\memories\projects\<slug>-<hash16>\memory\`
+     应新增一个 `.md`（frontmatter 含 `node_type: memory`、`originSessionId`、`type`），`MEMORY.md` 多一行。
+   - **C. 抢跑不卡**：抽取进行中立刻发下一条消息，界面应马上开始新回合；上一轮事实会在下一回合补抽（可设 `ZCODE_MEMORY_DEBUG=1` 看 `extract aborted` / 下一轮 `extract ok`）。
+2. **确认 profile 没显式开旧提示**：`D:\DeepSeek-DSH\profiles\{desktop,headless,dsh-tui}\cordis.patch.yml` 不应有 `autoRemember: true`；有就删掉或改成 `false`。
+3. **跑一遍回归**（见 §17.4）。
+4. **发布（可选）**：`git add -A && git commit -m "feat: v0.5 background memory extraction + context-row fix"`；push 走 §9 的代理路径；dsh-market 已收录，不需要为新版本改 YAML。
+
+### 17.3 可选 P2（按价值排序，都不阻塞发布）
+
+| 任务 | 入口 | 风险/说明 |
+|---|---|---|
+| 外部 Write/Edit 记忆文件补 `node_type`/`originSessionId` | `tools/post-execute` 里检测 memoryRoot 内 `.md` 并重写 frontmatter | 需要二次写文件，可能和工具结果/只读政策冲突；先做 dry-run 日志 |
+| 纠正型 update（端口 8080→9090） | `parseExtraction` 增加 `op:"replace"`，仅当模型明确给 replace 才整段替换 | 自动替换有丢事实风险；建议只在用户明确纠正时允许 |
+| 抽取可观测性 | `/memory status` 增加最近一次抽取时间/结果/失败次数（`sessionLogs` 只在内存里，需要落一个小状态文件） | 落状态文件会进记忆目录，需排除在 `walkMd` 之外 |
+| 语义召回注入 | `agent/inbox/inserted` 预取 + `agent/pre-step` 注入（manifest → JSON 选择 → 61440 预算/路径去重） | **原生当前不可达**（`kV=scc(false)`），只有 ZCode 未来启用才值得做 |
+| 内嵌 GUI / 设置页 | 需要单独的 DSH client UI 插件 | 零依赖插件做不到 Schemastery 设置表单 |
+| 索引保留链接 | `stripMdLinks` 改成可配置 | 会多 ~23% 索引 token；当前按标题定位已够 |
+| 外部写索引 | 监听 fs/tool 写事件自动补 MEMORY.md | 容易与模型自己的索引行重复；不建议 |
+
+### 17.4 测试与证据清单
+
+```bash
+node --check "D:/DeepSeek-Workspace/dsh-zcode-memory/index.js"
+node "C:/Users/Lenovo/AppData/Local/Temp/zc-e2e/wtest.mjs"
+node "C:/Users/Lenovo/AppData/Local/Temp/zcs-shmoke2.mjs"
+node "C:/Users/Lenovo/AppData/Local/Temp/zc-extract-test.mjs"
+node "C:/Users/Lenovo/AppData/Local/Temp/zc-extract-abort.mjs"
+node "C:/Users/Lenovo/AppData/Local/Temp/zc-standalone-test.mjs"
+node "C:/Users/Lenovo/AppData/Local/Temp/zc-index-warn.mjs"
+node "C:/Users/Lenovo/AppData/Local/Temp/schema-check.mjs"
+```
+
+真实 headless 复跑（隔离记忆根，不会污染真库）：
+
+```bash
+# 1) 建 sandbox patch（memoriesRoot 指向临时目录）
+# 2) 在临时 cwd 里跑
+cd "C:/Users/Lenovo/AppData/Local/Temp/zc-live-proj"
+ZCODE_MEMORY_DEBUG=1 dsh --profile headless \
+  --patch "C:/Users/Lenovo/AppData/Local/Temp/zc-live-patch.yml" \
+  --json "项目约定：……（一条可复用事实）"
+# 预期 stderr: llm finish stop → extract { writes: 1 } → extract applied → extract ok
+# 预期 zc-live-mem/projects/<slug>-<hash>/memory/ 出现新 .md + MEMORY.md 行
+```
+
+### 17.5 新会话接手步骤
+
+1. 先读本文件 §16–17（原生事实、v0.5 实现、审查修复、剩余 P2）；不要再重复调查 `zcode.cjs`，结论已在 §16.2。
+2. 代码在 `D:\DeepSeek-Workspace\dsh-zcode-memory`，headless/dsh-tui 是 symlink；desktop 重启才加载。
+3. 改动抽取相关逻辑时守住三条：
+   - 启动必须在 `agent/status === "idle"` 的同步事件里 `runMaintenance`，不能在 `turn-stopping` 里 `whenIdle().then(...)`（headless 会退出）。
+   - 用户新消息到达必须 abort 抽取（`agent/inbox/inserted`），且游标不能吞掉未抽取积压。
+   - 自动写记忆只做精确目标匹配；update 只合并正文，不整段覆盖。
+4. 测试/审查继续交给子代理，同一迭代复用 2–3 次，主会话只收结论（§6）。
+5. 发布前先 `git diff > ..\dsh-zcode-memory-v0.5.patch` 存档；当前改动尚未提交。
+
+### 17.6 成本配置速查
+
+```yaml
+- id: zcode-memory
+  config:
+    autoExtract: true              # false = 完全退回模型自己 memory_save
+    autoExtractMinIntervalMs: 300000  # 0=每合格回合；300000=5 分钟合并一次
+    autoExtractMaxChars: 12000     # 默认 24000
+    autoExtractProvider: magpie
+    autoExtractModel: apikeyfan/deepseek-flash-economy  # 按实际 profile 填
+```
+
+### 17.7 回滚
+
+- 插件代码：v0.5 改动未提交，`git diff` 即完整补丁；回滚执行 `git checkout -- index.js README.md HANDOFF.md package.json`。
+- desktop 接入：`D:\DeepSeek-DSH\profiles\desktop\package.json.bak-zcode-memory-20261205` 是接入前备份；恢复后 `pnpm install --ignore-scripts` 并重启。
+- 记忆数据：插件只归档不硬删；误写可用 `memory_delete` 归档，或从 `_archive/` 取回。
+
+### 17.8 独立运行（不装 ZCode）结论
+
+插件最初的目标是“给 DSH 复刻 ZCode 同款记忆系统”，不是桥接两个 host；实现上也确实不依赖 ZCode 进程或二进制，只复用其 Markdown 协议与目录布局。
+
+- **能独立跑**：读写、召回、自动抽取、`/memory` 命令、静态查看器全部由插件自己完成。用隔离的 `memoriesRoot` 做过真实 headless 验证（第一条记忆由自动抽取创建）。
+- **刚修掉的自举缺口**：以前 `scopes()` 没有任何记忆目录时，注入段直接返回空，导致全新机器第一轮拿不到保存指引。现在即使目录不存在也会注入完整记忆指引 + 「当前还没有任何记忆」占位；第一次 `memory_save` / 自动抽取会自动创建目录和 `MEMORY.md`。`memory_recall/read` 的空库提示也改成了“首次保存会自动创建”。
+- **目录命名**：默认仍用 `~/.zcode/cli/memories`（为了与现有 ZCode 数据共享）；没装 ZCode 时只是用它当 namespace。想纯 DSH，把 `memoriesRoot` 指到 `D:/DeepSeek-DSH/memories` 之类的目录即可，协议不变。
+- **验证脚本**：`C:\Users\Lenovo\AppData\Local\Temp\zc-standalone-test.mjs`（空根目录 → 注入段非空且含保存指引 → recall 友好提示 → save 创建目录/索引 → 下次注入含新条目）全 PASS。
+- **仍不是“完美独立”的地方**：内嵌 GUI/设置页、多轮工具子代理式抽取、语义召回注入、与 ZCode 同时安装时的跨进程写竞态；这些已在 §17.3 列出，均不阻塞独立使用。
