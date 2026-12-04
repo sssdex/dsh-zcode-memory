@@ -398,7 +398,7 @@ ZCode 记忆主通路（索引常驻 → 模型点名 `memory_read` → 需要�
 ### 15.4 回归
 
 - wtest 17/17、smoke 24/24、eval-recall 失败样本 top1 6/7·top3 7/7、正常 7/8·8/8、schema-check 8 工具全过、reindex-test / mr-test 全过。
-- `/memory` list/search/read/status/projects、跨工作区 read、按标题更新/删除、歧义候选全过。
+- `/memory` list/search/read/status/projects/export、跨工作区 read、按标题更新/删除、歧义候选全过；`export` 生成的 HTML 用 Chrome headless 截图验收（69 条，左侧列表/搜索 + 右侧正文）。
 - `node --check` 通过；`autoRemember` 的单测用 fake ctx（无 `ctx.on`）时自动跳过，不影响旧测试。
 
 ### 15.5 仍差的 UI 层
