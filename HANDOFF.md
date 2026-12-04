@@ -507,17 +507,22 @@ ZCode 记忆主通路（索引常驻 → 模型点名 `memory_read` → 需要�
 3. **跑一遍回归**（见 §17.4）。
 4. **发布（可选）**：`git add -A && git commit -m "feat: v0.5 background memory extraction + context-row fix"`；push 走 §9 的代理路径；dsh-market 已收录，不需要为新版本改 YAML。
 
-### 17.3 可选 P2（按价值排序，都不阻塞发布）
+### 17.3 可选 P2（v0.6.0 已做前四项，见 §18）
 
-| 任务 | 入口 | 风险/说明 |
+| 任务 | 状态 | 说明 |
 |---|---|---|
-| 外部 Write/Edit 记忆文件补 `node_type`/`originSessionId` | `tools/post-execute` 里检测 memoryRoot 内 `.md` 并重写 frontmatter | 需要二次写文件，可能和工具结果/只读政策冲突；先做 dry-run 日志 |
-| 纠正型 update（端口 8080→9090） | `parseExtraction` 增加 `op:"replace"`，仅当模型明确给 replace 才整段替换 | 自动替换有丢事实风险；建议只在用户明确纠正时允许 |
-| 抽取可观测性 | `/memory status` 增加最近一次抽取时间/结果/失败次数（`sessionLogs` 只在内存里，需要落一个小状态文件） | 落状态文件会进记忆目录，需排除在 `walkMd` 之外 |
-| 语义召回注入 | `agent/inbox/inserted` 预取 + `agent/pre-step` 注入（manifest → JSON 选择 → 61440 预算/路径去重） | **原生当前不可达**（`kV=scc(false)`），只有 ZCode 未来启用才值得做 |
-| 内嵌 GUI / 设置页 | 需要单独的 DSH client UI 插件 | 零依赖插件做不到 Schemastery 设置表单 |
-| 索引保留链接 | `stripMdLinks` 改成可配置 | 会多 ~23% 索引 token；当前按标题定位已够 |
-| 外部写索引 | 监听 fs/tool 写事件自动补 MEMORY.md | 容易与模型自己的索引行重复；不建议 |
+| 外部 Write/Edit 记忆文件补 `node_type`/`originSessionId` | ✅ v0.6 | `registerExternalStamping`：`tools/post-execute` 里只补缺失字段，锁内重读 + 原子写，不动正文/根外/MEMORY.md/symlink；工具失败不补；开关 `stampExternalWrites`（默认 true） |
+| 纠正型 update（端口 8080→9090） | ✅ v0.6 | `parseExtraction` 支持 `op:"replace"`，仅精确目标、只用于「用户明确纠正」；update 仍然只合并不覆盖 |
+| 抽取可观测性 | ✅ v0.6 | `<memoriesRoot>/_extract-state.json`（在根目录，不在任何 `memory/` 内，`walkMd` 扫不到），记录时间/结果/落盘数/连续失败/最近错误/跳过原因；`memory_status` 增加 `extract`，`/memory status` 也显示 |
+| 索引保留链接 | ✅ v0.6 | `keepIndexLinks`（默认 false）。true 时索引行格式接近原生，代价约 +20–23% 索引 token；截断算法与外围注入段仍与原生不同，**不要写成“逐字符一致”** |
+| 子代理隔离 | ✅ v0.6 | 审查发现：原来只跳过抽取，注入段与写工具仍可用 → 委派过程可能被写进项目记忆。现在 `origin=subagent` / `delegationDepth>0` 时注入段返回空、`memory_save/update/delete` 直接拒绝 |
+| direct-write 判定收窄 | ✅ v0.6 | 去掉 bash/pwsh 与「文本里出现 MEMORY.md/记忆根」的兜底（`grep MEMORY.md` 会让整轮静默跳过抽取）；只认 write/edit/apply_patch 的显式路径 + apply_patch 的 Add/Update/Move 行 |
+| 本回合事件保留 | ✅ v0.6 | `trimSessionLog` 先裁历史回合、再裁本回合（本回合超过 3×窗口才让步），避免工具密集回合的最早结果在生成快照前被裁掉而漏抽 |
+| 子代理直写拦截 | ✅ v0.6 | 复查发现 `memory_reindex(dryRun:false)` 与直接 Write/Edit 仍是旁路：reindex execute 拒绝 subagent；`stampExternalWrites` 对 subagent 跳过；新增 `tools/pre-execute` 对 subagent 落到 memoriesRoot 的 write/edit/apply_patch 返回 deny（非记忆路径不动）。读工具未拦，README 标为「信息泄露面而非污染面」 |
+| 字符预算窗口 | ✅ v0.6 | `runExtraction` 不再 `slice(-maxChars)`（会把本回合早期工具结果整段丢掉）：`buildTranscript` 先保证最新一条用户消息（≤30% 预算）、其余从最早未抽取开始填；`trimSessionLog` 的字符维度同样保留 3× 本回合缓冲 |
+| 语义召回注入 | ❌ 不做 | **原生当前不可达**（`kV=scc(false)`），只有 ZCode 未来启用才值得做 |
+| 内嵌 GUI / 设置页 | ❌ 不做 | 需要单独的 DSH client UI 插件；零依赖插件做不到 Schemastery 设置表单 |
+| 外部写索引 | ❌ 不建议 | 容易与模型自己的索引行重复；交给 `memory_reindex` 自愈 |
 
 ### 17.4 测试与证据清单
 
@@ -530,6 +535,7 @@ node "C:/Users/Lenovo/AppData/Local/Temp/zc-extract-abort.mjs"
 node "C:/Users/Lenovo/AppData/Local/Temp/zc-standalone-test.mjs"
 node "C:/Users/Lenovo/AppData/Local/Temp/zc-index-warn.mjs"
 node "C:/Users/Lenovo/AppData/Local/Temp/schema-check.mjs"
+node "C:/Users/Lenovo/AppData/Local/Temp/zc-p2-test.mjs"   # v0.6：链接开关/补戳/replace/可观测
 ```
 
 真实 headless 复跑（隔离记忆根，不会污染真库）：
@@ -583,3 +589,43 @@ ZCODE_MEMORY_DEBUG=1 dsh --profile headless \
 - **目录命名**：默认仍用 `~/.zcode/cli/memories`（为了与现有 ZCode 数据共享）；没装 ZCode 时只是用它当 namespace。想纯 DSH，把 `memoriesRoot` 指到 `D:/DeepSeek-DSH/memories` 之类的目录即可，协议不变。
 - **验证脚本**：`C:\Users\Lenovo\AppData\Local\Temp\zc-standalone-test.mjs`（空根目录 → 注入段非空且含保存指引 → recall 友好提示 → save 创建目录/索引 → 下次注入含新条目）全 PASS。
 - **仍不是“完美独立”的地方**：内嵌 GUI/设置页、多轮工具子代理式抽取、语义召回注入、与 ZCode 同时安装时的跨进程写竞态；这些已在 §17.3 列出，均不阻塞独立使用。
+
+## 18. 第六轮：P2 四项落地 + 双代理审查（v0.6.0，2026-12-05）
+
+### 18.1 做了什么
+
+§17.3 的四项可选项全部实现（`keepIndexLinks` / 外部写补戳 / `replace` / 抽取可观测性），另修掉审查发现的三个发布前必修项（子代理隔离、direct-write 判定、本回合事件保留）。详见 §17.3 的状态列。
+
+### 18.2 两个并行审查代理的结论
+
+- **代码审查**（P2 四项）：无 P0；3 个 P1 —— `stampFrontmatter` 只认裸 `metadata:` + 2 空格（flow/4 空格/列表会写出非法 YAML）、`findMemoryFileExact` 命中不唯一（同标题会改错文件）、`replace` 盲写（模型看不到旧正文、type 被重置、旧正文不归档）。
+- **对齐度审查**（用户提供的 12 行对比表）：只有 3 行基本准确；第 7/8/9 行是把「上游没有实现」或「上游分支不可达」误判成缺口；第 4/5/10/11/12 行需改写。发布前必修：子代理仍被注入并可写入、direct-write 判定过宽、抽取窗口在 turn-stopping 前裁掉本回合早期事件、README 措辞过强。
+
+### 18.3 修复清单
+
+| 问题 | 修法 |
+|---|---|
+| 补戳会写坏非 block YAML | `stampFrontmatter` 重写：只处理「裸 `metadata:` + block 子项」；flow/内联/列表一律返回 null（不猜）；沿用子项缩进与文件 EOL；`null`/空串视为缺失并替换该行；正文以 `---` 开头的纯 Markdown 不再误判；非 UTF-8 / 带 BOM 文件跳过不重编码 |
+| 同标题会改错文件 | `findMemoryFilesExact` 返回全部命中；update/create 只在唯一时动手；`replace` 只认 slug（`slugOnly`） |
+| replace 盲写 | 新增 `rewriteReplacement`：拿到唯一目标后补一次聚焦 `ctx.llm` 调用（附旧正文，要求完整新正文）；类型缺失沿用旧 type；写前归档旧文件到 `_archive/`；二次调用失败就跳过（保留旧记忆） |
+| subagent 被注入/可写 | `isSubagentSession`：注入段返回空；`memory_save/update/delete` 直接拒绝 |
+| direct-write 误判 | 只认 write/edit/apply_patch 显式路径 + apply_patch 的 Add/Update/Move 行；去掉 bash/pwsh 与文本兜底 |
+| 本回合事件被裁 | `trimSessionLog` 先裁历史回合，本回合超过 3× 窗口才让步 |
+| op 大小写/未知值 | `op` trim+lowercase；未知 op 丢弃，不回退 create |
+| 状态陈旧 / 展示不全 | abort/failure 清零 `writes/written` 并清 skip；`memory_status` 同时展示 outcome + skip + 连续失败 + 最近错误 + `lastCwd` |
+| 补戳路径/锁域 | 展开 `~`；优先用工具返回的规范路径（apply_patch 只认 `status=completed`）；锁用含 `MEMORY.md` 的 scope 目录；补戳前检查 `exec.signal` |
+
+### 18.4 验证
+
+- 新增 `C:\Users\Lenovo\AppData\Local\Temp\zc-p2-test.mjs`：**62/62 PASS**（主要覆盖上表各项 + 用真实 YAML 解析器验证补戳输出合法 + replace 的 abort/归档失败/独立 system + 子代理直写 `MEMORY.md`/`Move to`/`ask` 拦截 + `writeEnabled=false` 下 reindex 降级 dry-run + 30 条短/长结果的窗口预算）。
+- 全量回归：`wtest` 17/17、`smoke` 24/24、`extract` 全过、`abort` 3 项、`index-warn` 4 项、`schema-check` 8 工具 ALL PASS、`standalone` 9 项、`eval-recall` 正常 7/8·8/8、`reindex-test`（含 `writeEnabled=false` 降级 dry-run）/ `mr-test` 通过。
+- 真实 headless 冒烟（隔离记忆根）：模型用 `write` 直写记忆文件 → `[zcode-memory] stamped external memory writes`，回读 frontmatter 含 `node_type` + `originSessionId`；该轮抽取正确跳过并记录 `lastSkipReason: direct-write`。
+- 桌面版实测（v0.5 代码，02:35 重启后）：普通回合无 `[memory]` 用户气泡；一条可复用事实在回合结束 2 秒后由后台抽取写盘（该轮无 `memory_*` 调用）。
+
+### 18.5 仍未做（已知、不阻塞）
+
+- 语义召回分支（原生不可达）、内嵌 GUI/设置页、外部写索引自动补行（不建议）。
+- 抽取窗口仍是「最早未抽取优先取一窗」；单回合工具事件超过 3× 窗口时仍会丢最早部分。
+- 抽取游标不落盘：重启前未抽取的积压不会补抽（原生同样是进程内游标）。
+- `workspaceIdentity` 场景的目录命名可能不同（取决于 DSH 是否暴露 identity）。
+- **子代理隔离的边界**：`memory_*`、`memory_reindex`、`write/edit/apply_patch`（含 `MEMORY.md` 与 `Move to`）已在插件层拒绝；`bash`/`pwsh` 重定向、`run_code` 无法可靠解析，读类工具也未拦。要强隔离应走 DSH 沙箱/fs 策略层，README 已如实标注，不要写成「完全隔离」。
