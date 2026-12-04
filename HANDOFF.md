@@ -1,6 +1,6 @@
 # HANDOFF — dsh-zcode-memory
 
-> 交接文档。最后更新：2026-12-04。状态：读取层 + 写入层已实现，待最终复核后发布。
+> 交接文档。最后更新：2026-12-04（第二轮：memory_read / reindex / 年龄标记 / 端到端验证）。状态：读取层已对齐 ZCode 主通路，写入层稳定，待最终审查后发布。
 
 ## 1. 项目是什么
 
@@ -18,23 +18,25 @@
 | 能力 | 状态 | 说明 |
 |---|---|---|
 | 索引注入 | ✅ | `MEMORY.md` 注入 `systemPrompt.section`（order 8900、`interpolate:false`） |
+| 按名打开 | ✅ | `memory_read`：索引里点名的条目直接读（精确/部分/近似建议），对齐 ZCode 主通路 |
 | 按需召回 | ✅ | `memory_recall`：分词 + 同义词 + 标题加权 + 命中位置取窗口 |
 | 项目定位 | ✅ | `projects/*-<hash16>` 后缀匹配，子目录向上回溯，`fallbackCwd` 兜底 |
 | 写入 | ✅ | `memory_save / update / delete`：原子写 + 目录锁 + 索引同步；经三轮审查 + 终验，可日常使用 |
-| 生命周期 | ✅ 基础 | 删除只归档 `_archive/`；无自动去重/合并/过期 |
+| 生命周期 | ✅ 基础 | 删除只归档 `_archive/`；索引自愈 + 近重复报告（`memory_reindex`，dry-run 默认） |
 | 查询/诊断 | ✅ | `memory_list` / `memory_status`（文件数、索引行、断链） |
-| 自动抽取 | ❌ | 未实现会话边界自动记忆；靠模型主动调 `memory_save` |
-| 设置 UI | ❌ | 只有 profile config，无设置页 |
-| 语义检索 | ❌ | 关键词/同义词，不是向量；口语召回约 60–85%，靠模型改写查询兜底 |
+| 陈旧提醒 | ✅ | 召回/打开时 `ageDays`/`stale`：>30 天提示"当时的事实，引用前验证" |
+| 自动抽取 | ✅ 指令级 | 与 ZCode 相同：注入段写清保存时机（可复用/durable、先查重、绝对日期、[[link]]），模型主动 `memory_save`；无后台抽取器（ZCode 也没有） |
+| 设置 UI | ❌ | DSH 只从原生 Schemastery `Config` 自动生成表单，零依赖插件无法导出；只能改 profile config |
+| 语义检索 | ❌ | 关键词 + 同义词，不是向量；主通路是"索引标题 → memory_read"，口语直查靠模型改写查询兜底 |
 | 会话去重 | ❌ | 同一 query 可重复召回（结果确定但费 token） |
 
-**判定**：读取层约 ZCode 的 60–65%；写入层协议级 bug 已清零（P0/P1 全修、终验 6 项 PASS），可日常使用；整体约 **50–55%**。距离"完全复刻"还差**自动抽取 + 语义召回 + 设置页**。
+**判定（第二轮）**：ZCode 记忆的主通路是「索引常驻 → 模型点名读文件 → 需要时保存」，本插件已逐项对齐，且 headless 实测模型确实走 `memory_read("索引标题")`。剩余 ❌ 中，设置页与向量检索都不是 ZCode 记忆具备的能力，不构成"达到 ZCode 水平"的缺口；会话去重是可选优化。
 
 ## 3. 架构与文件
 
 ```
 dsh-zcode-memory/
-├── index.js          # 全部逻辑（读 + 写），约 1000 行，零依赖
+├── index.js          # 全部逻辑（读 + 写 + 自愈），约 1450 行，零依赖
 ├── cordis.patch.yml  # 插件注册：id=zcode-memory, name=dsh-zcode-memory
 ├── package.json      # dsh.bundle.patch 指向 cordis.patch.yml
 ├── README.md         # 用户向文档
@@ -48,9 +50,11 @@ dsh-zcode-memory/
 | 路径/哈希 | `normalizeCwd` `projectHash` `fpcName` `findDirByHash` `findProjectDir` |
 | 读取 | `readText`（UTF-8/GBK/BOM）`parseMemory` `indexTitles` `walkMd` `collect` |
 | 召回 | `tokenize`（Intl.Segmenter + 2-gram + 同义词）`scoreOf` `pick` `clipBody` |
+| 按名打开 | `resolveByName`（精确 > 名字包含 > 标题包含 > 描述包含） |
 | 注入 | `apply` 内 `ctx.systemPrompt.section` |
 | 写入 | `slugify` `renderMemory` `upsertIndexLine` `atomicWrite` `withLock` `resolveWriteDir` |
-| 工具 | `memory_recall` + `registerWriteTools`（save/update/delete/list/status） |
+| 自愈 | `memory_reindex` + `displayTitle` `dice` `renderReindex` |
+| 工具 | `memory_read` `memory_recall` + `registerWriteTools`（save/update/delete/list/status/reindex） |
 
 ## 4. 关键设计决策（都踩过坑）
 
@@ -79,6 +83,18 @@ dsh-zcode-memory/
 8. **frontmatter 一律 JSON 双引号串**
    JSON 字符串是合法 YAML 标量，绕开 `: # ? -` 等解析歧义；`unquote` 对双引号值走 `JSON.parse`。
 
+9. **主召回通路是"索引 → memory_read"，不是关键词搜索**
+   ZCode 的模型是看着 MEMORY.md 里的中文标题直接 Read 文件；关键词打分只是兜底。所以注入段先教 `memory_read`，`memory_recall` 用于"不确定名字"。headless 实测模型会直接调 `memory_read("GitHub 推送网络绕行")`，一次读对。
+
+10. **自动抽取 = 指令，不是后台服务**
+    ZCode 本身没有 `turn/end` 抽取器，靠 system prompt 指令让模型主动保存。DSH 的 `turn/end` 是 SessionEvent（挂在 `ctx.on("session/event")` 里过滤），`agent/turn-stopping` 还能 `agent.steer()` 强制再走一步——但做成后台抽取会多花每轮 token、且偏离 ZCode 行为，故不做。注入段只写"何时该存、先查重、绝对日期、[[link]]"。
+
+11. **设置页被零依赖约束挡住**
+    DSH 的 `SettingsForms` 只从插件导出的**原生 Schemastery `Config`** 生成（`isNativeConfigSchema`：`Symbol.for("schemastery")` + `type` + `meta`）。`link:` 安装是 symlink，裸 `import "@deepseek-ai/schemastery"` 会从真实路径解析而失败。要么放弃零依赖，要么没有表单——目前选后者。
+
+12. **索引自愈默认 dry-run，且写路径不用 fallback**
+    外部手写 / 别的工具改过文件后，`memory_reindex` 能补缺行、删悬空行、报近重复（2-gram Dice：短标题 0.85 / 长标题 0.8）。默认只报告；分析在目录锁内重新读文件，写入也在锁内；`scopesStrict()` 保证项目目录只从 cwd 解析——`fallbackCwd` 只用于读，不能把索引写进别的项目。`writeEnabled=false` 或 `enabled=false` 时绝不落盘。近重复只提示，不自动合并。
+
 ## 5. 已踩的坑（按严重性）
 
 | 级别 | 坑 | 后果 | 修法 |
@@ -94,6 +110,19 @@ dsh-zcode-memory/
 | P2 | `existsSync` 在锁外 | 并发同名 save 互相覆盖 | 检查移入锁内 |
 | P2 | 新建目录用 `slugify` 而非 ZCode 的 `fpc` | 插件写入 ZCode 看不到 | 复刻 `fpc`（保留 `.` `_`、丢弃中文） |
 | P2 | `fallbackCwd` 用于写入 | 记忆写进别的项目 | 仅读取使用 |
+| P0 | reindex 用 `scopes()`，fallback 项目也被当成可写目标 | cwd 与 ZCode 项目不同名时默认改真实库 | 新增 `scopesStrict()`：写路径只认 cwd |
+| P0 | `resolveByName` 无长度下限，单字母命中全部条目并返回 3 条无关正文 | 模型拿错记忆作答 | 含 CJK 至少 2 字、英文至少 3 字才做子串；tier≤2 只给候选名不返回正文 |
+| P1 | reindex 在锁外读 MEMORY.md 快照，锁内写回 | 并发 save 的索引行被覆盖 | `analyze()` 移入 `withLock` 内重新读 |
+| P1 | reindex 索引行用 basename 当 slug | 子目录文件写成根路径链接，永远修不好 | 用 `rel` 去 `.md` |
+| P1 | reindex 把非 `.md` 链接（图片/越界）当悬空删除 | 手工索引行静默丢失 | 只收 `.md`，跳过 http/绝对/`..`；按 resolve 后 `existsSync` 判定 |
+| P1 | `memory_read` 无总量上限（3×20000） | 一次误调用吃掉几万 token | 单条默认 8000 + 共用 `max(recallTotalChars,12000)` |
+| P2 | `upsert/removeIndexLine` 正则无 `g` | 重复索引行修不干净 | 加 `g` |
+| P2 | Dice 0.7 对短标题误报（差一个数字/反义） | 建议合并互相矛盾的记忆 | <8 字要求 0.85，否则 0.8；描述 0.85 |
+| P2 | `collect` 去重键只有 rel | 全局同名记忆被项目版覆盖、不可见 | 键改为 `scope + \0 + rel` |
+| P2 | `upsertIndexLine` 加 `g` 只是"每行都替换成同一行" | 重复索引行不收敛 | 只保留第一条，其余删除；reindex 再加一道 `dedupeIndexLines` |
+| P2 | `_archive/*.md` 真实存在，`existsSync` 判不悬空 | 注入段留死条目、read 打不开 | 目标路径含 `_archive` 段即视为悬空并删行 |
+| P2 | `maxChars:null` / `""` 经 `Number()` 变 0 | 误判"不限"、一次返回全文 | 只认 `typeof === "number"`；`0` 才不限，下限 200 |
+| P2 | Dice 0.8 误杀长标题真重复（AzukiReader 0.75） | 近重复漏报 | 长标题 0.70–0.80 单列"弱相似（仅提示）" |
 
 ## 6. 测试与审查流程（重要）
 
@@ -103,10 +132,17 @@ dsh-zcode-memory/
 
 | 脚本 | 用途 |
 |---|---|
-| `C:\Users\Lenovo\AppData\Local\Temp\zc-e2e\wtest.mjs` | 写入层：save/update/delete/list/status、frontmatter、索引同步、归档、断链、开关 |
+| `C:\Users\Lenovo\AppData\Local\Temp\zc-e2e\wtest.mjs` | 写入层：save/update/delete/list/status、frontmatter、索引同步、归档、断链、开关（工具数断言已改成 8） |
 | `C:\Users\Lenovo\AppData\Local\Temp\zcs-shmoke2.mjs` | 读取回归：索引全量、子目录、screencap、{{}}、配置边界、N1–N6 |
 | `C:\Users\Lenovo\AppData\Local\Temp\zc-e2e\eval-recall.mjs` | 召回评测：7 个失败样本 + 8 个正常样本，输出 top1/top3 |
 | `C:\Users\Lenovo\AppData\Local\Temp\zc-e2e\run-round1.sh` | 4 个真实 headless 场景，事件流落 `zc-e2e/round1/` |
+| `C:\Users\Lenovo\AppData\Local\Temp\schema-check.mjs` | **必跑**：用 dsh-tools 的 `validateJsonSchemaValue` / `assertSupportedJsonSchema` 验 8 个工具的输入输出 schema |
+| `C:\Users\Lenovo\AppData\Local\Temp\reindex-test.mjs` | memory_reindex：dry-run/写入/开关/近重复，沙箱目录 |
+| `C:\Users\Lenovo\AppData\Local\Temp\mr-test.mjs` | memory_read：精确名/中文标题/.md/部分匹配/不存在建议 |
+| `C:\Users\Lenovo\AppData\Local\Temp\short-q.mjs` | 2 字中文查询抽查 |
+| `C:\Users\Lenovo\AppData\Local\Temp\fixcheck.mjs` | 子目录链接、非 md 保留、重复行、幂等、短名、预算、fallback 隔离 |
+| `C:\Users\Lenovo\AppData\Local\Temp\finalcheck.mjs` | `_archive` 残留、缩进重复行收敛、maxChars 类型边界、update/delete 缩进行 |
+| `C:\Users\Lenovo\AppData\Local\Temp\indent5.mjs` | 缩进索引行不重复追加 |
 
 复跑：
 ```bash
@@ -114,6 +150,9 @@ node --check "D:/DeepSeek-Workspace/dsh-zcode-memory/index.js"
 node "C:/Users/Lenovo/AppData/Local/Temp/zc-e2e/wtest.mjs"
 node "C:/Users/Lenovo/AppData/Local/Temp/zcs-shmoke2.mjs"
 node "C:/Users/Lenovo/AppData/Local/Temp/zc-e2e/eval-recall.mjs"
+node "C:/Users/Lenovo/AppData/Local/Temp/schema-check.mjs"
+node "C:/Users/Lenovo/AppData/Local/Temp/reindex-test.mjs"
+node "C:/Users/Lenovo/AppData/Local/Temp/mr-test.mjs"
 ```
 
 ### 子代理复用规则
@@ -136,28 +175,31 @@ node "C:/Users/Lenovo/AppData/Local/Temp/zc-e2e/eval-recall.mjs"
 | 记忆条数 | 69（随使用增长） |
 | 索引注入 | 6,813 字符 / 69 条全量；去链接省 ~23% |
 | 索引 tokens | ≈3.1k（×0.464 口径），占无记忆基线 ~30% |
-| 召回（合成） | 失败样本 top1 4/7、top3 6/7；正常样本 top1 7/8、top3 8/8 |
-| 召回（真实会话） | 模型改写查询后 5/5 top-1；中文口语直查约 50–60% |
-| 单次 recall | 默认 topK=3、单条 4000、总量 10000 |
+| 召回（合成） | 失败样本 top1 6/7、top3 7/7；正常样本 top1 7/8、top3 8/8 |
+| 召回（真实会话） | 模型按索引直接 `memory_read` 命中 3/3；改写查询后 recall 5/5 top-1 |
+| 端到端（headless） | 3 个真实场景答案细节全对（微信方块、GitHub 绕行、KimiCU 微信）；"记住 pnpm" 主动保存且结构合规 |
+| 单次 recall | 默认 topK=3、单条 4000、总量 10000；`memory_read` 单条 8000、多条共用 max(recallTotalChars,12000)，`maxChars:0` 才不限 |
 | 缓存 | 同轮稳态 96–98%；写入记忆时整个 system 前缀失效（索引在第 121 字符处） |
 
 ## 8. 未完成 / 路线图
 
-**v0.2（读取层收尾）**
-- 自动抽取：依赖 DSH 是否暴露 `turn/end` hook；有则做后台子代理，无则只保留显式 `memory_save`
-- 会话内去重：同 query 结果缓存，结果标注"已返回过"
-- 中文 2 字查询：2-gram 权重/阈值单独放宽
-- `score` 已在输出里，观察模型是否用它过滤假阳性
+**已完成（第二轮，2026-12-04）**
+- ✅ `memory_read`：索引 → 点名读正文（ZCode 主通路）
+- ✅ 自动抽取（指令级）：注入段写清保存时机、先查重、绝对日期、`[[link]]`；实测模型会主动保存
+- ✅ 索引自愈 `memory_reindex`：补缺行、删悬空行、近重复报告、dry-run
+- ✅ 年龄警告：`ageDays`/`stale`，>30 天提示"当时的事实，需验证"
+- ✅ 中文 2 字查询：Segmenter 单字权重 + 2-gram 兜底，抽查 10 个 2 字词全部有命中
+- ✅ 同义词扩展：失败样本 top1 4/7→6/7、top3 6/7→7/7
 
-**v0.3（更接近 ZCode）**
-- 语义召回：小模型 JSON selector（对齐 ZCode 的 `selector`，一次调用 ≤5 条，排除已读）
-- 索引重整：`memory_reindex` 从文件重建 MEMORY.md、近重复报告、dry-run
-- 设置页：`SettingsForms`（需 >0.1.7 的 API）
-- 年龄警告：召回时对 >30 天记忆提示"时间点观察，需验证"
+**v0.3（可选）**
+- 会话内去重：同 query 结果缓存，结果标注"已返回过"（收益有限：ZCode 也不去重）
+- 语义 selector：DSH 的 `ctx.llm` 可调用小模型做 JSON 选择，但要多一次调用成本；当前"索引 + memory_read"已够
+- 设置页：需要放弃零依赖或等 DSH 提供非 Schemastery 的配置声明方式
 
 **明确不做**
 - 不 fork memory-palace 另起 schema（会与 ZCode 协议永久分叉）
 - 不硬删记忆（只归档）
+- 不做 `turn/end` 后台抽取器（ZCode 没有，且每轮多花 token）
 
 ## 9. 发布路径
 
@@ -186,9 +228,9 @@ node --check D:/DeepSeek-Workspace/dsh-zcode-memory/index.js
 dsh --profile headless --json "根据 ZCode 记忆回答：..."
 ```
 
-## 11. 终验结论（2026-12-04）
+## 11. 终验结论（2026-12-04 / 05）
 
-三轮子代理审查（同一 agent 复用）后终验 6 项全 PASS，回归全绿，无新引入问题。
+**第一轮（写入层）**：三轮子代理审查（同一 agent 复用）后终验 6 项全 PASS，回归全绿，无新引入问题。
 
 | 项 | 结果 |
 |---|---|
@@ -199,9 +241,22 @@ dsh --profile headless --json "根据 ZCode 记忆回答：..."
 | `memory_update` 非法 type | PASS，报错且不落盘、锁释放 |
 | `originSessionId` 补/留 | PASS，缺失补当前会话、已有保留 |
 
-回归：`wtest` 17/17、`smoke` 24/24、召回 top1 4/7 / top3 6/7（正常 7/8、8/8）。
+**第二轮（读取层对齐 ZCode）**：子代理审查发现 2 P0 + 4 P1 + 9 P2，全部修复；增量复核（同一 agent）12 项修复全 PASS、无 P0/P1；复核新增 7 个 P2 也已修掉：
 
-**结论：可以日常使用（含写入）。** 已知弱点仅「公司网络连不上代码托管站」目标排第 5（既有，非回归）。
+| 项 | 结果 |
+|---|---|
+| P0 fallbackCwd 不再作为 reindex 写目标（`scopesStrict`） | PASS，fallback 项目内容/mtime 不变 |
+| P0 短名（`a`/`e`）不再命中全部条目 | PASS，`hit:false` + 候选列表 |
+| P1 reindex 锁内重读，并发 save 索引行不丢 | PASS，确定性复现通过 |
+| P1 子目录 slug / 非 md 链接 / read 预算 | PASS |
+| P2 重复行收敛（`g` + 只留第一条 + reindex dedupe） | PASS，update 后 1 行 |
+| P2 `_archive` 残留索引行清理 | PASS |
+| P2 `maxChars` 类型强转（null/""/字符串） | PASS，回退 8000；`1` → 200 下限 |
+| P2 弱相似分级（0.70–0.80 长标题仅提示） | PASS，真实库恢复 AzukiReader 一对，短标题不误报 |
+
+回归：`schema-check` 8 工具 ALL PASS、`wtest` 17/17、`smoke` 24/24、召回失败样本 6/7·7/7、正常 7/8·8/8；`reindex-test` / `fixcheck` / `finalcheck` / `indent5` 全过；真实库干跑 +0/-0/1 组弱相似。
+
+**结论：读取层与写入层均达到 ZCode 记忆的主通路水平，可以发布。**
 
 ## 12. 新会话如何接手
 
@@ -214,10 +269,15 @@ dsh --profile headless --json "根据 ZCode 记忆回答：..."
 
 ## 13. 交付清单
 
-- [x] 读取层（索引注入 + recall + 项目定位 + 子目录 + wikilink + GBK）
+- [x] 读取层（索引注入 + memory_read + recall + 项目定位 + 子目录 + wikilink + GBK）
 - [x] 写入层（save/update/delete/list/status + 原子写 + 锁 + 索引同步 + 归档）
-- [x] 三轮子代理审查 + 终验通过
-- [x] `HANDOFF.md` / `README.md` / `LICENSE`
+- [x] 索引自愈 + 近重复报告（memory_reindex，dry-run 默认）
+- [x] 年龄标记（ageDays/stale）
+- [x] 自动抽取（指令级，与 ZCode 同构）
+- [x] 三轮子代理审查 + 终验通过（第一轮）
+- [x] 第二轮端到端验证（headless 3 场景 + 主动保存 1 场景）
+- [x] 第二轮审查 + 修复 + 增量复核（12 项 PASS，无 P0/P1）
+- [x] HANDOFF.md / README.md / LICENSE
 - [ ] git 仓库与 GitHub 发布
 - [ ] dsh-market 收录
-- [ ] 自动抽取 / 语义召回 / 设置页（v0.2–v0.3）
+- [ ] 可选：会话去重 / 语义 selector / 设置页

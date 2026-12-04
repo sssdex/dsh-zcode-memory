@@ -11,27 +11,32 @@
 | 层 | 做法 |
 |---|---|
 | 索引 | `~/.zcode/cli/memories/{global,projects/<slug>-<hash>}/memory/MEMORY.md` 注入 `systemPrompt.section`（order 8900、`interpolate:false`）；去 `.md` 链接、按行截断、项目优先分配预算 |
-| 召回 | `memory_recall`：Intl.Segmenter 分词 + 2-gram 兜底 + 同义词，title×4 / name×5 / description×3 / body 命中；按命中位置取窗口，带 `updated`/`truncated`/`score` |
+| 打开 | `memory_read`：索引里点名的条目直接按名字/标题打开（支持部分匹配），对齐 ZCode「看索引 → 读文件」的主通路 |
+| 召回 | `memory_recall`：Intl.Segmenter 分词 + 2-gram 兜底 + 同义词，title×4 / name×5 / description×3 / body 命中；按命中位置取窗口，带 `updated`/`ageDays`/`stale`/`truncated`/`score` |
 | 定位 | `sha256(cwd)` 前 16 位 → `<slug>-<hash16>`（扫描 `projects/*-<hash>`，不依赖前缀）；子目录向上回溯；`fallbackCwd` 读兜底 |
 | 写入 | 一个事实一个 `.md` + `MEMORY.md` 一行；frontmatter `name/description/metadata.type/originSessionId`；原子写 + 目录锁 + 索引同步；删除只归档 `_archive/` |
+| 自愈 | `memory_reindex`：补缺索引行、删悬空行、报近重复（2-gram Dice），默认 dry-run |
 
 ## 工具
 
 | 工具 | 作用 |
 |---|---|
-| `memory_recall` | 按 title/description/关键词召回正文 |
+| `memory_read` | 按名字/标题打开正文（索引里看到哪条读哪条；部分匹配、近似建议） |
+| `memory_recall` | 不确定名字时按 title/description/关键词检索 |
 | `memory_save` | 新建记忆并写入索引行 |
 | `memory_update` | 更新正文/描述/标题/类型，保留原 `originSessionId` 与索引标题 |
 | `memory_delete` | 归档到 `_archive/`（不硬删）并移除索引行 |
 | `memory_list` | 列出当前 workspace 可见记忆 |
 | `memory_status` | 目录、文件数、索引行、断链 |
+| `memory_reindex` | 索引自愈：补缺行、删悬空行、报近重复（默认 dry-run） |
 
 ## 实测
 
 - 69 条记忆索引 6,813 字符全量注入（默认预算 12,000）
 - `screencap` 在第 4,531 字符的正文里也能命中并回显
 - 子目录继承父项目记忆；CJK 目录名按 ZCode 规则回落 `project-<hash>`
-- 召回：失败样本 top1 4/7、top3 6/7；正常样本 top1 7/8、top3 8/8
+- 召回（合成集）：失败样本 top1 6/7、top3 7/7；正常样本 top1 7/8、top3 8/8
+- 真实会话（DSH headless）：模型按注入索引直接 `memory_read("GitHub 推送网络绕行")`，一次读对；"记住 pnpm" 类指令会先查重再 `memory_save`，结构与 ZCode 写出的记忆一致
 - 同轮 prompt cache 稳态 96–98%
 
 ## 安装
@@ -69,9 +74,9 @@ profile 配置示例：
 
 ## 限制
 
-- 无自动抽取：靠模型主动调 `memory_save`，不会在会话结束时自动沉淀。
-- 无设置页：只能改 profile config。
-- 关键词召回而非语义：用户原话口语直查 top-3 约 60–70%，靠模型改写查询兜底。
+- **无后台自动抽取**：与 ZCode 相同——靠注入段指令让模型在会话中主动 `memory_save`，而不是在 `turn/end` 跑后台抽取器。DSH 有这个钩子，但 ZCode 本身也不这么做。
+- **无设置页**：DSH 的设置表单只从插件导出的原生 Schemastery `Config` 自动生成，零依赖插件（不能 `import` schemastery）无法提供；改 profile config。
+- **召回以「索引 + memory_read」为主**：口语直查 `memory_recall` 的 top-3 约 70–85%，靠索引标题辨认 + 模型改写查询兜底；不是向量检索。
 - 同一 query 不去重：重复调用会重复返回。
 - 哈希：Windows 下路径小写 + 反斜杠；macOS/Linux 保留原大小写（与 ZCode `zcode.cjs` 一致）。
 

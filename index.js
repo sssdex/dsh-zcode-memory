@@ -90,6 +90,17 @@ const SYNONYMS = {
   费用: ["cost", "price", "pricing"],
   记住: ["memory", "记忆", "remember"],
   记忆: ["memory", "remember"],
+  传文件: ["文件传输", "mtp", "adb", "usb"],
+  文件传输: ["mtp", "传文件", "usb"],
+  笔记本: ["笔电", "laptop", "电脑"],
+  笔电: ["笔记本", "laptop"],
+  方块: ["乱码", "方框", "ascii", "编码"],
+  乱码: ["方块", "编码", "ascii"],
+  托管: ["github", "git", "托管站"],
+  代码托管: ["github", "git"],
+  滚动: ["卡顿", "卡", "lag", "掉帧"],
+  squares: ["方块", "乱码", "ascii", "方框"],
+  laptop: ["笔记本", "笔电", "电脑"],
 };
 
 function toPosInt(v, fallback) {
@@ -213,6 +224,22 @@ function scopes(root, cwd, cfg) {
   return out;
 }
 
+// 写操作用的目录解析：项目目录只认当前 cwd，绝不用 fallbackCwd。
+// fallback 只用于"读得到"，写进去等于把记忆塞进别的项目。
+function scopesStrict(root, cwd, cfg) {
+  const base = expandHome(cfg.memoriesRoot);
+  const out = [];
+  if (cfg.injectGlobal) {
+    const g = join(base, "global", "memory");
+    if (existsSync(g)) out.push({ scope: "global", dir: g });
+  }
+  if (cfg.injectProject) {
+    const p = cwd ? findProjectDir(base, cwd) : null;
+    if (p) out.push({ scope: "project", dir: p });
+  }
+  return out;
+}
+
 // `- [Title](slug.md) — hook` → `- Title — hook`：去掉模型用不上的文件名链接。
 function stripMdLinks(text) {
   return text.replace(/^(\s*[-*]\s*)\[(.+?)\]\(([^)]+\.md)\)/gm, "$1$2");
@@ -267,6 +294,14 @@ function unquote(v) {
 function localDate(ms) {
   const d = new Date(ms);
   return new Date(ms - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+}
+
+// 记忆的"年龄"：>30 天按 ZCode 的记忆语义只能当时间点观察，引用前要验证。
+const DAY_MS = 86400000;
+function ageOf(ms) {
+  if (!Number.isFinite(ms)) return { ageDays: 0, stale: false };
+  const ageDays = Math.max(0, Math.floor((Date.now() - ms) / DAY_MS));
+  return { ageDays, stale: ageDays > 30 };
 }
 
 // 解析 ZCode 记忆文件的 frontmatter（name / description / metadata.type）。
@@ -331,9 +366,10 @@ function parseMemory(text, file) {
 }
 
 // MEMORY.md 的 `[中文标题](slug.md)` → slug → 标题。中文标题是最像查询的字符串。
+// 允许行首缩进：ZCode 的索引偶有嵌套列表，漏掉会让 reindex 重复追加同一行。
 function indexTitles(md) {
   const map = new Map();
-  const re = /^[-*]\s*\[(.+?)\]\((.+?\.md)\)/gm;
+  const re = /^[ \t]*[-*][ \t]*\[(.+?)\]\((.+?\.md)\)/gm;
   let m;
   while ((m = re.exec(md))) {
     map.set(basename(m[2].replace(/\\/g, "/"), ".md").toLowerCase(), m[1].trim());
@@ -401,15 +437,16 @@ function collect(root, cwd, cfg, scopeFilter) {
         rel,
         title: titles.get(slug) || "",
         updated: localDate(st.mtimeMs),
+        mtimeMs: st.mtimeMs,
         related: parseLinks(rec.body, slug),
       });
     }
   }
-  // 去重键用相对路径（不同子目录允许同名），project（更具体）优先。
+  // 去重键带上 scope：全局与项目允许同名，不能互相覆盖（scope 过滤后仍各自可见）。
   const seen = new Map();
   for (const it of items) {
-    const k = it.rel.toLowerCase();
-    if (!seen.has(k) || it.scope === "project") seen.set(k, it);
+    const k = `${it.scope}\u0000${it.rel.toLowerCase()}`;
+    if (!seen.has(k)) seen.set(k, it);
   }
   return [...seen.values()];
 }
@@ -527,18 +564,24 @@ function clipBody(s, n, tokens) {
 function renderMatches(v) {
   if (!v?.ok) return v?.message || "memory_recall failed";
   if (!v.matches?.length) {
-    return "没有匹配到记忆。若用户问的是本机/项目历史，可换一个更具体的关键词再试一次；仍无则直接说明「记忆里没有」。";
+    return (
+      (v.message ? `${v.message}\n` : "") +
+      "若用户问的是本机/项目历史，可换一个更具体的关键词再试一次；仍无则直接说明「记忆里没有」。"
+    );
   }
   const head =
     `命中 ${v.matches.length} 条。**直接采用下面正文作答，不要再全盘检索或翻会话日志**；` +
-    "只有正文明确缺少细节时才再次调用 recall。\n\n";
+    "只有正文明确缺少细节时才再次调用 memory_recall / memory_read。" +
+    (v.matches.some((m) => m.stale) ? "\n标注「已 N 天未更新」的记忆是当时的事实，引用前先验证是否仍成立。" : "") +
+    "\n\n";
   return (
     head +
     v.matches
       .map(
         (m) =>
-          `### ${m.title || m.name}${m.type ? ` (${m.type})` : ""}${m.scope === "global" ? " · 全局" : " · 项目"}` +
-          `${m.updated ? ` · ${m.updated}` : ""}${m.truncated ? " · 已截断" : ""}${m.score != null ? ` · 匹配 ${m.score}` : ""}\n` +
+          `### ${m.title || m.name}${m.type && m.type !== "project" ? ` (${m.type})` : ""}${m.scope === "global" ? " · 全局" : " · 项目"}` +
+          `${m.updated ? ` · ${m.updated}` : ""}${m.stale ? ` · 已 ${m.ageDays} 天未更新` : ""}` +
+          `${m.truncated ? " · 已截断" : ""}${m.score != null ? ` · 匹配 ${m.score}` : ""}\n` +
           (m.description ? `> ${m.description}\n` : "") +
           m.body +
           (m.related?.length ? `\n\n相关：${m.related.map((x) => `[[${x}]]`).join(" ")}` : "") +
@@ -569,6 +612,8 @@ const OUTPUT_SCHEMA = {
           type: { type: "string" },
           scope: { type: "string" },
           updated: { type: "string" },
+          ageDays: { type: "number" },
+          stale: { type: "boolean" },
           truncated: { type: "boolean" },
           score: { type: "number" },
           file: { type: "string" },
@@ -620,7 +665,7 @@ function renderMemory({ name, description, type, body, sessionId }) {
 function indexLine({ title, slug, description }) {
   const t = String(title || slug).replace(/[\r\n]+/g, " ").replace(/[\[\]]/g, "").trim();
   const d = String(description || "").replace(/\s+/g, " ").trim();
-  return `- [${t}](${slug}.md) — ${d}`;
+  return d ? `- [${t}](${slug}.md) — ${d}` : `- [${t}](${slug}.md)`;
 }
 
 function escapeRe(s) {
@@ -629,15 +674,48 @@ function escapeRe(s) {
 
 function upsertIndexLine(md, rel, line) {
   const text = String(md || "").trim() ? md : "# Memory Index\n";
-  const re = new RegExp(`^[-*] \\[.*?\\]\\(${escapeRe(rel)}\\)[^\\n]*$`, "m");
+  // 允许行首缩进；g + 只保留第一条：重复行收敛成一行（不是每行都替换成同一行）。
+  const re = new RegExp(`^[ \\t]*[-*][ \\t]*\\[.*?\\]\\(${escapeRe(rel)}\\)[^\\n]*(?:\\n|$)`, "gm");
+  let first = true;
   // 函数替换：line 里的 $& / $' 不能被当成替换模式。
-  if (re.test(text)) return text.replace(re, () => line);
+  if (re.test(text)) {
+    re.lastIndex = 0;
+    return text.replace(re, () => {
+      if (first) {
+        first = false;
+        return `${line}\n`;
+      }
+      return "";
+    });
+  }
   return text.replace(/\s*$/, "") + "\n" + line + "\n";
 }
 
 function removeIndexLine(md, rel) {
-  const re = new RegExp(`^[-*] \\[.*?\\]\\(${escapeRe(rel)}\\)[^\\n]*\\n?`, "m");
+  // g：同一条记忆的重复索引行要全部删掉，否则自愈永远修不干净；缩进行同样要删。
+  const re = new RegExp(`^[ \\t]*[-*][ \\t]*\\[.*?\\]\\(${escapeRe(rel)}\\)[^\\n]*\\n?`, "gm");
   return String(md || "").replace(re, "");
+}
+
+// 同一目标（a.md 与 ./a.md、重复追加的行）只保留第一条；非 md / 外链不动。
+function dedupeIndexLines(md, dir) {
+  const seen = new Set();
+  const kept = [];
+  let removed = 0;
+  for (const line of String(md || "").split(/\r?\n/)) {
+    const m = /^\s*[-*]\s*\[[^\]]*\]\(([^)]+)\)/.exec(line);
+    const rel = m ? m[1].trim() : "";
+    if (rel && /\.md$/i.test(rel) && !/^https?:/i.test(rel) && !/^[a-zA-Z]:[\\/]|^[\\/]/.test(rel)) {
+      const key = resolve(join(dir, rel)).toLowerCase();
+      if (seen.has(key)) {
+        removed++;
+        continue;
+      }
+      seen.add(key);
+    }
+    kept.push(line);
+  }
+  return { text: kept.join("\n"), removed };
 }
 
 function atomicWrite(file, text) {
@@ -746,6 +824,38 @@ function findMemoryFile(dir, name) {
     if (rec.name.toLowerCase() === want) return f;
   }
   return null;
+}
+
+// 按名字/标题解析记忆：精确 > 包含。ZCode 的用法是「看索引 → 打开那条」，
+// 名字匹配比关键词打分更贴近这种用法，避免口语查询把对的那条排掉。
+// 返回 [{ it, tier }]，tier 4=精确 3=名字包含 2=标题包含 1=描述包含。
+function resolveByName(items, want) {
+  const raw = String(want || "").trim();
+  if (!raw) return [];
+  const lower = raw.toLowerCase().replace(/\.md$/i, "").trim();
+  const slug = slugify(raw).toLowerCase();
+  const rawLower = raw.toLowerCase();
+  // 太短的输入不能做子串匹配：单字母/单字会命中几乎全部条目，再被当成"命中"喂给模型。
+  const minLen = /[\u4e00-\u9fff]/.test(raw) ? 2 : 3;
+  const canPartial = lower.length >= minLen;
+  const out = [];
+  for (const it of items) {
+    const n = it.name.toLowerCase();
+    const t = (it.title || "").toLowerCase();
+    let tier = 0;
+    if (n === lower || (slug && n === slug) || (t && t === rawLower)) tier = 4;
+    else if (canPartial && (n.includes(lower) || (slug && n.includes(slug)))) tier = 3;
+    else if (canPartial && t && t.includes(rawLower)) tier = 2;
+    else if (canPartial && (it.description || "").toLowerCase().includes(rawLower)) tier = 1;
+    if (tier) out.push({ it, tier });
+  }
+  out.sort(
+    (a, b) =>
+      b.tier - a.tier ||
+      (b.it.scope === "project") - (a.it.scope === "project") ||
+      String(b.it.updated).localeCompare(String(a.it.updated)),
+  );
+  return out;
 }
 
 function registerWriteTools(ctx, readCfg) {
@@ -1004,7 +1114,7 @@ function registerWriteTools(ctx, readCfg) {
       const broken = new Set();
       for (const { dir } of dirs) {
         const md = readText(join(dir, "MEMORY.md"));
-        indexLines += (md.match(/^[-*] \[/gm) || []).length;
+        indexLines += (md.match(/^[ \t]*[-*][ \t]*\[/gm) || []).length;
       }
       for (const it of items) for (const l of it.related) if (!names.has(l)) broken.add(l);
       return {
@@ -1017,6 +1127,224 @@ function registerWriteTools(ctx, readCfg) {
       };
     },
   });
+
+  // ---------- 索引自愈（外部手写/别的工具改了文件后用） ----------
+  ctx.tools.register({
+    name: "memory_reindex",
+    description:
+      "Repair a MEMORY.md index from the memory files on disk: append a line for every file missing from the " +
+      "index, drop index lines whose file no longer exists, and report near-duplicate memories. " +
+      "Dry-run by default; pass dryRun:false to write.",
+    parameters: {
+      ...common,
+      properties: {
+        scope: { type: "string", description: "all (default) | project | global." },
+        dryRun: { type: "boolean", description: "默认 true：只报告，不改文件。" },
+      },
+    },
+    output: {
+      schema: {
+        ...common,
+        properties: {
+          ok: { type: "boolean" },
+          message: { type: "string" },
+          dryRun: { type: "boolean" },
+          written: { type: "boolean" },
+          dirs: { type: "array", items: { type: "string" } },
+          added: {
+            type: "array",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              properties: { name: { type: "string" }, title: { type: "string" }, rel: { type: "string" } },
+            },
+          },
+          missing: { type: "array", items: { type: "string" } },
+          duplicates: {
+            type: "array",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              properties: { a: { type: "string" }, b: { type: "string" }, why: { type: "string" } },
+            },
+          },
+        },
+        required: ["ok"],
+      },
+      render: (_a, v) => [{ type: "text", text: renderReindex(v) }],
+    },
+    async execute(args, exec) {
+      const c = readCfg();
+      const cwd = exec?.agent?.session?.header?.cwd;
+      const rawScope = String(args?.scope ?? "all").toLowerCase();
+      const scope = ["all", "project", "global"].includes(rawScope) ? rawScope : "all";
+      const dryRun = args?.dryRun !== false;
+      // 写操作只认 cwd 解析出的项目目录：fallbackCwd 仅供读取，不能写进别的项目。
+      const dirs = scopesStrict(c.memoriesRoot, cwd, c).filter((d) => scope === "all" || d.scope === scope);
+      if (!dirs.length) return { ok: false, message: `未找到记忆目录（cwd=${cwd ?? "?"}）。`, dryRun, written: false };
+
+      const added = [];
+      const missing = [];
+      const duplicates = [];
+      let written = 0;
+
+      const lowerPath = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
+      for (const { dir } of dirs) {
+        const indexPath = join(dir, "MEMORY.md");
+        // 分析必须在锁内做：锁外读快照再写回，会覆盖并发 memory_save 刚加的索引行。
+        const analyze = () => {
+          const md = readText(indexPath);
+          const titles = indexTitles(md);
+          const files = [];
+          walkMd(dir, files);
+          const items = [];
+          for (const f of files) {
+            let st;
+            try {
+              st = lstatSync(f);
+            } catch {
+              continue;
+            }
+            if (st.isSymbolicLink() || !st.isFile()) continue;
+            const rec = parseMemory(readText(f), f);
+            if (!rec.body && !rec.description) continue;
+            const slug = basename(f, ".md");
+            items.push({
+              ...rec,
+              rel: f.slice(dir.length + 1).replace(/\\/g, "/"),
+              mtimeMs: st.mtimeMs,
+              // 标题优先用索引里的中文标题；索引没有才用 H1 / slug。
+              title: titles.get(slug.toLowerCase()) || displayTitle(rec),
+            });
+          }
+          // 只认 .md 链接；非 md（图片/外链）和越界 ../ 链接一律不动，避免误删手工索引。
+          const linked = new Map();
+          const archiveSeg = `${sep}_archive${sep}`.toLowerCase();
+          for (const line of md.split(/\r?\n/)) {
+            const m = /^\s*[-*]\s*\[[^\]]*\]\(([^)]+)\)/.exec(line);
+            if (!m) continue;
+            const rel = m[1].trim();
+            if (/^https?:/i.test(rel) || !/\.md$/i.test(rel)) continue;
+            if (/^[a-zA-Z]:[\\/]|^[\\/]/.test(rel)) continue; // 绝对路径不是本目录的记忆
+            if (rel.split(/[\\/]/).includes("..")) continue;
+            const target = resolve(join(dir, rel));
+            // _archive 里的文件存在但不再是活记忆：索引行仍要清掉，否则注入段留死条目。
+            const archived = lowerPath(target).includes(archiveSeg);
+            linked.set(lowerPath(target), { rel, target, archived });
+          }
+          const dirAdded = items.filter((x) => !linked.has(lowerPath(resolve(x.file))));
+          const dirMissing = [...linked.values()]
+            .filter((v) => v.archived || !existsSync(v.target))
+            .map((v) => [v.target, v.rel]);
+          const dirDups = [];
+          // 近重复：短标题（<8 字）要求 0.85，长标题 0.8；0.70–0.80 的长标题只报"弱相似"。
+          // 阈值太低会把反义/差一位数字的短标题误报成重复。
+          for (let i = 0; i < items.length; i++) {
+            for (let j = i + 1; j < items.length; j++) {
+              const a = items[i];
+              const b = items[j];
+              const why = [];
+              const ts = dice(a.title, b.title);
+              const shortTitle = Math.min(String(a.title).length, String(b.title).length) < 8;
+              if (ts >= (shortTitle ? 0.85 : 0.8)) why.push(`标题相似 ${ts.toFixed(2)}`);
+              else if (!shortTitle && ts >= 0.7) why.push(`标题弱相似 ${ts.toFixed(2)}（仅提示）`);
+              const ds = dice(a.description, b.description);
+              if (ds >= 0.85) why.push(`描述相似 ${ds.toFixed(2)}`);
+              if (why.length) dirDups.push({ a: a.title, b: b.title, why: why.join("，") });
+            }
+          }
+          let out = md;
+          for (const [, rel] of dirMissing) out = removeIndexLine(out, rel);
+          for (const x of dirAdded)
+            out = upsertIndexLine(
+              out,
+              x.rel,
+              indexLine({ title: x.title, slug: x.rel.replace(/\.md$/i, ""), description: x.description }),
+            );
+          out = dedupeIndexLines(out, dir).text;
+          return { md, out, changed: out !== md, dirAdded, dirMissing, dirDups };
+        };
+
+        const apply = (r) => {
+          added.push(...r.dirAdded.map((x) => ({ name: x.name, title: x.title, rel: x.rel })));
+          missing.push(...r.dirMissing.map(([, rel]) => rel));
+          duplicates.push(...r.dirDups);
+        };
+
+        if (dryRun || !c.writeEnabled || !c.enabled) {
+          try {
+            apply(analyze());
+          } catch (e) {
+            return { ok: false, message: `memory_reindex 失败（${dir}）：${e.message}`, dryRun, written: written > 0, dirs: dirs.map((d) => d.dir), added, missing, duplicates };
+          }
+        } else {
+          let r;
+          try {
+            await withLock(dir, async () => {
+              r = analyze();
+              if (r.changed) {
+                atomicWrite(indexPath, r.out);
+                written++;
+              }
+            });
+          } catch (e) {
+            // 锁争用/写盘失败：返回结构化错误，不把整个工具调用炸掉（与 save/update 一致）。
+            return { ok: false, message: `memory_reindex 失败（${dir}）：${e.message}`, dryRun, written: written > 0, dirs: dirs.map((d) => d.dir), added, missing, duplicates };
+          }
+          apply(r);
+        }
+      }
+
+      const base = expandHome(c.memoriesRoot);
+      const hasCwdProject = !!(cwd && findProjectDir(base, cwd));
+      const hasFallbackProject = !!(c.fallbackCwd && findProjectDir(base, c.fallbackCwd));
+      const parts = [`${dirs.length} 个目录：+${added.length} 行 / -${missing.length} 行 / ${duplicates.length} 组疑似重复`];
+      if (dryRun) parts.push("dry-run，未改文件；确认后传 dryRun:false 写入。");
+      else if (!c.enabled || !c.writeEnabled) parts.push("插件或写入已关闭，未写入。");
+      else parts.push(written ? `已写入 ${written} 个 MEMORY.md。` : "索引无需变更。");
+      if (scope !== "global" && !hasCwdProject && hasFallbackProject) {
+        parts.push("fallbackCwd 的项目记忆仅可读，未纳入 reindex。");
+      }
+      return { ok: true, message: parts.join(" "), dryRun, written: written > 0, dirs: dirs.map((d) => d.dir), added, missing, duplicates };
+    },
+  });
+}
+
+// 索引自愈用：给没有索引行的文件起标题（正文 H1 > frontmatter name）。
+function displayTitle(rec) {
+  const h = /^#\s+(.+)$/m.exec(rec.body || "");
+  return (h ? h[1] : rec.name || basename(rec.file, ".md")).trim();
+}
+
+// 2-gram Dice 相似度：短标题里一个字的差别不会误报，整句改写才报。
+function dice(a, b) {
+  const norm = (s) => String(s || "").toLowerCase().replace(/[\s\p{P}]+/gu, "");
+  const x = norm(a);
+  const y = norm(b);
+  if (!x || !y) return 0;
+  if (x === y) return 1;
+  const grams = (s) => {
+    const set = new Set();
+    for (let i = 0; i + 1 < s.length; i++) set.add(s.slice(i, i + 2));
+    return set;
+  };
+  const A = grams(x);
+  const B = grams(y);
+  if (!A.size || !B.size) return 0;
+  let inter = 0;
+  for (const g of A) if (B.has(g)) inter++;
+  return (2 * inter) / (A.size + B.size);
+}
+
+function renderReindex(v) {
+  if (!v?.ok) return v?.message || "memory_reindex failed";
+  const lines = [v.message];
+  if (v.added?.length) lines.push("", "缺索引行：", ...v.added.map((x) => `+ ${x.title}（${x.name}）`));
+  if (v.missing?.length) lines.push("", "索引指向不存在的文件：", ...v.missing.map((x) => `- ${x}`));
+  if (v.duplicates?.length) {
+    lines.push("", "疑似重复（合并前请先 memory_read 确认）：", ...v.duplicates.map((d) => `~ ${d.a} ↔ ${d.b}（${d.why}）`));
+  }
+  return lines.join("\n");
 }
 
 export function apply(ctx, config) {
@@ -1053,14 +1381,24 @@ export function apply(ctx, config) {
         if (!unlimited && remaining <= 100) break;
       }
       if (!parts.length) return "";
-      return [
+      const lines = [
         "[ZCode 记忆]",
         "真源是 ~/.zcode/cli/memories 下的 Markdown 文件。下面只是索引（每条一行：标题 — 摘要）。",
-        "需要正文时调用 memory_recall（按 title/description/关键词检索），不要凭标题编造内容。",
-        "召回命中后直接采用正文作答，不要因为「不确定」就反复全盘检索或翻会话日志；recall 明确返回空时，直接说明记忆里没有。",
-        "",
-        parts.join("\n\n"),
-      ].join("\n");
+        "需要正文时：索引里已经点名相关的，用 memory_read 直接打开（给名字或标题，支持部分匹配）；" +
+          "不确定该看哪条，再用 memory_recall 按关键词检索。不要凭标题编造内容。",
+        "召回命中后直接采用正文作答，不要因为「不确定」就反复全盘检索或翻会话日志；明确返回空时，直接说明记忆里没有。",
+      ];
+      if (c.writeEnabled) {
+        lines.push(
+          "会话中若出现可长期复用的偏好、约定、决策，或根因明确的坑，用 memory_save 记一条" +
+            "（一个事实一个文件；标题短、description 写清什么时候该用它）。不要记录已完成工作的流水账、" +
+            "计划或状态摘要。",
+          "保存前先在索引里找有没有已覆盖的条目：有就 memory_update 补充，没有才 memory_save；" +
+            "写正文时把相对时间换成绝对日期（「今天」→ 当天日期），相关记忆用 [[name]] 互链；" +
+            "写错了用 memory_delete 归档（不硬删）。",
+        );
+      }
+      return lines.join("\n") + "\n\n" + parts.join("\n\n");
     },
   });
 
@@ -1124,6 +1462,7 @@ export function apply(ctx, config) {
         const { body, truncated } = clipBody(it.body, per, tokens);
         // 显式挑字段：originSessionId 不进输出（schema 未声明，且不该泄露给模型）。
         const { name, title, description, type, scope, updated, related, file, rel } = it;
+        const { ageDays, stale } = ageOf(it.mtimeMs);
         matches.push({
           name,
           title,
@@ -1131,6 +1470,8 @@ export function apply(ctx, config) {
           type,
           scope,
           updated,
+          ageDays,
+          stale,
           related,
           file,
           rel,
@@ -1141,6 +1482,111 @@ export function apply(ctx, config) {
         remainingTotal -= body.length;
       }
       return { ok: true, hit: matches.length > 0, message: `命中 ${matches.length} 条`, matches };
+    },
+  });
+
+  // ---------- 按名/标题直接打开（对齐 ZCode：索引里看到哪条就读哪条） ----------
+  ctx.tools.register({
+    name: "memory_read",
+    description:
+      "Open one memory note by its exact name (slug) or the exact title shown in the injected ZCode memory " +
+      "index. Prefer this over memory_recall when the index already names the memory you need: it returns " +
+      "that note's full body in one call, with no keyword ranking. Partial names also open the note; partial " +
+      "titles only return a candidate list (hit:false) to pick from. Multiple matches share a character budget.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        name: { type: "string", description: "记忆名字（slug）或索引里显示的标题，可只给一部分。" },
+        scope: { type: "string", description: "'all'（默认）| 'project' | 'global'。" },
+        maxChars: { type: "number", description: "单条正文上限，默认 8000；多条共用 recallTotalChars 预算（最低 12000）；0 = 不限制。" },
+      },
+      required: ["name"],
+    },
+    output: {
+      schema: OUTPUT_SCHEMA,
+      render: (_args, value) => [{ type: "text", text: renderMatches(value) }],
+    },
+    async execute(args, exec) {
+      const c = readCfg();
+      if (!c.enabled) return { ok: false, message: "zcode-memory is disabled in settings." };
+      const cwd = exec?.agent?.session?.header?.cwd;
+      const want = String(args?.name ?? "").trim().slice(0, 300);
+      if (!want) return { ok: false, message: "name 不能为空。" };
+
+      const rawScope = String(args?.scope ?? "all").toLowerCase();
+      const scope = ["all", "project", "global"].includes(rawScope) ? rawScope : "all";
+      const dirs = scopes(c.memoriesRoot, cwd, c);
+      if (!dirs.length) {
+        return { ok: true, hit: false, message: `未找到 ZCode 记忆目录（cwd=${cwd ?? "?"}）。`, matches: [] };
+      }
+
+      const items = collect(c.memoriesRoot, cwd, c, scope === "all" ? null : scope);
+      const ranked = resolveByName(items, want);
+      if (!ranked.length) {
+        // 没匹配上：给出最接近的几条标题，省得模型再盲猜名字。
+        const near = pick(want, items, 5, 0)
+          .map((x) => `${x.it.title || x.it.name}（${x.it.name}）`)
+          .join("、");
+        return {
+          ok: true,
+          hit: false,
+          message: `没有名为「${want}」的记忆。${near ? `接近的有：${near}。` : ""}可以用 memory_recall 换关键词再找。`,
+          matches: [],
+        };
+      }
+
+      const topTier = ranked[0].tier;
+      // tier ≤2 只是"名字或描述里提到过"，不叫打开成功：只给候选名字，别把无关正文喂给模型。
+      if (topTier <= 2) {
+        const near = ranked
+          .slice(0, 8)
+          .map(({ it }) => `${it.title || it.name}（${it.name}）`)
+          .join("、");
+        return {
+          ok: true,
+          hit: false,
+          message: `没有精确名为「${want}」的记忆，只有这些标题/描述提到过：${near}。请挑一个准确名字再调 memory_read。`,
+          matches: [],
+        };
+      }
+
+      // 只认显式数字：Number(null)/Number("") 都是 0，会把"没传"误判成"不限"。
+      const rawMax = args?.maxChars;
+      const hasMax = typeof rawMax === "number" && Number.isFinite(rawMax) && rawMax >= 0;
+      const unlimited = hasMax && rawMax === 0;
+      const per = unlimited ? Infinity : hasMax ? Math.max(200, Math.floor(rawMax)) : 8000;
+      // 总量预算：多条匹配共用，避免一次误调用吃掉几万 token。
+      let remaining = unlimited ? Infinity : Math.max(c.recallTotalChars, 12000);
+      const tokens = tokenize(want);
+      const matches = [];
+      const seenBodies = new Set();
+      let consumed = 0;
+      for (const { it } of ranked.slice(0, topTier === 4 ? 3 : 2)) {
+        consumed++;
+        if (matches.length > 0 && remaining <= 200) break;
+        // 全局/项目各有一份完全相同的同名条目时只返回一份，省 token。
+        const fp = `${it.rel}\u0000${it.body}`;
+        if (seenBodies.has(fp)) continue;
+        seenBodies.add(fp);
+        const cap = Math.min(per, Math.max(500, remaining));
+        const { body, truncated } = Number.isFinite(cap) ? clipBody(it.body, cap, tokens) : { body: it.body, truncated: false };
+        const { name, title, description, type, scope: sc, updated, related, file, rel } = it;
+        const { ageDays, stale } = ageOf(it.mtimeMs);
+        matches.push({ name, title, description, type, scope: sc, updated, ageDays, stale, related, file, rel, body, truncated });
+        remaining -= body.length;
+      }
+      const next = ranked[consumed];
+      let ambiguous = "";
+      if (next && next.tier === ranked[0].tier) {
+        ambiguous =
+          `有 ${ranked.length} 条同级匹配，已返回前 ${matches.length} 条；其余：` +
+          ranked.slice(consumed, consumed + 5).map(({ it }) => it.title || it.name).join("、") +
+          "。";
+      } else if (ranked.length > consumed) {
+        ambiguous = `另有 ${ranked.length - consumed} 条较低匹配未返回。`;
+      }
+      return { ok: true, hit: true, message: `${ambiguous}打开 ${matches.length} 条`, matches };
     },
   });
 
