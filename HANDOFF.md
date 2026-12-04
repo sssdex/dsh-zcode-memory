@@ -630,11 +630,39 @@ ZCODE_MEMORY_DEBUG=1 dsh --profile headless \
 - `workspaceIdentity` 场景的目录命名可能不同（取决于 DSH 是否暴露 identity）。
 - **子代理隔离的边界**：`memory_*`、`memory_reindex`、`write/edit/apply_patch`（含 `MEMORY.md` 与 `Move to`）已在插件层拒绝；`bash`/`pwsh` 重定向、`run_code` 无法可靠解析，读类工具也未拦。要强隔离应走 DSH 沙箱/fs 策略层，README 已如实标注，不要写成「完全隔离」。
 
-## 19. v0.7 待办交接
+## 19. 第七轮：P2 11 项落地（v0.7.0，2026-12-05）
 
-三轮审查代理的 P2 建议合并去重后剩 11 项，已单独整理成 **`HANDOFF-P2-v0.7.md`**（同目录）：
-优先级、证据行号、修法、验收标准、不做清单、测试命令都在那份文件里。
+`HANDOFF-P2-v0.7.md` 里的 11 项全部实现，`package.json` 升 0.7.0（协议不变）。
 
-- 基线：`2254acf`（v0.6.0，未 push）。
-- 工作区已有未提交改动：`sessionLog` 新增 `droppedUnextracted/droppedThroughSeq`；`writeExtractState` 加了 60s 节流与「目录已存在不 mkdir」（属于 M1/M3/M12 的前两步）。
-- 接手时先读 `HANDOFF-P2-v0.7.md` §5，不要重复调查 `zcode.cjs`。
+### 19.1 修了什么
+
+| 项 | 修法 |
+|---|---|
+| M10 静默丢弃未抽取 backlog | `trimSessionLog` 删除事件前记账：`seq > cursorSeq` 时 `droppedUnextracted++`、`droppedThroughSeq = max(...)`；状态文件与 `memory_status`/`/memory status` 展示「已丢弃 N 条未抽取」。不靠「阻止游标」修（事件已删，阻止只会死循环） |
+| M9 抽取 prompt 预算 | `autoExtractMaxChars` 改为**整个 user prompt** 的预算：manifest、`EXTRACT_SYSTEM`、固定尾句、包装行先扣，剩余才是对话预算；最新用户保底改 `min(1200, max(80, 30%))`；省略说明行长度预先扣除，措辞改为「按预算省略了部分对话内容（工具输出/助手说明）」 |
+| M4 静默重编码 | `memory_save/update/delete`、抽取的 update/replace/create、`memory_reindex` 写前用 `readUtf8Strict`：GBK/BOM 一律拒绝改写并说明「请先转码」；`upsertIndexLine`/`removeIndexLine`/`dedupeIndexLines` 按原文件 EOL 输出，CRLF 不再归一为 LF；replace 归档改 `readFileSync→writeFileSync` 原始字节；reindex 跳过非 UTF-8 目录并在结果 `skipped` 里标注 |
+| M5 路径大小写 | 新增 `pathKey()`：win32 `toLowerCase`、POSIX 保留原大小写；只用于 `isMemoryWriteCall` / `memoryWritePaths`（`normalizeCwd`/`projectHash` 不动，那是协议） |
+| M14 replace 超长 | 旧正文 > 12000 字符时 `w.skip = "replace target too long"`，不调用、不覆盖 |
+| M17 WARNING 字符数 | 字符数改在 `stripMdLinks` 之后取、行截断后再重算（行数判断仍用原始行数），不再高估约 20% |
+| M19 绝对目录 | 注入段追加「项目记忆目录：<abs>」「全局记忆目录：<abs>」（只列存在的 scope，随 cwd 固定、前缀稳定） |
+| M1/M2/M3/M12 可观测性 | 跳过落盘已节流（60s 同因一次）；status 显示 `lastCwd`；时间戳存 ISO、展示转 `localDate`；连续 3 次失败先写 `lastPoison {throughSeq,error,at}` 再清零；每条 write 的 `skip` 存进 `lastWrites`（≤4 条）并在 status 摘要 |
+| M16 manifest 配额 | 项目记忆全量优先（各自按 mtime），剩余额度给全局，总数仍 80 |
+| M26 `metadata:#` | `stampFrontmatter` 的 metadata 行要求冒号后有空白（`(?=[ \t]|$)`），子项 key 同样；`metadata:#x`/`  type:x` 整文件跳过 |
+| M7 `_archive` 加固 | 新增 `safeArchiveDir()`：`_archive` 是 symlink/非目录时替换与删除都拒绝，避免写到记忆根外 |
+
+### 19.2 验证
+
+- `zc-p2-test.mjs` 从 62 项扩到 **96/96 PASS**：新增 M10 记账（10 回合 200→记账 6 条）、M9 prompt 总长（400 字符上限）、M9b 大 manifest 降保底 200、M4（GBK 拒写+字节不变 / CRLF 保留 / reindex 跳过 GBK）、M5（Windows 大小写仍拦截）、M14 skip 可见且不覆盖、M17 两种 `keepIndexLinks` 下的 WARNING 字符数、M19 两个绝对目录、M1 节流（同因 60s 一次落盘）、M2/M3（cwd + 本地日期）、M12 毒丸、M16（100 全局 + 5 项目全在）、M26 两种非法形状、M7 junction 加固。
+- 全量回归：`wtest` 17/17、`smoke` 24/24、`extract`/`abort` 全 true、`index-warn` 4 true、`schema-check` 8 工具 ALL PASS、`standalone` 9 true、`reindex-test`（含 `writeEnabled=false` 降级）、`mr-test`、`eval-recall` 7/8·8/8 全部正常。
+- 桌面版仍需重启（restart-button ↻）才加载新代码。
+
+### 19.3 与 v0.6.0 的剩余差距（做完这 11 项后仍存在）
+
+- 抽取不是 5 轮工具型 Memory Agent（单次 JSON、最多 2 条、无 forget）；
+- 抽取游标不落盘；
+- 无 `workspaceIdentity` 目录定位；
+- 索引/注入的渲染与 WARNING 措辞非逐字符一致；
+- 未实现 `user/project/local` persistent agent memory；
+- 无法与 ZCode 跨进程共享锁。
+
+核心文件协议（索引常驻 → 点名读取 → 按需保存）已对齐。
