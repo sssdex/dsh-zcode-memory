@@ -666,3 +666,31 @@ ZCODE_MEMORY_DEBUG=1 dsh --profile headless \
 - 无法与 ZCode 跨进程共享锁。
 
 核心文件协议（索引常驻 → 点名读取 → 按需保存）已对齐。
+
+
+## 20. 第八轮：剩余差距清零 + 审查 P1/P2（v0.8.0，2026-12-05）
+
+§19.3 的 6 项「剩余差距」全部落地，同时修掉 v0.7 审查代理给出的 1 个 P1 与主要 P2。
+关键依据不是猜：本轮直接读了本机 `D:\zcodeesources\glm\zcode.cjs` 的原生实现。
+
+### 20.1 六项差距
+
+| 项 | 实现 |
+|---|---|
+| 原生渲染逐字符 | 复刻 `formatProjectMemoryIndexContent`/`formatMemoryIndexContent`：去 frontmatter 与**顶层** HTML 注释（围栏内保留）、200 行 / 25,000 字符、`formatBytes`（把字符当字节）、截断行 80 字符预览，WARNING 原文逐字符一致；索引块用原生 `Contents of <path> (user's auto-memory, persists across conversations):`。新增 `promptStyle`（默认 `native`；`plugin` 保留旧中文注入） |
+| 5 轮工具型 Memory Agent + forget | 新增 `runMemoryAgent`：每轮只收一个 JSON，本地执行 `list/search/read/forget` 并回灌结果；最终 writes 支持 `create/update/replace/forget`，`autoExtractMaxWrites` 默认 5；`autoExtractToolAgent:false` 保留单次 JSON |
+| 抽取游标落盘 | `_extract-state.json.cursorBySession[sessionId] = { seq, createdAt }`；只有 `createdAt` 相同才采用，避免 id 重用/seq 重开时整段跳过 |
+| workspaceIdentity | 新增配置；哈希源 = `identity.trim() || 路径`，slug 固定 `project`（与 `resolveProjectMemoryRoot` 一致）；DSH 会话头不暴露该字段，只能按 profile 配置 |
+| persistent agent memory | 新增 `agentMemoryEnabled/Scope/Name/StorageRoot`：注入原生 `# Persistent Agent Memory` 全文 + scope 提示 + `## MEMORY.md`；目录规则 `storageRoot/agent-memory/<key>`、`<cwd>/.zcode/agent-memory[-local]/<key>`；按 `agentPreset`/`agentMemoryName` 匹配 |
+| 跨进程锁 | 已核实 **ZCode 原生没有记忆锁**（`zcode.cjs` 只有 Write/Edit 直写 + 原子写，无 lock 文件），共享锁无法单向实现；改为目录锁（跨 DSH 进程）+ 改写前乐观并发检查（内容与读取时不一致即放弃），README/限制如实声明 |
+
+### 20.2 审查 P1/P2 修复
+
+- **P1**：`buildTranscript` 旧版只强制保留最新一条用户消息，预算不足的旧用户消息会被静默跳过而游标照常前进 → 现在**所有用户消息都保留**，超预算按条平分额度并显式截断（`…（用户消息已截断）`），说明行同步改写。
+- P2：manifest 增加硬预算（超限截断，不再靠 200 字符地板兜底）；WARNING 字符数改用实际注入的 `piece.length`（行裁剪+预算裁剪都覆盖）；reindex 的 UTF-8 检查移进锁内/`analyze()`；毒丸推进游标前把区间内未抽取事件计入 `droppedUnextracted`；抽取 manifest 改用 `strictProjectPool`（排除 fallbackCwd 只读项目）；`memory_read/recall` 每条结果都带 `文件：<绝对路径>`；`collect`/`dedupeIndexLines`/`isIndexPath` 统一用 `pathKey`；失败/跳过/abort 清 `lastWrites`，成功清 `lastPoison`；`safeArchiveDir` 创建后复查、归档文件用 `openSync("wx")` 防 symlink 跟随；`readUtf8Strict` 拒绝含 NUL 的无 BOM UTF-16；`detectEol` 改多数投票；save/update/delete/抽取的两文件写失败时回滚（删除新文件/恢复旧字节/rename 回退）。
+
+### 20.3 验证
+
+- `zc-p2-test.mjs` 96 → **118/118 PASS**（新增 22 项，覆盖六项差距 + P1 与 UTF-16）。
+- 全量回归：`wtest`、`smoke`（原生链接/plugin 预算两套）、`extract`、`abort`、`index-warn`、`schema-check`、`standalone`（原生空库自举）、`reindex-test`、`mr-test`、`eval-recall` 全过。
+- 行为变化：默认注入由中文改为原生英文 `# Memory` + 原生索引块；`keepIndexLinks` 默认 true；`indexBudgetChars/indexMaxLines` 只在 `promptStyle=plugin` 生效。README 已写明。
