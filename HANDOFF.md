@@ -213,6 +213,7 @@ node "C:/Users/Lenovo/AppData/Local/Temp/mr-test.mjs"
 3. ✅ topics：`dsh-plugin`、`deepseek-harness`、`dsh`、`memory`、`zcode`、`workbuddy`
 4. ✅ dsh-market 收录：PR https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/21118（新增 `data/plugins/sssdex__dsh-zcode-memory.yml`，category `memory`）；fork 走 api 同步 + Contents API 提交，不需要本地 clone
 5. ⏸ npm 发布：未做（需要 `npm whoami` 且无 OTP；市场收录不依赖 npm）
+6. 本地提交：v0.2.1 `d68d5bb`（日期注入）、v0.3.0 `90051e7`（/memory + 按标题更新/删除）；**均未 push**。
 
 ## 10. 命令速查
 
