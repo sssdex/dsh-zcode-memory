@@ -201,13 +201,14 @@ node "C:/Users/Lenovo/AppData/Local/Temp/mr-test.mjs"
 - 不硬删记忆（只归档）
 - 不做 `turn/end` 后台抽取器（ZCode 没有，且每轮多花 token）
 
-## 9. 发布路径
+## 9. 发布路径（已执行，2026-12-05）
 
-1. `git init` + `.gitignore` + 补 `repository/keywords` + README 徽章
-2. `gh repo create sssdex/dsh-zcode-memory --public --source . --push`
-3. topics：`dsh-plugin`、`deepseek-harness`、`dsh`、`memory`、`zcode`
-4. dsh-market 收录：先查 `D:\DeepSeek-DSH\profiles\desktop\node_modules\dshmarket` 的索引源；再按规则走 awesome 列表 PR / npm / topic
-5. npm 发布仅在 `npm whoami` 成功且无需 OTP 时执行
+1. ✅ `git init` + `.gitignore` + `.gitattributes` + 补 `repository/keywords` + README 徽章
+2. ✅ 仓库：https://github.com/sssdex/dsh-zcode-memory（public，默认分支 `main`）
+   - 本机 github.com:443 被掐，`gh repo create` 走 api 正常；push 用 `pinhole_proxy.py 8082 140.82.113.3 443` + `git -c http.proxy=http://127.0.0.1:8082 push`
+3. ✅ topics：`dsh-plugin`、`deepseek-harness`、`dsh`、`memory`、`zcode`、`workbuddy`
+4. ✅ dsh-market 收录：PR https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/21118（新增 `data/plugins/sssdex__dsh-zcode-memory.yml`，category `memory`）；fork 走 api 同步 + Contents API 提交，不需要本地 clone
+5. ⏸ npm 发布：未做（需要 `npm whoami` 且无 OTP；市场收录不依赖 npm）
 
 ## 10. 命令速查
 
@@ -278,6 +279,6 @@ dsh --profile headless --json "根据 ZCode 记忆回答：..."
 - [x] 第二轮端到端验证（headless 3 场景 + 主动保存 1 场景）
 - [x] 第二轮审查 + 修复 + 增量复核（12 项 PASS，无 P0/P1）
 - [x] HANDOFF.md / README.md / LICENSE
-- [ ] git 仓库与 GitHub 发布
-- [ ] dsh-market 收录
+- [x] git 仓库与 GitHub 发布（sssdex/dsh-zcode-memory，main）
+- [x] dsh-market 收录 PR（awesome-dsh-plugin #21118，待合并）
 - [ ] 可选：会话去重 / 语义 selector / 设置页
