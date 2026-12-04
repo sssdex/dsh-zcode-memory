@@ -1,6 +1,6 @@
 # HANDOFF — dsh-zcode-memory
 
-> 交接文档。最后更新：2026-12-04（第二轮：memory_read / reindex / 年龄标记 / 端到端验证）。状态：读取层已对齐 ZCode 主通路，写入层稳定，待最终审查后发布。
+> 交接文档。最后更新：2026-12-05（第三轮：真实 headless 运行 + 日期注入修复）。状态：读取层与写入层均达到 ZCode 记忆主通路水平，第三轮回归通过。
 
 ## 1. 项目是什么
 
@@ -25,6 +25,7 @@
 | 生命周期 | ✅ 基础 | 删除只归档 `_archive/`；索引自愈 + 近重复报告（`memory_reindex`，dry-run 默认） |
 | 查询/诊断 | ✅ | `memory_list` / `memory_status`（文件数、索引行、断链） |
 | 陈旧提醒 | ✅ | 召回/打开时 `ageDays`/`stale`：>30 天提示"当时的事实，引用前验证" |
+| 当前日期 | ✅ | 注入段带本地日期（`今天是 YYYY-MM-DD`），保存记忆时相对时间可正确换算；2026-12-05 实跑发现并修复 |
 | 自动抽取 | ✅ 指令级 | 与 ZCode 相同：注入段写清保存时机（可复用/durable、先查重、绝对日期、[[link]]），模型主动 `memory_save`；无后台抽取器（ZCode 也没有） |
 | 设置 UI | ❌ | DSH 只从原生 Schemastery `Config` 自动生成表单，零依赖插件无法导出；只能改 profile config |
 | 语义检索 | ❌ | 关键词 + 同义词，不是向量；主通路是"索引标题 → memory_read"，口语直查靠模型改写查询兜底 |
@@ -282,3 +283,44 @@ dsh --profile headless --json "根据 ZCode 记忆回答：..."
 - [x] git 仓库与 GitHub 发布（sssdex/dsh-zcode-memory，main）
 - [x] dsh-market 收录 PR（awesome-dsh-plugin #21118，待合并）
 - [ ] 可选：会话去重 / 语义 selector / 设置页
+
+## 14. 第三轮：真实 headless 运行（2026-12-05）
+
+目标：不再只跑单元测试，用真实 DSH headless 会话检查是否达到 ZCode 记忆主通路。全部在 `D:\zcode文件`（真实项目记忆目录）执行，事件流落在 `C:\Users\Lenovo\AppData\Local\Temp\zc-e2e\round2\`。
+
+### 14.1 结果
+
+| 场景 | 提示 | 实际行为 | 判定 |
+|---|---|---|---|
+| 索引注入 | 不调工具，列索引前 3 条 | 正确列出「豆包输入法安装自动化 / AnySearch MCP setup / MinerU MCP setup」 | PASS |
+| 按名打开 | WebGL 卡顿根因与修法 | `memory_read("双显卡笔电与 Chrome 集显")`，答案含 RTX 4050 / Iris Xe、`UserGpuPreferences`、`GpuPreference=2`，并额外核对了注册表 | PASS |
+| 口语召回 | 听书时书架自己跳 | `memory_read("书架×听书播放冲突")`，机制（500ms 写表→全量重建→focus 取整）与三层修法全对 | PASS |
+| 负样本 | Kubernetes 部署记录在哪 | 先 `memory_recall` 无命中，随后做了有界磁盘核查，明确回答"没有记录"，未编造；耗时 123s | PASS（诚实，但有额外搜索成本） |
+| 主动保存 | 记住 pnpm vitest 约定 | `memory_save` 建文件 + 索引行 + frontmatter，随后 `memory_read` 自检 | PASS |
+| 去重 | 再说一遍同样的约定 | 直接 `memory_read` 已有条目，回答"无需重复写入"，未新建文件 | PASS |
+| 更新 | 命令改为 `--reporter=dot` | `memory_update`，保留 `originSessionId` 与索引标题，索引行同步 | PASS |
+| 删除 | 删掉测试记忆 | `memory_delete` 归档 + 移除索引行，`memory_status`/`memory_reindex` 复核 | PASS |
+| 跨会话读取 | 新会话问测试命令 | 直接从注入索引回答（hook 已含答案），未新建/未丢索引 | PASS |
+| 陈旧提醒 | 沙箱里 45 天前的记忆 | `memory_read` 返回「已 45 天未更新」，模型明确说"不可靠、引用前验证"并实测路径不存在 | PASS |
+
+### 14.2 发现并修复
+
+**P1：DSH 不注入当前日期，保存的记忆写错日期。**
+- 现象：第一轮保存「pnpm vitest」时，正文写「2026-12-04 用户明确要求记住」，实际当天是 2026-12-05。DSH 的 system prompt 里没有 `Today's date`；ZCode 有。
+- 修法：`index.js` 的写入指令段增加 `今天是 ${localDate(Date.now())}`，并保留"相对时间一律换算成绝对日期"。
+- 验证：不调工具的会话回答 `2026-12-05`；保存测试正文首行写 `记录日期：2026-12-05`。
+
+**P2：负样本会做全盘递归搜索。**
+- 现象：记忆明确无命中后，模型仍可能 `glob/grep/pwsh` 扫描 `D:\zcode文件` 等目录；一次 120s 递归扫描被后台化，整轮 6 分钟以上。
+- 修法：注入段把"明确返回空"改成"索引和 `memory_recall` 都没有时，直接说明记忆里没有，不要用 glob/grep/pwsh 递归扫描磁盘去找记忆"。
+- 验证：同题重跑 123s 完成，未再出现失控的长时间递归扫描；仍会做有界的 `glob/grep` 核查（这是模型行为，不是插件缺陷）。
+
+### 14.3 回归
+
+- `wtest` 17/17、`zcs-shmoke2` 24/24、`eval-recall` 失败样本 top1 6/7·top3 7/7、正常 7/8·8/8、`schema-check` 8 工具全过、`reindex-test` / `mr-test` 全过。
+- N4 的断言阈值从 12,500 调到 13,000：注入段新增日期/约束行后，section 总长 12,545；索引预算本身仍是 12,000（预算只算索引，不含固定指令）。
+- 真实库：69 条记忆 / 69 行索引 / 2 个断链（`[[fix-antigravity 代理包装器]]`、`[[computer-use-plugin]]`，是历史引用，非索引断链）、1 组弱相似（AzukiReader 两条，已知且刻意保留）。
+
+### 14.4 结论
+
+ZCode 记忆主通路（索引常驻 → 模型点名 `memory_read` → 需要时保存/更新）在真实 headless 会话中全部走通；日期错误已修。剩余差异是模型层面的"负样本会额外查磁盘"，已用注入约束压低成本，不属于插件协议缺陷。
