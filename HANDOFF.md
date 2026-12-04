@@ -1,6 +1,6 @@
 # HANDOFF — dsh-zcode-memory
 
-> 交接文档。最后更新：2026-12-05（第三轮：真实 headless 运行 + 日期注入 + 交互体验增强）。状态：读取/写入主通路达到 ZCode 水平，v0.3.0 已装 headless / dsh-tui，desktop 手动接入待重启。
+> 交接文档。最后更新：2026-12-05（第四轮：主动记忆 autoRemember + 查看器/工作区补齐）。状态：读取/写入主通路达到 ZCode 水平；v0.4.0 已装 headless / dsh-tui，desktop 手动接入待重启。
 
 ## 1. 项目是什么
 
@@ -28,6 +28,7 @@
 | 陈旧提醒 | ✅ | 召回/打开时 `ageDays`/`stale`：>30 天提示"当时的事实，引用前验证" |
 | 当前日期 | ✅ | 注入段带本地日期（`今天是 YYYY-MM-DD`），保存记忆时相对时间可正确换算；2026-12-05 实跑发现并修复 |
 | 自动抽取 | ✅ 指令级 | 与 ZCode 相同：注入段写清保存时机（可复用/durable、先查重、绝对日期、[[link]]），模型主动 `memory_save`；无后台抽取器（ZCode 也没有） |
+| 主动记忆 | ✅ 工具后提示 | `tools/post-execute` 追加一次模型可见的“检查是否值得记忆”（`autoRemember`，每会话 60s 一次）；不需要用户说“记住”；实测环境事实主动保存，一次性任务不误存 |
 | 设置 UI | ❌ | DSH 只从原生 Schemastery `Config` 自动生成表单，零依赖插件无法导出；只能改 profile config |
 | 语义检索 | ❌ | 关键词 + 同义词，不是向量；主通路是"索引标题 → memory_read"，口语直查靠模型改写查询兜底 |
 | 会话去重 | ❌ | 同一 query 可重复召回（结果确定但费 token） |
@@ -58,6 +59,8 @@ dsh-zcode-memory/
 | 自愈 | `memory_reindex` + `displayTitle` `dice` `renderReindex` |
 | 工具 | `memory_read` `memory_recall` + `registerWriteTools`（save/update/delete/list/status/reindex） |
 | 交互命令 | `registerMemoryCommand`：`/memory list/search/read/status`（`ctx.commands`，不经过模型） |
+| 主动记忆 | `registerAutoRemember`：`tools/post-execute` 追加模型可见检查上下文（60s 节流） |
+| 工作区树 | `listWorkspaces`：`/memory projects [工作区]` + 跨工作区 `read <工作区>/<标题>` |
 
 ## 4. 关键设计决策（都踩过坑）
 
@@ -194,6 +197,10 @@ node "C:/Users/Lenovo/AppData/Local/Temp/mr-test.mjs"
 - ✅ 中文 2 字查询：Segmenter 单字权重 + 2-gram 兜底，抽查 10 个 2 字词全部有命中
 - ✅ 同义词扩展：失败样本 top1 4/7→6/7、top3 6/7→7/7
 
+**v0.4（2026-12-05，主动记忆）**
+- ✅ `autoRemember`：工具结果后追加一次模型可见的记忆检查；实测 `py -3.9`/`python` 指向这类事实被主动保存，列目录不误存
+- ✅ `/memory projects` 工作区树 + `/memory read <工作区>/<标题>` 跨工作区读取
+
 **v0.3（可选）**
 - ✅ `/memory list/search/read/status` 人类命令；`memory_update`/`memory_delete` 按索引标题定位（v0.3.0，2026-12-05）
 - 会话内去重：同 query 结果缓存，结果标注"已返回过"（收益有限：ZCode 也不去重）
@@ -213,7 +220,7 @@ node "C:/Users/Lenovo/AppData/Local/Temp/mr-test.mjs"
 3. ✅ topics：`dsh-plugin`、`deepseek-harness`、`dsh`、`memory`、`zcode`、`workbuddy`
 4. ✅ dsh-market 收录：PR https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/21118（新增 `data/plugins/sssdex__dsh-zcode-memory.yml`，category `memory`）；fork 走 api 同步 + Contents API 提交，不需要本地 clone
 5. ⏸ npm 发布：未做（需要 `npm whoami` 且无 OTP；市场收录不依赖 npm）
-6. 本地提交：v0.2.1 `d68d5bb`（日期注入）、v0.3.0 `90051e7`（/memory + 按标题更新/删除）；**均未 push**。
+6. 本地提交：v0.2.1 `d68d5bb`（日期注入）、v0.3.0 `90051e7`（/memory + 按标题更新/删除）、v0.4.0（主动记忆 + 工作区树，见 `git log`）；**均未 push**。
 
 ## 10. 命令速查
 
@@ -284,6 +291,8 @@ dsh --profile headless --json "根据 ZCode 记忆回答：..."
 - [x] 第二轮端到端验证（headless 3 场景 + 主动保存 1 场景）
 - [x] 第二轮审查 + 修复 + 增量复核（12 项 PASS，无 P0/P1）
 - [x] `/memory` 人类命令（list/search/read/status）
+- [x] 主动记忆 `autoRemember`（工具结果后检查，无需用户说“记住”）
+- [x] `/memory projects` 工作区树 + 跨工作区 read
 - [x] `memory_update`/`memory_delete` 按索引标题定位 + 歧义候选
 - [x] 安装到 headless + dsh-tui；desktop 手动接入（待重启）
 - [x] HANDOFF.md / README.md / LICENSE
@@ -347,3 +356,55 @@ ZCode 记忆主通路（索引常驻 → 模型点名 `memory_read` → 需要�
 6. **回归**：wtest / smoke / eval-recall / schema-check / reindex-test / mr-test 全过；`/memory` 四种用法、按标题更新/删除、歧义候选、headless 日期+星期均实测通过。
 
 **仍与 ZCode 有差距的地方**：ZCode 桌面设置里有图形化记忆查看器（工作区树 + 文件预览 + 搜索），插件目前只有 `/memory` 文本命令；设置页受零依赖 + Schemastery 限制仍无法提供。这是 UI 层差距，不影响 agent 的读写主通路。
+
+## 15. 第四轮：主动记忆 + 查看器补齐（v0.4.0，2026-12-05）
+
+目标：让 DSH **自己决定记什么**，不靠用户说“记住”；同时把上一轮列出的查看器差距尽量补掉。
+
+### 15.1 主动记忆 autoRemember
+
+**机制**（`registerAutoRemember`）：
+- 监听 `tools/post-execute` waterfall；只对可能带出事实的工具生效：`pwsh/bash/read/grep/glob/web_search/web_fetch/webfetch/fetch/write/edit/apply_patch`，排除 `memory_*`。
+- 每次调用后 `next()` 取默认决策；若是 `accept`，往 `additionalContexts` 追加一条 **模型可见、用户不可见** 的 user 消息：
+  > `[memory] 这轮工具执行可能发现了值得长期记住的非显然事实……结束前检查：索引已有就 memory_update，没有就 memory_save；没有就忽略本条，不要向用户复述。`
+- 每会话 60s 最多一次（`WeakMap<session, timestamp>`），避免每步加 token；`autoRemember:false` 可关。
+- 不另跑 LLM 抽取器：模型在正常回合里自己判断，和 ZCode 的“memory guidance”一致，但用工具结果后的上下文保证它一定会看到提示。
+
+**实测（沙箱复制真实记忆，避免污染）**：
+| 步骤 | 结果 |
+|---|---|
+| 无 hook，查 `py -3.9`/`python` 指向 | 0 次 `memory_save`（模型只回答） |
+| 仅加强注入指令，同上 | 仍 0 次（指令不够） |
+| 加 `autoRemember` hook，同上 | ✅ 主动 `memory_save`「本机 Python 环境指向」，正文 8 行、标题短、frontmatter/index 合规 |
+| 列根目录文件名（一次性任务） | ✅ 没有误存，只回答 |
+
+这说明“不需要人说”已落地，且对一次性任务不过度保存。
+
+### 15.2 查看器/工作区补齐
+
+- `listWorkspaces` 扫描 `memoriesRoot/projects/*/memory`，返回 label（去掉 `-<hash16>`）、id、文件数、最近更新。
+- `/memory projects`：列出所有工作区；`/memory projects <工作区>`：列出该工作区文件树。
+- `/memory read <工作区>/<标题>`：跨工作区读取；`/memory read <标题>` 仍是当前工作区。
+- 只读、拒绝 symlink、路径限制在 `memoriesRoot/projects` 下。
+
+### 15.3 安装面
+
+- `headless`：symlink 已在，v0.4.0 直接生效。
+- `dsh-tui`：`dsh plugin --profile dsh-tui add ...` 已装，短启动无崩溃。
+- `desktop`：CLI 拒绝（Electron 独占），已手动改 `profiles/desktop/package.json`（dependencies + bundles）+ `pnpm install --ignore-scripts`；备份 `package.json.bak-zcode-memory-20261205`。**桌面版需重启才加载**；异常则恢复备份 + `pnpm install`。
+
+### 15.4 回归
+
+- wtest 17/17、smoke 24/24、eval-recall 失败样本 top1 6/7·top3 7/7、正常 7/8·8/8、schema-check 8 工具全过、reindex-test / mr-test 全过。
+- `/memory` list/search/read/status/projects、跨工作区 read、按标题更新/删除、歧义候选全过。
+- `node --check` 通过；`autoRemember` 的单测用 fake ctx（无 `ctx.on`）时自动跳过，不影响旧测试。
+
+### 15.5 仍差的 UI 层
+
+| 差距 | 现状 | 建议 |
+|---|---|---|
+| 图形化记忆查看器 | `/memory` 是文本树 + 预览；没有 ZCode 设置页那种工作区树 + 文件预览 + 搜索的 GUI | 需要单独的 DSH client UI 插件（非零依赖），不建议塞进本插件 |
+| 设置页开关 | 仍是 profile config | 等 DSH 提供非 Schemastery 的配置声明，或做 client UI |
+| 桌面版验证 | 已接入未重启 | 重启桌面版后看插件是否加载；有备份可回退 |
+
+**结论**：插件层能补的差距（主动记忆、工作区树、跨工作区读取、标题定位、交互命令）已补齐；剩下的只有 GUI 查看器和设置页，属于 DSH 客户端 UI 工程，不是记忆协议本身的问题。

@@ -29,7 +29,7 @@ import {
   statSync,
 } from "node:fs";
 import { join, basename, dirname, resolve, sep } from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 
 export const name = "zcode-memory";
@@ -52,6 +52,8 @@ const DEFAULTS = {
   fallbackCwd: "",
   // 写入开关：默认开（对齐 ZCode 的主动记忆）；关掉即退回纯只读。
   writeEnabled: true,
+  // 主动记忆提示：工具执行后若可能发现非显然事实，给模型追加一次记忆检查上下文。
+  autoRemember: true,
 };
 
 const WIN = process.platform === "win32";
@@ -132,6 +134,7 @@ function normCfg(config) {
   c.minScore = Number.isFinite(Number(c.minScore)) ? Number(c.minScore) : DEFAULTS.minScore;
   if (typeof c.fallbackCwd !== "string") c.fallbackCwd = DEFAULTS.fallbackCwd;
   c.writeEnabled = toBool(c.writeEnabled, true);
+  c.autoRemember = toBool(c.autoRemember, true);
   return c;
 }
 
@@ -858,6 +861,44 @@ function titleCandidates(dir, name) {
   return out.slice(0, 8);
 }
 
+// 列出 memoriesRoot/projects 下所有工作区（ZCode 记忆查看器的"工作区树"）。
+// 只读；拒绝 symlink；按最近更新时间倒序。
+function listWorkspaces(cfg) {
+  const root = join(expandHome(cfg.memoriesRoot), "projects");
+  let ents = [];
+  try {
+    ents = readdirSync(root, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const ent of ents) {
+    if (!ent.isDirectory() || ent.isSymbolicLink()) continue;
+    const dir = join(root, ent.name, "memory");
+    if (!existsSync(dir)) continue;
+    const files = [];
+    walkMd(dir, files);
+    if (!files.length) continue;
+    let updated = 0;
+    for (const f of files) {
+      try {
+        const st = lstatSync(f);
+        if (st.isFile() && !st.isSymbolicLink()) updated = Math.max(updated, st.mtimeMs);
+      } catch {
+        /* ignore */
+      }
+    }
+    out.push({
+      id: ent.name,
+      label: ent.name.replace(/-[a-f0-9]{16}$/i, "") || ent.name,
+      dir,
+      count: files.length,
+      updated: updated ? localDate(updated) : "",
+    });
+  }
+  return out.sort((a, b) => String(b.updated).localeCompare(String(a.updated)) || a.id.localeCompare(b.id));
+}
+
 // 按名字/标题解析记忆：精确 > 包含。ZCode 的用法是「看索引 → 打开那条」，
 // 名字匹配比关键词打分更贴近这种用法，避免口语查询把对的那条排掉。
 // 返回 [{ it, tier }]，tier 4=精确 3=名字包含 2=标题包含 1=描述包含。
@@ -1387,7 +1428,53 @@ function renderReindex(v) {
   return lines.join("\n");
 }
 
-const MEMORY_USAGE = "用法：/memory list | search <关键词> | read <名字或标题> | status";
+const MEMORY_USAGE =
+  "用法：/memory list | search <关键词> | read <名字或标题> | read <工作区>/<标题> | projects [工作区] | status";
+
+// 这些工具的结果可能带出非显然事实；memory_* 自己排除，避免自我触发。
+const FACT_TOOLS = new Set([
+  "pwsh",
+  "bash",
+  "read",
+  "grep",
+  "glob",
+  "web_search",
+  "web_fetch",
+  "webfetch",
+  "fetch",
+  "write",
+  "edit",
+  "apply_patch",
+]);
+const AUTO_REMEMBER_TEXT =
+  "[memory] 这轮工具执行可能发现了值得长期记住的非显然事实（本机路径/版本限制/验证过的命令/环境坑/偏好/决策）。" +
+  "结束前检查：索引已有就 memory_update，没有就 memory_save；没有这类事实就忽略本条，不要向用户复述这条提示。";
+
+// 主动记忆：不靠用户说「记住」。工具结果后追加一次模型可见的检查上下文，
+// 每会话最多每 60s 一次，避免每步都加 token。
+function registerAutoRemember(ctx, readCfg) {
+  if (typeof ctx.on !== "function") return;
+  const nudged = new WeakMap();
+  ctx.on("tools/post-execute", async (exec, _result, next) => {
+    const decision = await next();
+    const c = readCfg();
+    if (!c.enabled || !c.writeEnabled || !c.autoRemember) return decision;
+    if (decision.kind !== "accept") return decision;
+    if (!FACT_TOOLS.has(String(exec?.name || "").toLowerCase())) return decision;
+    const session = exec?.agent?.session;
+    if (!session) return decision;
+    const now = Date.now();
+    if (now - (nudged.get(session) || 0) < 60000) return decision;
+    nudged.set(session, now);
+    const msg = {
+      id: randomUUID(),
+      role: "user",
+      source: { kind: "user" },
+      content: [{ type: "text", text: AUTO_REMEMBER_TEXT }],
+    };
+    return { ...decision, additionalContexts: [...(decision.additionalContexts || []), msg] };
+  });
+}
 
 // 人类命令：不经过模型，直接在 UI 里浏览/搜索/打开记忆。
 // 对齐 ZCode 设置里的记忆查看器（树 + 预览 + 搜索）的文本版体验。
@@ -1396,7 +1483,7 @@ function registerMemoryCommand(ctx, readCfg) {
   ctx.commands.register({
     name: "memory",
     description: "浏览、搜索或打开 ZCode/WorkBuddy 长期记忆（不经过模型）",
-    input: { hint: "list | search <关键词> | read <名字或标题> | status" },
+    input: { hint: "list | search <关键词> | read <名字或标题> | projects [工作区] | status" },
     async handler(inv) {
       const c = readCfg();
       if (!c.enabled) return { kind: "error", text: "zcode-memory 已禁用（enabled=false）。" };
@@ -1441,6 +1528,34 @@ function registerMemoryCommand(ctx, readCfg) {
           return { kind: "success", text: lines.join("\n") };
         }
 
+        if (verb === "projects") {
+          const list = listWorkspaces(c);
+          if (!list.length) return { kind: "success", text: "没有其他工作区记忆。" };
+          if (!arg) {
+            const lines = [`ZCode 工作区记忆 · ${list.length} 个`];
+            for (const w of list) {
+              lines.push(
+                `- ${w.label}（${w.id}）· ${w.count} 个文件${w.updated ? ` · ${w.updated}` : ""}`,
+              );
+            }
+            return { kind: "success", text: lines.join("\n") };
+          }
+          const ws = list.find(
+            (w) => w.id === arg || w.label.toLowerCase() === arg.toLowerCase() || w.id.startsWith(arg),
+          );
+          if (!ws) return { kind: "error", text: `没有找到工作区「${arg}」。用 /memory projects 查看列表。` };
+          const files = [];
+          walkMd(ws.dir, files);
+          const titles = indexTitles(readText(join(ws.dir, "MEMORY.md")));
+          const lines = [`${ws.label}（${ws.id}）· ${files.length} 个文件`];
+          for (const f of files) {
+            const slug = basename(f, ".md");
+            const rec = parseMemory(readText(f), f);
+            lines.push(`- ${titles.get(slug.toLowerCase()) || rec.name}（${slug}）`);
+          }
+          return { kind: "success", text: lines.join("\n") };
+        }
+
         if (verb === "search") {
           if (!arg) return { kind: "error", text: MEMORY_USAGE };
           const hits = pick(arg, pool, 5, c.minScore);
@@ -1458,6 +1573,37 @@ function registerMemoryCommand(ctx, readCfg) {
 
         if (verb === "read") {
           if (!arg) return { kind: "error", text: MEMORY_USAGE };
+          // /memory read <workspace>/<title>：跨工作区读取（查看器能力）。
+          let ws = null;
+          let want = arg;
+          const slash = arg.indexOf("/");
+          if (slash > 0) {
+            const wsKey = arg.slice(0, slash);
+            ws = listWorkspaces(c).find(
+              (w) => w.id === wsKey || w.label.toLowerCase() === wsKey.toLowerCase(),
+            );
+            if (ws) want = arg.slice(slash + 1);
+          }
+          if (ws) {
+            const found = findMemoryFile(ws.dir, want);
+            if (!found) {
+              const near = titleCandidates(ws.dir, want);
+              return {
+                kind: "error",
+                text: `没有找到「${want}」${near.length ? `；接近的：${near.join("、")}` : ""}。`,
+              };
+            }
+            const rec = parseMemory(readText(found), found);
+            const title =
+              indexTitles(readText(join(ws.dir, "MEMORY.md"))).get(basename(found, ".md").toLowerCase()) ||
+              rec.name;
+            return {
+              kind: "success",
+              text:
+                `### ${title} · ${ws.label}（${ws.id}）\n` +
+                `${rec.description ? `> ${rec.description}\n\n` : ""}${rec.body}`,
+            };
+          }
           const ranked = resolveByName(pool, arg);
           if (!ranked.length) {
             return { kind: "error", text: `没有找到「${arg}」。用 /memory list 或 /memory search <词> 查找。` };
@@ -1530,10 +1676,11 @@ export function apply(ctx, config) {
         lines.push(
           `今天是 ${localDate(now)}（${localWeekday(now)}）。保存记忆时把它当作「当天」，相对时间（今天/昨天/上周）` +
             "一律换算成绝对日期。",
-          "会话中若出现可长期复用的偏好、约定、决策，或根因明确的坑，用 memory_save 记一条" +
-            "（一个事实一个文件；标题短、不带路径/日期，description 写清什么时候该用它；" +
-            "正文写事实和结论，通常 5–15 行，不要寒暄/称呼/过程流水账）。不要记录已完成工作的流水账、" +
-            "计划或状态摘要。",
+          "主动记忆（不需要用户说「记住」）：出现非显而易见、可长期复用的事实时，用 memory_save 记一条。" +
+            "典型：本机路径/版本限制/验证过的命令/环境坑、用户偏好、项目约定、根因明确的决策。" +
+            "先查索引去重；一个事实一个文件；标题短、不带路径/日期，description 写清什么时候该用它；" +
+            "正文写事实和结论，通常 5–15 行，不要寒暄/称呼/过程流水账。" +
+            "不要记录显而易见的信息、一次性任务过程、临时状态、计划或状态摘要。",
           "保存前先在索引里找有没有已覆盖的条目：有就 memory_update 补充，没有才 memory_save；" +
             "相关记忆用 [[name]] 互链；写错了用 memory_delete 归档（不硬删）。",
         );
@@ -1732,4 +1879,5 @@ export function apply(ctx, config) {
 
   registerWriteTools(ctx, readCfg);
   registerMemoryCommand(ctx, readCfg);
+  registerAutoRemember(ctx, readCfg);
 }
