@@ -671,7 +671,8 @@ ZCODE_MEMORY_DEBUG=1 dsh --profile headless \
 ## 20. 第八轮：剩余差距清零 + 审查 P1/P2（v0.8.0，2026-12-05）
 
 §19.3 的 6 项「剩余差距」全部落地，同时修掉 v0.7 审查代理给出的 1 个 P1 与主要 P2。
-关键依据不是猜：本轮直接读了本机 `D:\zcodeesources\glm\zcode.cjs` 的原生实现。
+关键依据不是猜：本轮直接读了本机 `D:\zcode
+esources\glm\zcode.cjs` 的原生实现。
 
 ### 20.1 六项差距
 
@@ -694,3 +695,18 @@ ZCODE_MEMORY_DEBUG=1 dsh --profile headless \
 - `zc-p2-test.mjs` 96 → **118/118 PASS**（新增 22 项，覆盖六项差距 + P1 与 UTF-16）。
 - 全量回归：`wtest`、`smoke`（原生链接/plugin 预算两套）、`extract`、`abort`、`index-warn`、`schema-check`、`standalone`（原生空库自举）、`reindex-test`、`mr-test`、`eval-recall` 全过。
 - 行为变化：默认注入由中文改为原生英文 `# Memory` + 原生索引块；`keepIndexLinks` 默认 true；`indexBudgetChars/indexMaxLines` 只在 `promptStyle=plugin` 生效。README 已写明。
+
+### 20.4 第二轮审查（v0.8.1，2026-12-05）
+
+对 v0.8.0 的复查发现 6 个 P1，全部修复：
+
+1. **最终 writes 的 forget 被丢弃**：`parseExtraction` 对 `op` 非 forget 才要求 body；补用例（N4 最终 writes 含无 body 的 forget）。
+2. **replace 精修失败仍推进游标**：取消「一回合只精修 1 条」的静默 skip；精修异常/空正文向上抛，整次抽取按 failed 处理（保留游标、走既有重试/毒丸），N10 验证目标不被半截覆盖。
+3. **forget 提前生效 + 无总时限**：工具改为两阶段（只确认目标，最终 writes 才归档），最后不执行工具、加跨轮总 deadline（`autoExtractTimeoutMs × 2`，至少 30s）、scratch 上限 12k。
+4. **原生 Memory 段的写目标可能指向只读目录**：改用 `projectWriteDirPath`（只算路径、不建目录），fallbackCwd 不再作为写目标；**同时修掉一个回归**：v0.8.0 在 prompt 构建里 mkdir 会让新工作区第一轮就生成空项目目录，导致 fallbackCwd 下一轮失效。
+5. **`writeEnabled=false` 被 native 提示绕过**：native 段换只读版；pre-execute 对主代理/子代理直写 `memoriesRoot` 与 agent-memory 一律拒绝。
+6. **游标状态被 undefined 擦除 / id 回退**：`cursorBySession` 只在有 map 时写入、`id ?? sessionId`、`createdAt` 支持 ISO；状态文件读失败时放弃写入。
+
+其余 P2：`previewOmittedLine` 去掉尾部孤立高位代理；HTML 注释扫描改为逐行状态机（支持 3+ 反引号、未闭合围栏、纯注释行不留空行）；`memory_delete` 改 `wx` 归档+删除原文件；`writeInfo` 条数跟随 `autoExtractMaxWrites`；agent-memory 注入要求显式 name/非 standard preset、只读模式不注入、占位符改用函数替换（路径含 `$&` 也不出错）；原生 agent memory 文案补 “link to”。
+
+验证：`zc-p2-test.mjs` 118 → **128/128 PASS**（新增 N8 只读拦截、N9 fallback 非写目标/不预建目录、N10 精修失败不推进、N11 四反引号/空行/代理边界）；其余 10 个脚本全过。版本 0.8.1。

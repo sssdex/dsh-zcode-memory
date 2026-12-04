@@ -367,23 +367,55 @@ function formatBytesNative(n) {
 function stripTopLevelHtmlComments(text) {
   const s = String(text || "");
   if (!s.includes("<!--")) return s;
-  const parts = s.split(/(```[\s\S]*?```|~~~[\s\S]*?~~~)/);
-  return parts
-    .map((p, i) => {
-      if (i % 2 === 1) return p; // 围栏块原样保留
-      return p.replace(/^ {0,3}<!--[\s\S]*?-->[^\n]*$/gm, (m) => {
-        const kept = m.replace(/<!--[\s\S]*?-->/g, "");
-        return kept.trim() ? kept : "";
-      });
-    })
-    .join("");
+  const out = [];
+  const NL = String.fromCharCode(10);
+  let fence = null;
+  let inComment = false;
+  for (const line of s.split(NL)) {
+    const fm = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (!fence && fm) {
+      fence = fm[1];
+      out.push(line);
+      continue;
+    }
+    if (fence) {
+      if (fm && fm[1][0] === fence[0] && fm[1].length >= fence.length) fence = null;
+      out.push(line);
+      continue;
+    }
+    if (inComment) {
+      if (line.includes("-->")) {
+        inComment = false;
+        const rest = line.slice(line.indexOf("-->") + 3);
+        if (rest.trim()) out.push(rest);
+      }
+      continue;
+    }
+    if (/^ {0,3}<!--/.test(line)) {
+      if (line.includes("-->")) {
+        const kept = line.replace(/<!--[\s\S]*?-->/g, "");
+        if (kept.trim()) out.push(kept);
+      } else {
+        inComment = true;
+      }
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join(NL);
 }
 
 // zcode.cjs previewOmittedLine：超 80 字符时按词边界截断并加省略号。
+function dropTrailingHighSurrogate(s) {
+  if (!s) return s;
+  const c = s.charCodeAt(s.length - 1);
+  return c >= 0xd800 && c <= 0xdbff ? s.slice(0, -1) : s;
+}
+
 function previewOmittedLineNative(line) {
   const s = String(line || "");
   if (s.length <= NATIVE_INDEX_PREVIEW_CHARS) return s;
-  const head = s.slice(0, NATIVE_INDEX_PREVIEW_CHARS - 1);
+  const head = dropTrailingHighSurrogate(s.slice(0, NATIVE_INDEX_PREVIEW_CHARS - 1));
   const m = /\s\S*$/u.exec(head);
   const cut = m ? head.slice(0, m.index).trimEnd() : "";
   return `${cut.length > NATIVE_INDEX_PREVIEW_CHARS / 2 ? cut : head.trimEnd()}…`;
@@ -1040,20 +1072,23 @@ function resolveWriteDir(cfg, cwd, scope) {
     mkdirSync(dir, { recursive: true });
     return dir;
   }
+  const dir = projectWriteDirPath(cfg, cwd);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+// 只算路径、不建目录：systemPrompt 里不能用它（会提前给新工作区建空项目目录，
+// 从而让 fallbackCwd 在下一轮失效），只给真正的写入路径用。
+function projectWriteDirPath(cfg, cwd) {
+  const base = expandHome(cfg.memoriesRoot);
   // 写入只用当前 cwd：fallbackCwd 仅用于读取，不能把记忆写进别的项目。
   const hit = cwd ? findProjectDir(base, cwd, cfg.workspaceIdentity) : null;
-  if (hit) {
-    // ZCode 可能建了 projects/<slug>-<hash>/ 但还没建 memory/；锁文件需要目录存在。
-    mkdirSync(hit, { recursive: true });
-    return hit;
-  }
+  if (hit) return hit;
   const anchor = cwd || process.cwd();
   const hash = projectHash(anchor, cfg.workspaceIdentity);
   // identity 存在时原生 slug 固定 "project"；否则用目录名（中文被丢弃后回落 project）。
   const slug = String(cfg.workspaceIdentity || "").trim() ? "project" : fpcName(basename(anchor)) || "project";
-  const dir = join(base, "projects", `${slug}-${hash}`, "memory");
-  mkdirSync(dir, { recursive: true });
-  return dir;
+  return join(base, "projects", `${slug}-${hash}`, "memory");
 }
 
 function isIndexPath(dir, file) {
@@ -1527,16 +1562,18 @@ function registerWriteTools(ctx, readCfg) {
           // _archive 若是 symlink/文件，rename 会把记忆送出记忆根外：宁可拒绝删除。
           const archiveDir = safeArchiveDir(dir);
           if (!archiveDir) throw new Error("_archive 不是真实目录（可能是 symlink 或文件），已拒绝归档以免写到记忆根外。");
-          dest = join(archiveDir, `${slug}-${Date.now()}.md`);
           const mem = join(dir, "MEMORY.md");
           const rawIndex = existsSync(mem) ? readUtf8Strict(mem) : "";
           if (rawIndex == null) throw new Error("MEMORY.md 非 UTF-8 无 BOM 文本；为避免重编码已拒绝改写，请先转码。");
-          renameSync(found, dest);
+          // 归档用 wx 创建（不跟随同毫秒同名文件/链接），再删原文件；索引失败可原样写回。
+          const oldBuf = readFileSync(found);
+          dest = writeArchiveFile(archiveDir, `${slug}-${Date.now()}.md`, oldBuf);
+          unlinkSync(found);
           try {
             atomicWrite(mem, toEol(removeIndexLine(rawIndex, rel), detectEol(rawIndex)));
           } catch (e) {
             try {
-              renameSync(dest, found);
+              writeFileSync(found, oldBuf);
             } catch {
               /* noop */
             }
@@ -2412,20 +2449,35 @@ function registerSubagentGuard(ctx, readCfg) {
     if (!c.enabled) return decision;
     const name = String(exec?.name || "").toLowerCase();
     if (!STAMP_TOOLS.has(name)) return decision;
-    if (!isSubagentSession(exec?.agent?.session)) return decision;
+    const cwd = exec?.agent?.session?.header?.cwd;
     try {
-      const paths = memoryWritePaths(exec, expandHome(c.memoriesRoot), exec?.agent?.session?.header?.cwd, {
-        includeIndex: true,
-        patchLines: name === "apply_patch",
-      });
+      const roots = [expandHome(c.memoriesRoot)];
+      // agent memory 可能落在仓库 .zcode 或 storageRoot：writeEnabled=false 同样要拦。
+      if (c.agentMemoryEnabled && c.agentMemoryScope) {
+        const preset = String(exec?.agent?.session?.header?.agentPreset || "");
+        roots.push(agentMemoryRoot(c, cwd, c.agentMemoryName || preset || "unknown"));
+      }
+      const paths = roots.flatMap((root) =>
+        memoryWritePaths(exec, root, cwd, { includeIndex: true, patchLines: name === "apply_patch" }),
+      );
       if (!paths.length) return decision;
+      // writeEnabled=false 是只读承诺：主代理/子代理直写记忆文件一律拒绝
+      // （memory_* 工具内部已自行拒绝，这里补的是 Write/Edit/apply_patch 绕过路径）。
+      if (!c.writeEnabled) {
+        debugLog("deny write because writeEnabled=false", paths);
+        return { kind: "deny", reason: "writeEnabled=false：记忆写入已关闭（只读模式）。" };
+      }
+      if (!isSubagentSession(exec?.agent?.session)) return decision;
       debugLog("deny subagent memory write", paths);
       // allow 与 ask 都拒绝：ask 只是走一次审批，批准后照样写进记忆。
       return { kind: "deny", reason: "子代理不能写项目记忆（origin=subagent）；把事实交回主代理保存。" };
     } catch (e) {
-      debugLog("subagent guard failed", String(e?.message || e));
-      // 隔离是安全边界：解析失败时宁可拒绝（只影响子代理的写工具）。
-      return { kind: "deny", reason: "记忆守卫无法校验目标路径，已拒绝子代理写入。" };
+      debugLog("memory write guard failed", String(e?.message || e));
+      // 隔离是安全边界：解析失败时宁可拒绝（只影响子代理/只读模式的写工具）。
+      if (!c.writeEnabled || isSubagentSession(exec?.agent?.session)) {
+        return { kind: "deny", reason: "记忆守卫无法校验目标路径，已拒绝写入。" };
+      }
+      return decision;
     }
   });
 }
@@ -2445,10 +2497,11 @@ function debugLog(...args) {
 }
 
 function readPersistedCursor(session) {
-  const sid = String(session?.header?.id || "");
+  const sid = String(session?.header?.id ?? session?.header?.sessionId ?? "");
   // createdAt 是会话身份的一部分：同一 id 被重用（测试/极端重建）而 seq 从头开始时，
   // 旧的游标会整段跳过新消息。只有 createdAt 对得上才采用。
-  const createdAt = Number(session?.header?.createdAt);
+  const rawCreated = session?.header?.createdAt;
+  const createdAt = typeof rawCreated === "string" ? Date.parse(rawCreated) : Number(rawCreated);
   if (!sid || !Number.isFinite(createdAt) || createdAt <= 0 || !stateFileHint) return 0;
   try {
     const j = JSON.parse(readFileSync(stateFileHint, "utf8"));
@@ -2675,8 +2728,9 @@ function parseExtraction(raw, maxWrites = 2) {
     const description = String(w.description || "").replace(/\s+/g, " ").trim().slice(0, 400);
     const body = String(w.body || "").trim().slice(0, 6000);
     // update/replace 缺 description 时沿用旧记忆的摘要（不能因此把一条纠正整条丢掉）；
-    // create 没摘要就没法进索引，直接丢弃。
-    if (!title || !body) continue;
+    // create 没摘要就没法进索引，直接丢弃。forget 只需要 target，不要求 body。
+    if (!title) continue;
+    if (op !== "forget" && !body) continue;
     if (!description && op === "create") continue;
     out.push({
       op,
@@ -2922,7 +2976,17 @@ function writeExtractState(cfg, patch) {
     }
     const dir = dirname(file);
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-    atomicWrite(file, `${JSON.stringify({ ...readExtractState(cfg), ...patch }, null, 2)}\n`);
+    // 读失败不能当成空状态：否则一次瞬时读取错误就会把游标/统计整体擦掉。
+    let prev = {};
+    if (existsSync(file)) {
+      try {
+        const parsed = JSON.parse(readFileSync(file, "utf8"));
+        if (parsed && typeof parsed === "object") prev = parsed;
+      } catch {
+        return;
+      }
+    }
+    atomicWrite(file, `${JSON.stringify({ ...prev, ...patch }, null, 2)}\n`);
   } catch (e) {
     debugLog("state write failed", String(e?.message || e));
   }
@@ -2983,15 +3047,11 @@ async function rewriteReplacement(ctx, cfg, selection, oldBody, rec, transcript,
 }
 
 async function refineReplaces(ctx, cfg, selection, writes, transcript, info) {
-  // 每条 replace 一次额外调用；一回合最多精修 1 条，避免最坏 3 次模型调用。
-  let refinedCount = 0;
+  // 每条 replace 都精修（最多 maxWrites 条）。旧版只修 1 条、其余静默 skip，
+  // 会让第二条纠正永久丢失而游标照常前进；现在只对「目标本身无效」跳过。
   for (const w of writes) {
     if (w.op !== "replace") continue;
     if (info.signal?.aborted) throw new Error("extract aborted");
-    if (refinedCount >= 1) {
-      w.skip = "replace refine budget";
-      continue;
-    }
     const dir = resolveWriteDir(cfg, info.cwd, "project");
     // replace 只认 slug：同标题的两条记忆不能靠标题猜是哪一条。
     const hits = findMemoryFilesExact(dir, w.target || w.title, { slugOnly: true });
@@ -3013,24 +3073,15 @@ async function refineReplaces(ctx, cfg, selection, writes, transcript, info) {
       debugLog("replace target too long, skip", w.target || w.title, oldBody.length);
       continue;
     }
-    let refined = null;
-    try {
-      refined = await rewriteReplacement(ctx, cfg, selection, oldBody, rec, transcript, info);
-    } catch (e) {
-      // abort 不能当作「rewrite 失败」吞掉：吞掉后游标会推进，这一轮的纠正就永久丢了。
-      if (info.signal?.aborted) throw e;
-      debugLog("replace rewrite failed", String(e?.message || e));
-    }
-    if (!refined?.body) {
-      w.skip = "replace rewrite failed";
-      continue;
-    }
+    // 精修失败（超时/非法 JSON/空正文）必须让整次抽取失败、不推进游标：
+    // 吞掉后游标越过这一轮，用户的纠正就永久丢了；失败会按既有重试/毒丸机制处理。
+    const refined = await rewriteReplacement(ctx, cfg, selection, oldBody, rec, transcript, info);
+    if (!refined?.body) throw new Error("replace rewrite returned no body");
     w.body = refined.body;
     if (refined.description) w.description = refined.description;
     w.type = refined.type || rec.type || "project";
     w.file = file;
     w.oldBody = oldBody;
-    refinedCount++;
   }
 }
 
@@ -3068,31 +3119,31 @@ function extractToolRead(cfg, cwd, target) {
   return `${rec.description ? `> ${rec.description}\n\n` : ""}${rec.body.slice(0, 4000)}${rec.body.length > 4000 ? "\n…（已截断）" : ""}`;
 }
 
-async function extractToolForget(cfg, cwd, target) {
+// 破坏性操作不在这里执行（两阶段）：工具只确认目标，真正归档由最终 writes 的
+// op:"forget" 在 applyExtraction 里完成，保证「模型中途 abort/超时/轮数耗尽」不会删掉记忆。
+function extractToolForget(cfg, cwd, target) {
   if (!target) return "需要 target。";
   const dir = resolveWriteDir(cfg, cwd, "project");
-  return withLock(dir, async () => {
-    const file = findMemoryFileExact(dir, target);
-    if (!file) return `未找到记忆「${target}」，未归档。`;
-    const mem = join(dir, "MEMORY.md");
-    const rawIndex = existsSync(mem) ? readUtf8Strict(mem) : "";
-    if (rawIndex == null) return "MEMORY.md 非 UTF-8，已拒绝归档。";
-    const archiveDir = safeArchiveDir(dir);
-    if (!archiveDir) return "_archive 不是安全目录，已拒绝归档。";
-    const rel = file.slice(dir.length + 1).replace(/\\/g, "/");
-    writeArchiveFile(archiveDir, `${basename(file, ".md")}-${Date.now()}.md`, readFileSync(file));
-    unlinkSync(file);
-    atomicWrite(mem, toEol(removeIndexLine(rawIndex, rel), detectEol(rawIndex)));
-    return `已归档「${target}」（${rel}）并移除索引行。`;
-  });
+  const file = findMemoryFileExact(dir, target);
+  if (!file) return `未找到记忆「${target}」；最终 writes 里不要包含它。`;
+  const rec = parseMemory(readText(file), file);
+  const slug = basename(file, ".md");
+  return (
+    `确认目标「${slug}」：${rec.description || "(无摘要)"}\n` +
+    `请把 {"op":"forget","target":"${slug}"} 放进最终 writes（只需要 target）；本工具只确认，不执行归档。`
+  );
 }
 
 // 多轮工具循环：每轮一次轻量调用，直到模型输出最终 writes 或轮数用尽。
 async function runMemoryAgent(ctx, cfg, selection, basePrompt, info) {
   const rounds = Math.max(1, Math.min(8, cfg.autoExtractAgentRounds));
+  // 总时限：单轮超时 × 2（至少 30s）。多轮不能让 headless 的 whenIdle 无限等下去。
+  const deadline = Date.now() + Math.max(30000, cfg.autoExtractTimeoutMs * 2);
   let scratch = "";
   for (let round = 1; round <= rounds; round++) {
     if (info.signal?.aborted) throw new Error("extract aborted");
+    const remaining = deadline - Date.now();
+    if (remaining < 5000) break;
     const prompt =
       `${basePrompt}\n\n` +
       (scratch ? `## 工具结果\n${scratch}\n\n` : "") +
@@ -3110,7 +3161,7 @@ async function runMemoryAgent(ctx, cfg, selection, basePrompt, info) {
         maxTokens: 8000,
         temperature: 0.2,
       },
-      cfg.autoExtractTimeoutMs,
+      Math.min(cfg.autoExtractTimeoutMs, remaining),
       info.signal,
     );
     const step = parseAgentStep(text);
@@ -3120,17 +3171,21 @@ async function runMemoryAgent(ctx, cfg, selection, basePrompt, info) {
       continue;
     }
     if (Array.isArray(step.writes)) return { writes: step.writes };
+    // 最后一轮不再执行工具：否则会出现「工具做了、最终结果没提交」的半截动作。
+    if (round === rounds) break;
     let result = "";
     try {
       if (step.tool === "read") result = extractToolRead(cfg, info.cwd, step.target);
       else if (step.tool === "search") result = extractToolSearch(cfg, info.cwd, step.query);
       else if (step.tool === "list") result = extractToolList(cfg, info.cwd);
-      else if (step.tool === "forget") result = await extractToolForget(cfg, info.cwd, step.target);
+      else if (step.tool === "forget") result = extractToolForget(cfg, info.cwd, step.target);
       else result = `未知工具「${step.tool}」，可用：list/search/read/forget。`;
     } catch (e) {
       result = `工具执行失败：${String(e?.message || e)}`;
     }
     scratch += `\n[tool:${step.tool}] ${String(result).slice(0, 2500)}`;
+    // 工具结果也要有预算：保留最近的 12k，避免 scratch 把 prompt 撑爆。
+    if (scratch.length > 12000) scratch = `…（较早的工具结果已省略）\n${scratch.slice(-9000)}`;
   }
   return { writes: [] };
 }
@@ -3221,7 +3276,7 @@ async function runExtraction(ctx, cfg, selection, items, info) {
   const applied = await applyExtraction(writes, cfg, info.cwd, info.sessionId);
   debugLog("extract applied", writes.map((w) => `${w.op}:${w.title}${w.skip ? `(skip:${w.skip})` : ""}`));
   // 逐条 skip 原因以前只进 debug；存进状态文件后 status 能解释「这条为什么没写」。
-  const writeInfo = writes.slice(0, 4).map((w) => ({
+  const writeInfo = writes.slice(0, Math.max(4, cfg.autoExtractMaxWrites)).map((w) => ({
     op: String(w.op || ""),
     title: String(w.title || w.target || "").slice(0, 120),
     skip: String(w.skip || ""),
@@ -3277,6 +3332,7 @@ function startPending(ctx, readCfg, agent, st) {
         // 成功（包括模型判断"无需保存"）才推进游标；abort/失败保留游标，下轮重试。
         st.cursorSeq = Math.max(st.cursorSeq, throughSeq);
         st.lastExtractAt = Date.now();
+        const cursorMap = mergedCursorMap(readCfg(), info.sessionId, st.cursorSeq, info.createdAt);
         writeExtractState(readCfg(), {
           lastRunAt: new Date().toISOString(),
           lastOutcome: out.written > 0 ? "ok" : out.writes > 0 ? "no-target" : "empty",
@@ -3293,7 +3349,7 @@ function startPending(ctx, readCfg, agent, st) {
           lastWrites: Array.isArray(out.writeInfo) ? out.writeInfo : [],
           // 成功即清掉历史毒丸，避免 status 长期展示过期区间。
           lastPoison: { throughSeq: 0, error: "", at: "" },
-          cursorBySession: mergedCursorMap(readCfg(), info.sessionId, st.cursorSeq, info.createdAt),
+          ...(cursorMap ? { cursorBySession: cursorMap } : {}),
         });
       } finally {
         signal.removeEventListener("abort", onAbort);
@@ -3348,6 +3404,8 @@ function startPending(ctx, readCfg, agent, st) {
           st.cursorSeq = Math.max(st.cursorSeq, throughSeq);
           st.extractFailures = 0;
         }
+        // 毒丸区间推进游标时一并把游标写盘（undefined 不能写进去，否则会擦掉整个 map）。
+        const poisonCursor = poison ? mergedCursorMap(readCfg(), info.sessionId, st.cursorSeq, info.createdAt) : null;
         writeExtractState(readCfg(), {
           lastRunAt: new Date().toISOString(),
           lastOutcome: "failed",
@@ -3364,7 +3422,7 @@ function startPending(ctx, readCfg, agent, st) {
           ...(poison
             ? {
                 lastPoison: { throughSeq, error: String(e?.message || e).slice(0, 300), at: new Date().toISOString() },
-                cursorBySession: mergedCursorMap(readCfg(), info.sessionId, st.cursorSeq, info.createdAt),
+                ...(poisonCursor ? { cursorBySession: poisonCursor } : {}),
               }
             : {}),
         });
@@ -3766,12 +3824,22 @@ function nativeIndexBlock(memoryIndexPath, formatted) {
   return `Contents of ${memoryIndexPath} (user's auto-memory, persists across conversations):\n\n${formatted}`;
 }
 
-function buildNativeMemorySection(c, dirs) {
-  const primary = dirs.find((d) => d.scope === "project") || dirs[0];
-  const rootLabel = primary
-    ? primary.dir
-    : join(expandHome(c.memoriesRoot), "projects");
-  const parts = [nativeMemoryHeader(rootLabel)];
+function buildNativeMemorySection(c, dirs, cwd) {
+  // Memory 段里的「write to it directly」必须指向插件真正会写入的目录：
+  // 不能是 fallbackCwd（只读）或 memories/projects（所有项目的父目录，collect 读不到）。
+  const globalDir = (dirs.find((d) => d.scope === "global") || {}).dir;
+  const rootLabel = c.injectProject
+    ? projectWriteDirPath(c, cwd)
+    : globalDir || join(expandHome(c.memoriesRoot), "global", "memory");
+  const header = c.writeEnabled
+    ? nativeMemoryHeader(rootLabel)
+    : [
+        "# Memory",
+        "",
+        "Memory is read-only in this session (`writeEnabled=false`). Use the index below to open memories; " +
+          "do not create, update, or delete memory files.",
+      ].join("\n");
+  const parts = [header];
   for (const { dir } of dirs) {
     const indexPath = join(dir, "MEMORY.md");
     const formatted = formatMemoryIndexNative(readText(indexPath), { keepLinks: c.keepIndexLinks });
@@ -3889,7 +3957,7 @@ const NATIVE_AGENT_MEMORY = [
   "{{memory content — for feedback/project types, structure as: rule/fact, then **Why:** and **How to apply:** lines. Link related memories with [[their-name]].}}",
   "```",
   "",
-  "In the body, link related memories with `[[name]]`, where `name` is the other memory's `name:` slug. Link liberally — a `[[name]]` that doesn't match an existing memory yet is fine; it marks something worth writing later, not an error.",
+  "In the body, link to related memories with `[[name]]`, where `name` is the other memory's `name:` slug. Link liberally — a `[[name]]` that doesn't match an existing memory yet is fine; it marks something worth writing later, not an error.",
   "",
   "**Step 2** — add a pointer to that file in `MEMORY.md`. `MEMORY.md` is an index, not a memory — each entry should be one line, under ~150 characters: `- [Title](file.md) — one-line hook`. It has no frontmatter. Never write memory content directly into `MEMORY.md`.",
   "",
@@ -3946,14 +4014,19 @@ const agentMemoryReady = new Set();
 
 function buildAgentMemorySection(c, context) {
   if (!c.agentMemoryEnabled || !c.agentMemoryScope) return "";
+  // 只读模式不注入「写记忆」提示（提示里的 write directly 会把模型推向被拒的写操作）。
+  if (!c.writeEnabled) return "";
   const session = context?.agent?.session;
   if (!session || isSubagentSession(session)) return "";
   const cwd = session?.header?.cwd;
   if (!cwd && c.agentMemoryScope !== "user") return "";
   const preset = String(session?.header?.agentPreset || "");
-  // 配了 name 时只给对应 agent 的组合注入（原生按 agent profile 的 memory 开关）。
   if (c.agentMemoryName && preset && preset !== c.agentMemoryName) return "";
-  const name = c.agentMemoryName || preset || "unknown";
+  // 原生只对「配置了 memory 的自定义 agent」注入：DSH 内置 preset（standard）不注入，
+  // 否则开启开关后所有普通会话都会多出约 12KB 提示。
+  const presetName = preset && preset !== "standard" ? preset : "";
+  const name = c.agentMemoryName || presetName;
+  if (!name) return "";
   const root = agentMemoryRoot(c, cwd, name);
   // system prompt 每步都可能重建：目录只需建一次，别每步一次 syscall。
   if (!agentMemoryReady.has(root)) {
@@ -3972,8 +4045,13 @@ function buildAgentMemorySection(c, context) {
   }
   const idx = formatMemoryIndexBody(raw);
   const rootWithSep = root.endsWith(sep) ? root : `${root}${sep}`;
+  // 路径可能含 $& / $' / $`：必须用函数替换，字符串替换会被当成替换模式。
+  const body = NATIVE_AGENT_MEMORY.replace("<MEMORY_ROOT>/", () => rootWithSep).replace(
+    "<SCOPE_GUIDANCE>",
+    () => NATIVE_AGENT_SCOPE[c.agentMemoryScope],
+  );
   return [
-    NATIVE_AGENT_MEMORY.replace("<MEMORY_ROOT>/", rootWithSep).replace("<SCOPE_GUIDANCE>", NATIVE_AGENT_SCOPE[c.agentMemoryScope]),
+    body,
     "",
     "## MEMORY.md",
     "",
@@ -4007,7 +4085,7 @@ export function apply(ctx, config) {
       // 原生风格：Memory 段 + `Contents of <MEMORY.md>` 索引块（原生裁剪/WARNING 文案）。
       // indexBudgetChars / indexMaxLines 不再参与（原生是每文件 200 行 / 25k 字符）。
       if (c.promptStyle === "native") {
-        const native = buildNativeMemorySection(c, dirs);
+        const native = buildNativeMemorySection(c, dirs, cwd);
         return agentSection ? `${agentSection}\n\n${native}` : native;
       }
       // 全新机器（尤其没装 ZCode）第一次运行时，记忆根目录和 MEMORY.md 都还不存在。

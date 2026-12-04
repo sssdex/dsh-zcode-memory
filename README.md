@@ -70,7 +70,7 @@
 - v0.6 沙箱测试（62 项全过，主要覆盖）：`keepIndexLinks` 注入差异；补戳边界（缺字段 / 4 空格缩进 / 注释缩进不同 / flow 与列表 / block scalar / 带引号 key / 正文含 `---` 与 `Note:` / null 值 / CRLF / 根外 / MEMORY.md / 工具失败 / `Move to`），并用真实 YAML 解析器验证输出合法；`replace` 的二次确认、保留仍成立事实、归档旧正文、保留 `originSessionId` 与 type、abort 不吞、归档失败不替换、独立 system prompt；同标题歧义不动文件；子代理不注入、写工具被拒、`memory_reindex` 被拒、直写 `.md`（含 `MEMORY.md` / `Move to`）被 pre-execute 拒绝、`ask` 也拒、正文提到 `Add File:` 不误拦、主代理不被误伤、`writeEnabled=false` 时守卫仍生效且 reindex 降级为 dry-run；直写判定不误伤 bash/grep；30 条短结果与 30 条 1.4KB 长结果的窗口预算；抽取状态与 `memory_status.extract`
 - v0.7 沙箱测试（96 项全过，新增 34 项）：未抽取 backlog 记账（10 回合只留 4 条、记账 6 条并在 status 显示）；`autoExtractMaxChars=400` 时总 prompt 受控且最新用户消息仍在窗口；80 条 manifest 时对话预算降保底 200；GBK 记忆更新被拒且字节不变、CRLF 更新后仍 CRLF、reindex 跳过 GBK 索引并标注；Windows 大小写不同路径仍被守卫拦截；超长 replace 记 `replace target too long` 且不覆盖；WARNING 字符数在两种 `keepIndexLinks` 下都等于实际注入长度；注入段含项目/全局绝对目录；同一跳过原因 60s 只落盘一次、status 显示 cwd 与本地日期；连续 3 次失败写 `lastPoison`；100 全局 + 5 项目时项目条目全在 manifest 且总数 ≤80；`metadata:#x` 与 `  type:x` 整文件跳过；`_archive` 为 junction 时 replace 被跳过且未写根外
 
-- v0.8 沙箱测试（118 项全过，新增 22 项）：原生索引渲染逐字符（253 行索引的 WARNING 原文/被截断行预览、frontmatter 与顶层注释剥离、围栏内注释保留、链接保留）；`workspaceIdentity` 定位 `project-<hash>` 且写入落同一目录；抽取游标落盘（`sessionId+createdAt`，重放不重抽、id 重用不套用）；工具型代理 3 轮 search→forget→create 全链路（forget 归档+删索引行）；agent memory 的 project/user scope 目录与空索引占位、其他 preset 不注入；预算不足时旧用户消息只截断不丢弃（审查 P1）；无 BOM UTF-16 拒写
+- v0.8 沙箱测试（128 项全过）：原生索引渲染逐字符（253 行索引的 WARNING 原文/被截断行预览、frontmatter 与顶层注释剥离、围栏内注释保留、链接保留）；`workspaceIdentity` 定位 `project-<hash>` 且写入落同一目录；抽取游标落盘（`sessionId+createdAt`，重放不重抽、id 重用不套用）；工具型代理 3 轮 search→forget→create 全链路（forget 归档+删索引行）；agent memory 的 project/user scope 目录与空索引占位、其他 preset 不注入；预算不足时旧用户消息只截断不丢弃（审查 P1）；无 BOM UTF-16 拒写
 
 ## 安装
 
@@ -94,7 +94,7 @@ dsh plugin --profile <profile> add D:/DeepSeek-Workspace/dsh-zcode-memory
 | `recallTotalChars` | `10000` | 一次 recall 的总字符上限 |
 | `minScore` | `3` | 低于此分不返回 |
 | `fallbackCwd` | `""` | 当前 cwd 找不到项目记忆时，读取退回此路径 |
-| `writeEnabled` | `true` | 写入总开关；关掉即退回纯只读 |
+| `writeEnabled` | `true` | 写入总开关；关掉即纯只读：`memory_*` 拒绝，`write/edit/apply_patch` 直写记忆目录（含 agent-memory）也会被 pre-execute 拒绝，native 提示换成只读版 |
 | `autoExtract` | `true` | 回合结束后台自动抽取（对齐 ZCode，默认开）；每次一次 `ctx.llm` 调用，关掉即只靠模型主动 `memory_save` |
 | `autoExtractMaxMessages` | `24` | 抽取时最多带上的最近消息数 |
 | `autoExtractMaxChars` | `24000` | 抽取时对话正文的字符上限 |
@@ -113,7 +113,7 @@ dsh plugin --profile <profile> add D:/DeepSeek-Workspace/dsh-zcode-memory
 | `autoExtractMaxWrites` | `5` | 最终一次最多接受的写入条数 |
 | `agentMemoryEnabled` | `false` | 开启 ZCode 的 persistent agent memory（第二套记忆子系统，独立于 MEMORY.md） |
 | `agentMemoryScope` | `""` | `user` / `project` / `local`；目录规则与 zcode.cjs 一致 |
-| `agentMemoryName` | `""` | agent 名；留空用 `session.header.agentPreset`，再退回 `unknown` |
+| `agentMemoryName` | `""` | agent 名；留空用 `session.header.agentPreset`（`standard` 不算，避免给所有普通会话注入） |
 | `agentMemoryStorageRoot` | `""` | user scope 的根；留空 `~/.zcode` |
 | `stampExternalWrites` | `true` | 模型直接 Write/Edit 记忆文件时补 `node_type` / `originSessionId`；关掉则只由 `memory_save` 保证戳 |
 
@@ -162,6 +162,9 @@ profile 配置示例：
 - **promptStyle 与预算键**：默认 `native` 逐字符对齐原生（英文 Memory 段 + 原生索引/WARNING），代价是 `indexBudgetChars` / `indexMaxLines` 不再生效（原生是每文件 200 行 / 25k）、注入文本为英文；需要中文指引、跨 scope 总预算或各 scope 绝对目录时设 `promptStyle: "plugin"`。
 - **工具型抽取的成本**：默认最多 5 轮，简单回合第一轮就给最终 JSON（仍是 1 次调用）；只有在模型主动 `list/search/read/forget` 时才追加调用。可用 `autoExtractToolAgent: false` 回到单次 JSON（最多 2 条），或用 `autoExtractAgentRounds` 调低轮数。
 - **persistent agent memory 是另一套子系统**：它写入 `<cwd>/.zcode/agent-memory[-local]/<agent>` 或 `<agentMemoryStorageRoot>/agent-memory/<agent>`，与 MEMORY.md 的 `memory_save/recall` 互不共享；默认关，开启后由模型用 Write/Edit 直接维护，插件只注入提示与索引。
+- **native 注入位置是近似**：插件复刻的是原生 `# Memory` 段与 `Contents of …` 索引块本身；原生把索引块放在 meta_user 的 instruction-files 汇总里并带 `Codebase and user instructions are shown below…` 前言，插件放在 systemPrompt（DSH 没有同位置的注入点），也不注入 `global` 以外的原生 instruction 文件。文本逐字符、位置不同。
+- **状态文件并发**：`_extract-state.json` 的读-合并-写不是跨进程事务；两个 DSH 进程同时写同一 memoriesRoot 时，`cursorBySession` 可能丢一次更新。影响是「可能重抽」而非「误跳」，未加锁（诊断文件，加锁成本高于收益）；读失败时放弃写入，避免整份状态被空对象覆盖。
+- **forget 是两阶段**：工具代理里的 `forget` 只确认目标，真正归档在最终 writes 里执行；这样模型中途 abort/超时/轮数耗尽不会删掉记忆。最终 writes 的 forget 与 create/update 共用一次锁，索引写失败会回滚原文件。
 - **跨进程锁的真实边界**：ZCode 原生**没有记忆锁**（本机 `zcode.cjs` 里只有 Write/Edit 直写与原子写文件，无 lock 文件），因此“与 ZCode 共享锁”无法单向实现。插件自己用目录锁（跨 DSH 进程），并在改写前做乐观并发检查（内容与读取时不一致就放弃），把丢失更新的窗口压到最小，但不能消除 ZCode 侧的无锁写入竞态。
 - **超长记忆不 replace**：旧正文超过 12,000 字符时 `replace` 直接跳过（`replace target too long`），避免只看到截断后的旧正文就整段覆盖、丢掉尾部事实；`update`（只合并）不受此限制。
 - **子代理隔离只到工具层**：`memory_*`、`memory_reindex`、`write/edit/apply_patch` 写记忆根都会拒绝，但 `bash`/`pwsh` 重定向、`run_code` 这类任意代码无法在插件层可靠解析；读类工具也不拦。要更强隔离，应在 DSH 的沙箱/文件系统策略层限制，而不是靠记忆插件。
