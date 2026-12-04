@@ -629,3 +629,12 @@ ZCODE_MEMORY_DEBUG=1 dsh --profile headless \
 - 抽取游标不落盘：重启前未抽取的积压不会补抽（原生同样是进程内游标）。
 - `workspaceIdentity` 场景的目录命名可能不同（取决于 DSH 是否暴露 identity）。
 - **子代理隔离的边界**：`memory_*`、`memory_reindex`、`write/edit/apply_patch`（含 `MEMORY.md` 与 `Move to`）已在插件层拒绝；`bash`/`pwsh` 重定向、`run_code` 无法可靠解析，读类工具也未拦。要强隔离应走 DSH 沙箱/fs 策略层，README 已如实标注，不要写成「完全隔离」。
+
+## 19. v0.7 待办交接
+
+三轮审查代理的 P2 建议合并去重后剩 11 项，已单独整理成 **`HANDOFF-P2-v0.7.md`**（同目录）：
+优先级、证据行号、修法、验收标准、不做清单、测试命令都在那份文件里。
+
+- 基线：`2254acf`（v0.6.0，未 push）。
+- 工作区已有未提交改动：`sessionLog` 新增 `droppedUnextracted/droppedThroughSeq`；`writeExtractState` 加了 60s 节流与「目录已存在不 mkdir」（属于 M1/M3/M12 的前两步）。
+- 接手时先读 `HANDOFF-P2-v0.7.md` §5，不要重复调查 `zcode.cjs`。

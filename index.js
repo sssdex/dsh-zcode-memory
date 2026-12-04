@@ -2122,6 +2122,10 @@ function sessionLog(session) {
       extractAbort: null,
       agent: null,
       toolNames: new Map(),
+      // 被裁剪掉的未抽取事件（游标之前的不算）：用于在 status 里解释"为什么漏抽"，
+      // 而不是静默消失。
+      droppedUnextracted: 0,
+      droppedThroughSeq: 0,
     };
     sessionLogs.set(session, st);
   }
@@ -2402,10 +2406,24 @@ function readExtractState(cfg) {
   }
 }
 
+// 节流键必须是「状态文件路径」：readCfg() 每次返回新对象，用 cfg 做 WeakMap 键永远不会命中。
+const stateWrites = new Map(); // file -> { key, at }
+
 function writeExtractState(cfg, patch) {
   try {
     const file = extractStatePath(cfg);
-    mkdirSync(dirname(file), { recursive: true });
+    // 跳过的回合非常高频：同一原因 60s 内不重复落盘，避免 turn-stopping 每轮多两次 syscall。
+    const key = `${patch.lastSkipReason || ""}|${patch.lastOutcome || ""}`;
+    if (!patch.lastOutcome) {
+      const last = stateWrites.get(file);
+      const now = Date.now();
+      if (last && last.key === key && now - last.at < 60000) return;
+      stateWrites.set(file, { key, at: now });
+    } else {
+      stateWrites.delete(file);
+    }
+    const dir = dirname(file);
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
     atomicWrite(file, `${JSON.stringify({ ...readExtractState(cfg), ...patch }, null, 2)}\n`);
   } catch (e) {
     debugLog("state write failed", String(e?.message || e));
