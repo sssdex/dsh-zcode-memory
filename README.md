@@ -1,0 +1,80 @@
+# dsh-zcode-memory
+
+[![npm](https://img.shields.io/badge/npm-not%20published-lightgrey)](https://www.npmjs.com/package/dsh-zcode-memory)
+[![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
+[![dsh](https://img.shields.io/badge/dsh-%3E%3D0.2.1--rc.5-4B32C3)](https://github.com/deepseek-ai)
+
+在 DeepSeek Harness 里**读写** ZCode / WorkBuddy 的文件式长期记忆（零依赖、无构建）。
+
+## 机制
+
+| 层 | 做法 |
+|---|---|
+| 索引 | `~/.zcode/cli/memories/{global,projects/<slug>-<hash>}/memory/MEMORY.md` 注入 `systemPrompt.section`（order 8900、`interpolate:false`）；去 `.md` 链接、按行截断、项目优先分配预算 |
+| 召回 | `memory_recall`：Intl.Segmenter 分词 + 2-gram 兜底 + 同义词，title×4 / name×5 / description×3 / body 命中；按命中位置取窗口，带 `updated`/`truncated`/`score` |
+| 定位 | `sha256(cwd)` 前 16 位 → `<slug>-<hash16>`（扫描 `projects/*-<hash>`，不依赖前缀）；子目录向上回溯；`fallbackCwd` 读兜底 |
+| 写入 | 一个事实一个 `.md` + `MEMORY.md` 一行；frontmatter `name/description/metadata.type/originSessionId`；原子写 + 目录锁 + 索引同步；删除只归档 `_archive/` |
+
+## 工具
+
+| 工具 | 作用 |
+|---|---|
+| `memory_recall` | 按 title/description/关键词召回正文 |
+| `memory_save` | 新建记忆并写入索引行 |
+| `memory_update` | 更新正文/描述/标题/类型，保留原 `originSessionId` 与索引标题 |
+| `memory_delete` | 归档到 `_archive/`（不硬删）并移除索引行 |
+| `memory_list` | 列出当前 workspace 可见记忆 |
+| `memory_status` | 目录、文件数、索引行、断链 |
+
+## 实测
+
+- 69 条记忆索引 6,813 字符全量注入（默认预算 12,000）
+- `screencap` 在第 4,531 字符的正文里也能命中并回显
+- 子目录继承父项目记忆；CJK 目录名按 ZCode 规则回落 `project-<hash>`
+- 召回：失败样本 top1 4/7、top3 6/7；正常样本 top1 7/8、top3 8/8
+- 同轮 prompt cache 稳态 96–98%
+
+## 安装
+
+```bash
+dsh plugin --profile <profile> add D:/DeepSeek-Workspace/dsh-zcode-memory
+```
+
+> desktop profile 由 Electron 独占，CLI 装不进；需走桌面版 UI 或手动改 `profiles/desktop/package.json`。
+
+## 配置
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `enabled` | `true` | 总开关 |
+| `memoriesRoot` | `~/.zcode/cli/memories` | ZCode 记忆根目录 |
+| `injectGlobal` | `true` | 注入全局索引 |
+| `injectProject` | `true` | 注入项目索引 |
+| `indexBudgetChars` | `12000` | 索引上限；**0 = 不限制** |
+| `recallTopK` | `3` | 默认返回条数（上限 10） |
+| `recallBodyChars` | `4000` | 单条正文上限，按命中位置取窗口 |
+| `recallTotalChars` | `10000` | 一次 recall 的总字符上限 |
+| `minScore` | `3` | 低于此分不返回 |
+| `fallbackCwd` | `""` | 当前 cwd 找不到项目记忆时，读取退回此路径 |
+| `writeEnabled` | `true` | 写入总开关；关掉即退回纯只读 |
+
+profile 配置示例：
+
+```yaml
+- id: zcode-memory
+  config:
+    fallbackCwd: D:/zcode文件
+    recallTopK: 5
+```
+
+## 限制
+
+- 无自动抽取：靠模型主动调 `memory_save`，不会在会话结束时自动沉淀。
+- 无设置页：只能改 profile config。
+- 关键词召回而非语义：用户原话口语直查 top-3 约 60–70%，靠模型改写查询兜底。
+- 同一 query 不去重：重复调用会重复返回。
+- 哈希：Windows 下路径小写 + 反斜杠；macOS/Linux 保留原大小写（与 ZCode `zcode.cjs` 一致）。
+
+## 交接
+
+工程细节、踩坑、测试与审查流程见 [HANDOFF.md](./HANDOFF.md)。

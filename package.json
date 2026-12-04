@@ -1,0 +1,38 @@
+{
+  "name": "dsh-zcode-memory",
+  "version": "0.1.0",
+  "description": "在 DeepSeek Harness 中读写 ZCode/WorkBuddy 的文件式长期记忆：MEMORY.md 索引常驻 + memory_recall 按需召回 + save/update/delete 原地写回。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sssdex/dsh-zcode-memory.git"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "memory",
+    "zcode",
+    "workbuddy"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.1-rc.5"
+  }
+}

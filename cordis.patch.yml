@@ -1,0 +1,6 @@
+# dsh-zcode-memory bundle patch
+# insert.name 必须是【包名】（profile 的 node_modules 据此解析到 index.js）；
+# insert.id 必须与入口导出的 cordis name（'zcode-memory'）一致。
+- insert:
+    - id: zcode-memory
+      name: 'dsh-zcode-memory'
