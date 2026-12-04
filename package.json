@@ -1,6 +1,6 @@
 {
   "name": "dsh-zcode-memory",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "在 DeepSeek Harness 中读写 ZCode/WorkBuddy 的文件式长期记忆：MEMORY.md 索引常驻 + memory_recall 按需召回 + save/update/delete 原地写回。",
   "type": "module",
   "main": "index.js",

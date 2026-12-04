@@ -35,7 +35,7 @@ import { homedir } from "node:os";
 export const name = "zcode-memory";
 
 // cordis 依赖注入：未声明就访问 ctx.systemPrompt / ctx.tools 会直接抛错。
-export const inject = ["systemPrompt", "tools"];
+export const inject = ["systemPrompt", "tools", "commands"];
 
 // 不导出 Config：cordis 用 profile 里的原始 config，默认值在此兜底并做类型归一化。
 const DEFAULTS = {
@@ -294,6 +294,11 @@ function unquote(v) {
 function localDate(ms) {
   const d = new Date(ms);
   return new Date(ms - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+}
+
+// 中文星期：模型不该靠日期自己推星期（2026-12-05 实测被说成星期五）。
+function localWeekday(ms) {
+  return ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][new Date(ms).getDay()];
 }
 
 // 记忆的"年龄"：>30 天按 ZCode 的记忆语义只能当时间点观察，引用前要验证。
@@ -818,12 +823,39 @@ function findMemoryFile(dir, name) {
   if (existsSync(direct) && !isIndexPath(dir, direct)) return direct;
   const files = [];
   walkMd(dir, files);
+  const recs = [];
   for (const f of files) {
     if (isIndexPath(dir, f)) continue;
     const rec = parseMemory(readText(f), f);
     if (rec.name.toLowerCase() === want) return f;
+    recs.push({ f, rec });
   }
-  return null;
+  // 模型在索引里只看到标题，不该逼它先 memory_list 找 slug；按索引标题再解析一次。
+  const titles = indexTitles(readText(join(dir, "MEMORY.md")));
+  const minLen = /[\u4e00-\u9fff]/.test(want) ? 2 : 3;
+  const canPartial = want.length >= minLen;
+  const partial = [];
+  for (const { f } of recs) {
+    const title = (titles.get(basename(f, ".md").toLowerCase()) || "").toLowerCase();
+    if (!title) continue;
+    if (title === want) return f;
+    if (canPartial && title.includes(want)) partial.push(f);
+  }
+  // 只有唯一标题匹配才动手；多条匹配交给调用方报候选，避免改错记忆。
+  return partial.length === 1 ? partial[0] : null;
+}
+
+// 找不到时给模型/用户报几个接近的标题，避免只能看到一句"找不到"。
+function titleCandidates(dir, name) {
+  const want = String(name || "").trim().toLowerCase().replace(/\.md$/, "");
+  const minLen = /[\u4e00-\u9fff]/.test(want) ? 2 : 3;
+  if (want.length < minLen) return [];
+  const titles = indexTitles(readText(join(dir, "MEMORY.md")));
+  const out = [];
+  for (const [slug, title] of titles) {
+    if (title.toLowerCase().includes(want)) out.push(`${title}（${slug}）`);
+  }
+  return out.slice(0, 8);
 }
 
 // 按名字/标题解析记忆：精确 > 包含。ZCode 的用法是「看索引 → 打开那条」，
@@ -928,12 +960,13 @@ function registerWriteTools(ctx, readCfg) {
   ctx.tools.register({
     name: "memory_update",
     description:
-      "Update an existing ZCode/WorkBuddy memory by name: replace body and/or description, then resync its " +
-      "MEMORY.md index line. Read-modify-write runs under a directory lock; aborts if the file changed underneath.",
+      "Update an existing ZCode/WorkBuddy memory by slug, frontmatter name, or index title: replace body " +
+      "and/or description, then resync its MEMORY.md index line. Read-modify-write runs under a directory " +
+      "lock; aborts if the file changed underneath.",
     parameters: {
       ...common,
       properties: {
-        name: { type: "string", description: "Memory slug or frontmatter name." },
+        name: { type: "string", description: "Memory slug, frontmatter name, or index title (partial title OK if unique)." },
         body: { type: "string", description: "New full body (omit to keep current)." },
         description: { type: "string", description: "New one-line hook (omit to keep current)." },
         title: { type: "string", description: "New index title (omit to keep current)." },
@@ -956,7 +989,10 @@ function registerWriteTools(ctx, readCfg) {
       try {
         const dir = resolveWriteDir(c, cwd, scope);
         const found = findMemoryFile(dir, name);
-        if (!found) return { ok: false, message: `找不到记忆 "${name}"` };
+        if (!found) {
+          const near = titleCandidates(dir, name);
+          return { ok: false, message: `找不到记忆 "${name}"${near.length ? `；接近的：${near.join("、")}` : ""}` };
+        }
         const file = assertInside(expandHome(c.memoriesRoot), found);
         const rel = found.slice(dir.length + 1).replace(/\\/g, "/");
         const slug = basename(file, ".md");
@@ -988,12 +1024,13 @@ function registerWriteTools(ctx, readCfg) {
   ctx.tools.register({
     name: "memory_delete",
     description:
-      "Archive a ZCode/WorkBuddy memory by name: move the file into _archive/ (never hard-delete) and remove its " +
-      "MEMORY.md index line. Use when the user asks to forget something or a memory is obsolete.",
+      "Archive a ZCode/WorkBuddy memory by slug, frontmatter name, or index title: move the file into _archive/ " +
+      "(never hard-delete) and remove its MEMORY.md index line. Use when the user asks to forget something or " +
+      "a memory is obsolete.",
     parameters: {
       ...common,
       properties: {
-        name: { type: "string", description: "Memory slug or frontmatter name." },
+        name: { type: "string", description: "Memory slug, frontmatter name, or index title (partial title OK if unique)." },
         scope: { type: "string", description: "project (default) | global." },
       },
       required: ["name"],
@@ -1012,7 +1049,10 @@ function registerWriteTools(ctx, readCfg) {
       try {
         const dir = resolveWriteDir(c, cwd, scope);
         const found = findMemoryFile(dir, name);
-        if (!found) return { ok: false, message: `找不到记忆 "${name}"` };
+        if (!found) {
+          const near = titleCandidates(dir, name);
+          return { ok: false, message: `找不到记忆 "${name}"${near.length ? `；接近的：${near.join("、")}` : ""}` };
+        }
         const rel = found.slice(dir.length + 1).replace(/\\/g, "/");
         const slug = basename(found, ".md");
         const archiveDir = join(dir, "_archive");
@@ -1347,6 +1387,102 @@ function renderReindex(v) {
   return lines.join("\n");
 }
 
+const MEMORY_USAGE = "用法：/memory list | search <关键词> | read <名字或标题> | status";
+
+// 人类命令：不经过模型，直接在 UI 里浏览/搜索/打开记忆。
+// 对齐 ZCode 设置里的记忆查看器（树 + 预览 + 搜索）的文本版体验。
+function registerMemoryCommand(ctx, readCfg) {
+  if (typeof ctx.commands?.register !== "function") return;
+  ctx.commands.register({
+    name: "memory",
+    description: "浏览、搜索或打开 ZCode/WorkBuddy 长期记忆（不经过模型）",
+    input: { hint: "list | search <关键词> | read <名字或标题> | status" },
+    async handler(inv) {
+      const c = readCfg();
+      if (!c.enabled) return { kind: "error", text: "zcode-memory 已禁用（enabled=false）。" };
+      const cwd = inv?.agent?.session?.header?.cwd;
+      const raw = String(inv?.rawInput ?? "").trim();
+      const words = raw.split(/\s+/).filter(Boolean);
+      const verb = (words[0] || "list").toLowerCase();
+      const arg = words.slice(1).join(" ").trim();
+      try {
+        if (verb === "status") {
+          const dirs = scopes(c.memoriesRoot, cwd, c);
+          const items = collect(c.memoriesRoot, cwd, c);
+          const lines = [`ZCode 记忆 · ${items.length} 条`];
+          for (const { scope, dir } of dirs) {
+            const idx = readText(join(dir, "MEMORY.md"));
+            const n = idx.split(/\r?\n/).filter((l) => /^\s*[-*]\s+/.test(l)).length;
+            lines.push(`- ${scope === "global" ? "全局" : "项目"}：${dir}（索引 ${n} 行）`);
+          }
+          return { kind: "success", text: lines.join("\n") };
+        }
+
+        const pool = collect(c.memoriesRoot, cwd, c);
+        if (!pool.length) return { kind: "success", text: "当前工作区没有可见的 ZCode 记忆。" };
+
+        if (verb === "list") {
+          const project = pool.filter((x) => x.scope === "project").length;
+          const lines = [`ZCode 记忆 · ${pool.length} 条（项目 ${project} / 全局 ${pool.length - project}）`];
+          const sorted = pool.slice().sort(
+            (a, b) =>
+              (b.scope === "project") - (a.scope === "project") ||
+              String(b.updated).localeCompare(String(a.updated)),
+          );
+          for (const it of sorted) {
+            const hook = it.description
+              ? ` — ${it.description.length > 100 ? `${it.description.slice(0, 100)}…` : it.description}`
+              : "";
+            lines.push(
+              `- [${it.scope === "global" ? "全局" : "项目"}] ${it.title || it.name}` +
+                `${hook}${it.updated ? `（${it.updated}）` : ""}`,
+            );
+          }
+          return { kind: "success", text: lines.join("\n") };
+        }
+
+        if (verb === "search") {
+          if (!arg) return { kind: "error", text: MEMORY_USAGE };
+          const hits = pick(arg, pool, 5, c.minScore);
+          if (!hits.length) return { kind: "success", text: `没有匹配「${arg}」的记忆。` };
+          const parts = [`搜索「${arg}」命中 ${hits.length} 条：`];
+          for (const { it, score } of hits) {
+            const { body } = clipBody(it.body, 1200, tokenize(arg));
+            parts.push(
+              `### ${it.title || it.name} · ${it.scope === "global" ? "全局" : "项目"} · ${it.updated} · 匹配 ${score}\n` +
+                `${it.description ? `> ${it.description}\n` : ""}${body}`,
+            );
+          }
+          return { kind: "success", text: parts.join("\n\n") };
+        }
+
+        if (verb === "read") {
+          if (!arg) return { kind: "error", text: MEMORY_USAGE };
+          const ranked = resolveByName(pool, arg);
+          if (!ranked.length) {
+            return { kind: "error", text: `没有找到「${arg}」。用 /memory list 或 /memory search <词> 查找。` };
+          }
+          if (ranked[0].tier <= 2) {
+            const near = ranked.slice(0, 8).map(({ it }) => it.title || it.name).join("、");
+            return { kind: "error", text: `没有精确名为「${arg}」的记忆；接近的：${near}。` };
+          }
+          const { it } = ranked[0];
+          return {
+            kind: "success",
+            text:
+              `### ${it.title || it.name} · ${it.scope === "global" ? "全局" : "项目"} · ${it.updated}\n` +
+              `${it.description ? `> ${it.description}\n\n` : ""}${it.body}`,
+          };
+        }
+
+        return { kind: "error", text: MEMORY_USAGE };
+      } catch (e) {
+        return { kind: "error", text: `memory 命令失败：${String(e?.message || e)}` };
+      }
+    },
+  });
+}
+
 export function apply(ctx, config) {
   const readCfg = () => normCfg(config);
 
@@ -1390,11 +1526,13 @@ export function apply(ctx, config) {
           "索引和 memory_recall 都没有时，直接说明记忆里没有，不要用 glob/grep/pwsh 递归扫描磁盘去找记忆。",
       ];
       if (c.writeEnabled) {
+        const now = Date.now();
         lines.push(
-          `今天是 ${localDate(Date.now())}。保存记忆时把它当作「当天」，相对时间（今天/昨天/上周）` +
+          `今天是 ${localDate(now)}（${localWeekday(now)}）。保存记忆时把它当作「当天」，相对时间（今天/昨天/上周）` +
             "一律换算成绝对日期。",
           "会话中若出现可长期复用的偏好、约定、决策，或根因明确的坑，用 memory_save 记一条" +
-            "（一个事实一个文件；标题短、description 写清什么时候该用它）。不要记录已完成工作的流水账、" +
+            "（一个事实一个文件；标题短、不带路径/日期，description 写清什么时候该用它；" +
+            "正文写事实和结论，通常 5–15 行，不要寒暄/称呼/过程流水账）。不要记录已完成工作的流水账、" +
             "计划或状态摘要。",
           "保存前先在索引里找有没有已覆盖的条目：有就 memory_update 补充，没有才 memory_save；" +
             "相关记忆用 [[name]] 互链；写错了用 memory_delete 归档（不硬删）。",
@@ -1593,4 +1731,5 @@ export function apply(ctx, config) {
   });
 
   registerWriteTools(ctx, readCfg);
+  registerMemoryCommand(ctx, readCfg);
 }

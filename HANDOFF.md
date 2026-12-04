@@ -1,6 +1,6 @@
 # HANDOFF — dsh-zcode-memory
 
-> 交接文档。最后更新：2026-12-05（第三轮：真实 headless 运行 + 日期注入修复）。状态：读取层与写入层均达到 ZCode 记忆主通路水平，第三轮回归通过。
+> 交接文档。最后更新：2026-12-05（第三轮：真实 headless 运行 + 日期注入 + 交互体验增强）。状态：读取/写入主通路达到 ZCode 水平，v0.3.0 已装 headless / dsh-tui，desktop 手动接入待重启。
 
 ## 1. 项目是什么
 
@@ -24,6 +24,7 @@
 | 写入 | ✅ | `memory_save / update / delete`：原子写 + 目录锁 + 索引同步；经三轮审查 + 终验，可日常使用 |
 | 生命周期 | ✅ 基础 | 删除只归档 `_archive/`；索引自愈 + 近重复报告（`memory_reindex`，dry-run 默认） |
 | 查询/诊断 | ✅ | `memory_list` / `memory_status`（文件数、索引行、断链） |
+| 交互命令 | ✅ | `/memory list / search / read / status`：不经过模型、不花 token；TUI/桌面可用 |
 | 陈旧提醒 | ✅ | 召回/打开时 `ageDays`/`stale`：>30 天提示"当时的事实，引用前验证" |
 | 当前日期 | ✅ | 注入段带本地日期（`今天是 YYYY-MM-DD`），保存记忆时相对时间可正确换算；2026-12-05 实跑发现并修复 |
 | 自动抽取 | ✅ 指令级 | 与 ZCode 相同：注入段写清保存时机（可复用/durable、先查重、绝对日期、[[link]]），模型主动 `memory_save`；无后台抽取器（ZCode 也没有） |
@@ -56,6 +57,7 @@ dsh-zcode-memory/
 | 写入 | `slugify` `renderMemory` `upsertIndexLine` `atomicWrite` `withLock` `resolveWriteDir` |
 | 自愈 | `memory_reindex` + `displayTitle` `dice` `renderReindex` |
 | 工具 | `memory_read` `memory_recall` + `registerWriteTools`（save/update/delete/list/status/reindex） |
+| 交互命令 | `registerMemoryCommand`：`/memory list/search/read/status`（`ctx.commands`，不经过模型） |
 
 ## 4. 关键设计决策（都踩过坑）
 
@@ -193,6 +195,7 @@ node "C:/Users/Lenovo/AppData/Local/Temp/mr-test.mjs"
 - ✅ 同义词扩展：失败样本 top1 4/7→6/7、top3 6/7→7/7
 
 **v0.3（可选）**
+- ✅ `/memory list/search/read/status` 人类命令；`memory_update`/`memory_delete` 按索引标题定位（v0.3.0，2026-12-05）
 - 会话内去重：同 query 结果缓存，结果标注"已返回过"（收益有限：ZCode 也不去重）
 - 语义 selector：DSH 的 `ctx.llm` 可调用小模型做 JSON 选择，但要多一次调用成本；当前"索引 + memory_read"已够
 - 设置页：需要放弃零依赖或等 DSH 提供非 Schemastery 的配置声明方式
@@ -279,6 +282,9 @@ dsh --profile headless --json "根据 ZCode 记忆回答：..."
 - [x] 三轮子代理审查 + 终验通过（第一轮）
 - [x] 第二轮端到端验证（headless 3 场景 + 主动保存 1 场景）
 - [x] 第二轮审查 + 修复 + 增量复核（12 项 PASS，无 P0/P1）
+- [x] `/memory` 人类命令（list/search/read/status）
+- [x] `memory_update`/`memory_delete` 按索引标题定位 + 歧义候选
+- [x] 安装到 headless + dsh-tui；desktop 手动接入（待重启）
 - [x] HANDOFF.md / README.md / LICENSE
 - [x] git 仓库与 GitHub 发布（sssdex/dsh-zcode-memory，main）
 - [x] dsh-market 收录 PR（awesome-dsh-plugin #21118，待合并）
@@ -324,3 +330,19 @@ dsh --profile headless --json "根据 ZCode 记忆回答：..."
 ### 14.4 结论
 
 ZCode 记忆主通路（索引常驻 → 模型点名 `memory_read` → 需要时保存/更新）在真实 headless 会话中全部走通；日期错误已修。剩余差异是模型层面的"负样本会额外查磁盘"，已用注入约束压低成本，不属于插件协议缺陷。
+
+### 14.5 第三轮增强（v0.3.0，2026-12-05）
+
+在"功能已通"之后补使用体验，目标是贴近 ZCode 的记忆查看器与日常交互：
+
+1. **`/memory` 人类命令**：`ctx.commands.register`，支持 `list / search <词> / read <名字或标题> / status`，不经过模型、不花 token。零依赖直接注册；`inject` 增加 `"commands"`（headless/dsh-tui/desktop 的 base 都有该服务）。
+2. **更新/删除按索引标题**：`findMemoryFile` 在 slug / frontmatter name 之后增加索引标题精确/唯一部分匹配；模型看到标题就能 `memory_update`/`memory_delete`，不再先 `memory_list` 找 slug。多条标题匹配只报候选、不动文件。实测更新从 5 步降到 3 步。
+3. **日期带星期**：`localWeekday` 注入 `今天是 2026-12-05（周六）`；此前模型会自己推星期，实测把周六说成周五。
+4. **写入质量约束**：注入段要求标题不带路径/日期、正文 5–15 行、不写寒暄/称呼/过程流水账。
+5. **profile 接入**：
+   - `headless`：已有 symlink，v0.3.0 直接生效。
+   - `dsh-tui`：`dsh plugin --profile dsh-tui add ...` 成功；短启动 12s 无崩溃（超时退出属正常）。
+   - `desktop`：CLI 明确拒绝（Electron 独占）；手动在 `profiles/desktop/package.json` 的 dependencies + bundles 加 `dsh-zcode-memory`，`pnpm install --ignore-scripts` 建好 symlink。备份：`profiles/desktop/package.json.bak-zcode-memory-20261205`。**需重启桌面版才会加载**；若启动异常，恢复备份并 `pnpm install` 即可回退。
+6. **回归**：wtest / smoke / eval-recall / schema-check / reindex-test / mr-test 全过；`/memory` 四种用法、按标题更新/删除、歧义候选、headless 日期+星期均实测通过。
+
+**仍与 ZCode 有差距的地方**：ZCode 桌面设置里有图形化记忆查看器（工作区树 + 文件预览 + 搜索），插件目前只有 `/memory` 文本命令；设置页受零依赖 + Schemastery 限制仍无法提供。这是 UI 层差距，不影响 agent 的读写主通路。
