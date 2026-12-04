@@ -1,6 +1,6 @@
 # HANDOFF — dsh-zcode-memory
 
-> 交接文档。最后更新：2026-12-05（第四轮：主动记忆 autoRemember + 查看器/工作区补齐）。状态：读取/写入主通路达到 ZCode 水平；v0.4.0 已装 headless / dsh-tui，desktop 手动接入待重启。
+> 交接文档。最后更新：2026-12-05（第四轮：主动记忆 autoRemember + 查看器/工作区补齐）。状态：读取/写入主通路达到 ZCode 水平；v0.4.1 已装 headless / dsh-tui，desktop 手动接入待重启。
 
 ## 1. 项目是什么
 
@@ -220,7 +220,7 @@ node "C:/Users/Lenovo/AppData/Local/Temp/mr-test.mjs"
 3. ✅ topics：`dsh-plugin`、`deepseek-harness`、`dsh`、`memory`、`zcode`、`workbuddy`
 4. ✅ dsh-market 收录：PR https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/21118（新增 `data/plugins/sssdex__dsh-zcode-memory.yml`，category `memory`）；fork 走 api 同步 + Contents API 提交，不需要本地 clone
 5. ⏸ npm 发布：未做（需要 `npm whoami` 且无 OTP；市场收录不依赖 npm）
-6. 本地提交：v0.2.1 `d68d5bb`（日期注入）、v0.3.0 `90051e7`（/memory + 按标题更新/删除）、v0.4.0（主动记忆 + 工作区树，见 `git log`）；**均未 push**。
+6. 本地提交：v0.2.1 `d68d5bb`（日期注入）、v0.3.0 `90051e7`（/memory + 按标题更新/删除）、v0.4.0/0.4.1（主动记忆 + 工作区树 + HTML 查看器，见 `git log`）；**均未 push**。
 
 ## 10. 命令速查
 
@@ -293,6 +293,7 @@ dsh --profile headless --json "根据 ZCode 记忆回答：..."
 - [x] `/memory` 人类命令（list/search/read/status）
 - [x] 主动记忆 `autoRemember`（工具结果后检查，无需用户说“记住”）
 - [x] `/memory projects` 工作区树 + 跨工作区 read
+- [x] `/memory export` 静态 HTML 查看器（截图验收）
 - [x] `memory_update`/`memory_delete` 按索引标题定位 + 歧义候选
 - [x] 安装到 headless + dsh-tui；desktop 手动接入（待重启）
 - [x] HANDOFF.md / README.md / LICENSE
@@ -385,6 +386,7 @@ ZCode 记忆主通路（索引常驻 → 模型点名 `memory_read` → 需要�
 - `listWorkspaces` 扫描 `memoriesRoot/projects/*/memory`，返回 label（去掉 `-<hash16>`）、id、文件数、最近更新。
 - `/memory projects`：列出所有工作区；`/memory projects <工作区>`：列出该工作区文件树。
 - `/memory read <工作区>/<标题>`：跨工作区读取；`/memory read <标题>` 仍是当前工作区。
+- `/memory export`：生成静态 HTML 查看器（所有工作区 + 全局；左侧列表/搜索，右侧正文）；Chrome headless 截图验收布局正常。
 - 只读、拒绝 symlink、路径限制在 `memoriesRoot/projects` 下。
 
 ### 15.3 安装面
@@ -403,8 +405,8 @@ ZCode 记忆主通路（索引常驻 → 模型点名 `memory_read` → 需要�
 
 | 差距 | 现状 | 建议 |
 |---|---|---|
-| 图形化记忆查看器 | `/memory` 是文本树 + 预览；没有 ZCode 设置页那种工作区树 + 文件预览 + 搜索的 GUI | 需要单独的 DSH client UI 插件（非零依赖），不建议塞进本插件 |
+| 图形化记忆查看器 | `/memory export` 生成静态 HTML（左侧工作区/搜索 + 右侧正文），已截图验收；不是内嵌设置页 | 若要内嵌，需单独的 DSH client UI 插件 |
 | 设置页开关 | 仍是 profile config | 等 DSH 提供非 Schemastery 的配置声明，或做 client UI |
 | 桌面版验证 | 已接入未重启 | 重启桌面版后看插件是否加载；有备份可回退 |
 
-**结论**：插件层能补的差距（主动记忆、工作区树、跨工作区读取、标题定位、交互命令）已补齐；剩下的只有 GUI 查看器和设置页，属于 DSH 客户端 UI 工程，不是记忆协议本身的问题。
+**结论**：插件层能补的差距（主动记忆、工作区树、跨工作区读取、静态 HTML 查看器、标题定位、交互命令）已补齐；剩下的只有内嵌设置页/GUI 面板，属于 DSH 客户端 UI 工程，不是记忆协议本身的问题。

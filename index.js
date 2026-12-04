@@ -30,7 +30,7 @@ import {
 } from "node:fs";
 import { join, basename, dirname, resolve, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 
 export const name = "zcode-memory";
 
@@ -899,6 +899,84 @@ function listWorkspaces(cfg) {
   return out.sort((a, b) => String(b.updated).localeCompare(String(a.updated)) || a.id.localeCompare(b.id));
 }
 
+// 生成静态 HTML 查看器所需的数据：所有工作区 + 全局，只读。
+function collectForViewer(cfg) {
+  const out = [];
+  const addDir = (dir, scope, workspace) => {
+    if (!existsSync(dir)) return;
+    const files = [];
+    walkMd(dir, files);
+    const titles = indexTitles(readText(join(dir, "MEMORY.md")));
+    for (const f of files) {
+      const rec = parseMemory(readText(f), f);
+      if (!rec.body && !rec.description) continue;
+      const slug = basename(f, ".md");
+      let updated = "";
+      try {
+        updated = localDate(lstatSync(f).mtimeMs);
+      } catch {
+        /* ignore */
+      }
+      out.push({
+        workspace,
+        scope,
+        title: titles.get(slug.toLowerCase()) || rec.name,
+        name: rec.name,
+        description: rec.description,
+        body: rec.body,
+        type: rec.type,
+        updated,
+      });
+    }
+  };
+  for (const ws of listWorkspaces(cfg)) addDir(ws.dir, "project", ws.label);
+  addDir(join(expandHome(cfg.memoriesRoot), "global", "memory"), "global", "全局");
+  return out;
+}
+
+// 自包含 HTML：左侧工作区/记忆列表 + 搜索，右侧正文预览。零依赖，浏览器直接打开。
+function memoryViewerHtml(items) {
+  const data = JSON.stringify(items).replace(/</g, "\\u003c");
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ZCode 记忆查看器</title>
+<style>
+:root{color-scheme:dark;--bg:#0f1115;--panel:#171a21;--line:#2a2f3a;--fg:#e6e8ee;--dim:#98a0b3;--accent:#7aa2ff}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--fg)}
+#app{display:flex;height:100vh}
+aside{width:380px;min-width:280px;border-right:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column}
+header{padding:14px 16px;border-bottom:1px solid var(--line)}
+h1{font-size:15px;margin:0 0 8px;font-weight:600}
+#count{color:var(--dim);font-weight:400;font-size:12px;margin-left:6px}
+input{width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:#0f1217;color:var(--fg);outline:none}
+input:focus{border-color:var(--accent)}
+#list{overflow:auto;padding:6px}
+.item{padding:9px 10px;border-radius:8px;cursor:pointer;border:1px solid transparent}
+.item:hover{background:#1d212a}
+.item.active{background:#202838;border-color:#33405a}
+.item .t{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.item .m{color:var(--dim);font-size:12px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+main{flex:1;overflow:auto;padding:28px 34px}
+main h2{margin:0 0 6px;font-size:20px}
+main .meta{color:var(--dim);font-size:12px;margin-bottom:14px}
+main .hook{color:var(--accent);margin:0 0 16px}
+pre{white-space:pre-wrap;word-break:break-word;font:13px/1.65 "Cascadia Code",Consolas,monospace;background:#0c0e13;border:1px solid var(--line);border-radius:10px;padding:16px}
+.empty{color:var(--dim);margin-top:40px}
+@media(max-width:720px){#app{flex-direction:column}aside{width:auto;height:45vh;border-right:0;border-bottom:1px solid var(--line)}main{padding:18px}}
+</style></head><body>
+<div id="app"><aside><header><h1>ZCode 记忆<span id="count"></span></h1><input id="q" placeholder="搜索标题、摘要、正文…"></header><div id="list"></div></aside><main id="view"></main></div>
+<script>
+const DATA = ${data};
+const list=document.getElementById('list'), view=document.getElementById('view'), q=document.getElementById('q'), count=document.getElementById('count');
+let active=-1;
+function matches(it, needle){ if(!needle) return true; const n=needle.toLowerCase(); return [it.title,it.description,it.body,it.name,it.workspace].some(function(x){return String(x||'').toLowerCase().indexOf(n)>=0;}); }
+function render(){ const needle=q.value.trim(); list.innerHTML=''; let shown=0; DATA.forEach(function(it,idx){ if(!matches(it,needle)) return; shown++; const d=document.createElement('div'); d.className='item'+(idx===active?' active':''); d.onclick=function(){show(idx);}; const t=document.createElement('div'); t.className='t'; t.textContent=it.title||it.name; const m=document.createElement('div'); m.className='m'; m.textContent=(it.scope==='global'?'全局':it.workspace)+' · '+(it.updated||'')+(it.description?' · '+it.description:''); d.appendChild(t); d.appendChild(m); list.appendChild(d); }); count.textContent=' · '+shown+' 条'; if(shown===0){ view.innerHTML='<div class="empty">没有匹配的记忆</div>'; } }
+function show(idx){ active=idx; const it=DATA[idx]; view.innerHTML=''; const h=document.createElement('h2'); h.textContent=it.title||it.name; const meta=document.createElement('div'); meta.className='meta'; meta.textContent=(it.scope==='global'?'全局':it.workspace)+' · '+(it.updated||'')+(it.type?' · '+it.type:''); const hook=document.createElement('div'); hook.className='hook'; hook.textContent=it.description||''; const pre=document.createElement('pre'); pre.textContent=it.body||''; view.appendChild(h); view.appendChild(meta); if(it.description) view.appendChild(hook); view.appendChild(pre); render(); }
+q.addEventListener('input',render); render(); if(DATA.length) show(0);
+</script></body></html>`;
+}
+
 // 按名字/标题解析记忆：精确 > 包含。ZCode 的用法是「看索引 → 打开那条」，
 // 名字匹配比关键词打分更贴近这种用法，避免口语查询把对的那条排掉。
 // 返回 [{ it, tier }]，tier 4=精确 3=名字包含 2=标题包含 1=描述包含。
@@ -1429,7 +1507,7 @@ function renderReindex(v) {
 }
 
 const MEMORY_USAGE =
-  "用法：/memory list | search <关键词> | read <名字或标题> | read <工作区>/<标题> | projects [工作区] | status";
+  "用法：/memory list | search <关键词> | read <名字或标题> | read <工作区>/<标题> | projects [工作区] | export | status";
 
 // 这些工具的结果可能带出非显然事实；memory_* 自己排除，避免自我触发。
 const FACT_TOOLS = new Set([
@@ -1483,7 +1561,7 @@ function registerMemoryCommand(ctx, readCfg) {
   ctx.commands.register({
     name: "memory",
     description: "浏览、搜索或打开 ZCode/WorkBuddy 长期记忆（不经过模型）",
-    input: { hint: "list | search <关键词> | read <名字或标题> | projects [工作区] | status" },
+    input: { hint: "list | search <关键词> | read <名字或标题> | projects [工作区] | export | status" },
     async handler(inv) {
       const c = readCfg();
       if (!c.enabled) return { kind: "error", text: "zcode-memory 已禁用（enabled=false）。" };
@@ -1493,6 +1571,16 @@ function registerMemoryCommand(ctx, readCfg) {
       const verb = (words[0] || "list").toLowerCase();
       const arg = words.slice(1).join(" ").trim();
       try {
+        if (verb === "export" || verb === "html") {
+          const items = collectForViewer(c);
+          const file = join(tmpdir(), "zcode-memory-viewer.html");
+          writeFileSync(file, memoryViewerHtml(items), "utf8");
+          return {
+            kind: "success",
+            text: `已生成静态查看器（${items.length} 条，含所有工作区与全局）：${file}\n用浏览器打开即可；左侧搜索，右侧预览。`,
+          };
+        }
+
         if (verb === "status") {
           const dirs = scopes(c.memoriesRoot, cwd, c);
           const items = collect(c.memoriesRoot, cwd, c);
