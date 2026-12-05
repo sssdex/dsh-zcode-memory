@@ -5082,8 +5082,16 @@ function buildNativeMemoryRules(c, cwd, hasWriteTools = true) {
 function buildNativeMemoryIndex(c, dirs) {
   const parts = [];
   for (const { dir, scope } of dirs) {
-    // 原生只有一个项目记忆根，没有 global 层：native 风格不注入 global 索引，
-    // 否则模型会把 ZCode 永远不会加载的全局记忆当成项目事实（G6 的配置项另论）。
+    // 原生只有一个项目记忆根，没有 global 层。但 injectGlobal:true 时插件允许读写 global：
+    // 再“只写不可见”就是黑洞（G6）。此时按配置直觉注入，并明确标注它来自 global scope。
+    if (scope === "global" && c.injectGlobal) {
+      const indexPath = join(dir, "MEMORY.md");
+      const formatted = formatMemoryIndexNative(readText(indexPath), { keepLinks: c.keepIndexLinks });
+      if (formatted) {
+        parts.push(`Global memory (scope="global", shared across projects):\n\n${nativeIndexBlock(indexPath, formatted)}`);
+      }
+      continue;
+    }
     if (scope !== "project") continue;
     const indexPath = join(dir, "MEMORY.md");
     const formatted = formatMemoryIndexNative(readText(indexPath), { keepLinks: c.keepIndexLinks });

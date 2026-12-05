@@ -194,6 +194,24 @@ check(saved?.ok, "seed save failed", saved);
   rmSync(store, { recursive: true, force: true });
 }
 
+// 7. G6：native + injectGlobal:true 时 global 索引也要可见（并标注 global）；
+//    injectGlobal:false（默认）时仍不注入，避免把 ZCode 永不加载的全局记忆当项目事实。
+{
+  const globalDir = join(root, "global", "memory");
+  mkdirSync(globalDir, { recursive: true });
+  writeFileSync(join(globalDir, "MEMORY.md"), "- [GlobalFact](g.md) — global hook\n");
+  const { reg: reg8, ctx: ctx8 } = makeCtx();
+  mod.apply(ctx8, { memoriesRoot: root, enabled: true, promptStyle: "native", injectGlobal: true });
+  const i8 = String(reg8.contexts.find((c) => c.name === "zcode-memory")?.text(arg()));
+  check(i8.includes("GlobalFact"), "injectGlobal:true must expose the global index in native style", i8.slice(0, 400));
+  check(/scope="global"|global memory/i.test(i8), "global index must be labeled", i8.slice(0, 400));
+
+  const { reg: reg9, ctx: ctx9 } = makeCtx();
+  mod.apply(ctx9, { memoriesRoot: root, enabled: true, promptStyle: "native" });
+  const i9 = String(reg9.contexts.find((c) => c.name === "zcode-memory")?.text(arg()));
+  check(!i9.includes("GlobalFact"), "injectGlobal:false must not inject the global index", i9.slice(0, 400));
+}
+
 try {
   rmSync(root, { recursive: true, force: true });
   rmSync(cwd, { recursive: true, force: true });
