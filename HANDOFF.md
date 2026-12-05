@@ -738,8 +738,8 @@ esources\glm\zcode.cjs` 的原生实现。
 
 ### 21.2 未修（及原因）
 
-- **索引走 meta_user / instruction-file 通道**：DSH 只提供 `systemPrompt.section`，没有 Request User Context 附件通道；索引仍在 system prompt（order 8900），这是宿主能力差异，不是遗漏。
-- **真工具代理（Read/Grep/Glob/Write/Edit 并行、边查边写）**：`ctx.llm.stream` 没有暴露 tool-calling 消息循环；保持 JSON 单动作协议（最多 5 轮）。
+- **索引走 meta_user / instruction-file 通道**：DSH 只提供 `systemPrompt.section` 与 `systemPrompt.context`，没有 Request User Context 附件通道；v0.10 起默认走 `context`（user 侧快照），仍不是同一个 instruction-file 注入点。
+- **真工具代理（Read/Grep/Glob/Write/Edit 并行、边查边写）**：~~`ctx.llm.stream` 没有暴露 tool-calling 消息循环~~ **v0.10 已推翻**：`GenerateOptions.tools` + `block-end(tool-call)` + `ctx.tools.execute` 实测可用，已改为真 tool-calling（只读 `memory_list/recall/read`；写仍走最终 JSON）。
 - **抽取输入用 durable runtime entries 全量历史**：DSH 公开 API 没有 `borrowReadOnlyRuntimeEntries`；用插件事件缓冲 + 24 条/24k 预算。
 - **prompt caching / 动态 maxTokens**：`ctx.llm.stream` 未暴露 cacheControl，按保守 8000 输出。
 - **YAML 解析（flow map、块标量）**：零依赖硬约束，保持逐行正则；已知不支持 `metadata: {type: x}`。
@@ -779,3 +779,47 @@ esources\glm\zcode.cjs` 的原生实现。
 
 
 新增测试：`tests/func.mjs` 追加 flow 列表 / 多行 description 两组，`tests/abort-loop.mjs`（预置 aborted signal 断言事件循环存活、重试 ≤2 次）、func 增加缺 name/flow metadata、`./x.md` 索引、global 拒绝三组。`npm test` 五套全过。
+
+---
+
+## 22. 第十轮：NEXT-v0.10 五项落地（v0.10.0，2026-12-05）
+
+基线 v0.9.1（HEAD c3e7980）→ 本轮按 `NEXT-v0.10.md` 做完 N1/N2/N3/N4/N5，`npm test` 七套全过，并在真实 DSH headless 上逐项实测。
+
+### 22.1 DSH API 事实（本轮实测确认，可当文档用）
+
+| 事实 | 证据 |
+|---|---|
+| `systemPrompt.context()` 存在：动态 user 快照，`snapshot` 形式，只在 `deepEqual` 变化时追加；每次 attempt 前 `refreshContext` 重算 `text()` | `dsh-system-prompt/lib/index.js`（`renderContextSections`、`refreshContext`）；`dsh-agent-loop/lib/index.js` 的 `RuntimeContextProjection.project()` |
+| `required:true` 的 context 在 profile 关闭 optional runtime context 时仍保留 | `system-prompt/lib/index.js` 的 `runtimeContextSuppressed` 过滤 |
+| 空文本 context 会被 `renderContextSections` 丢弃（不会产生空快照） | 同上 |
+| `dsh-time-context` 在 `standard` preset 里启用：每回合至少一条 `Time sampled while preparing turn N, step M: <ISO+offset>[Zone]`，默认 10 分钟刷新 | `dsh-web-app/presets/standard.patch.yml`；`dsh-time-context/src/index.ts` |
+| `ctx.tools.schemas(agent)` 取当前可见 schema；`ctx.tools.execute({calls,signal,agent})` 不传 `log` 就不写会话事件 | `dsh-tools/lib/types/index.d.ts`、`executor.d.ts` |
+| `isConcurrencySafe(args)` 只有同步返回 `true` 才允许并行；省略即排他 | `dsh-tools/lib/types/contracts.d.ts` |
+| `sandboxPolicy.registerWritableRoot(session, dir)`：runtime-only，resume/fork 后要重注册；目录必须存在且非 symlink；read-only 模式不生效；Windows 只有 harness 文件工具遵守 | `dsh-sandbox-policy/lib/index.js:204` |
+| **插件 apply 时 `ctx.get("sandboxPolicy")` 可能为 undefined**（headless 启动顺序）→ 必须在事件里按需取 | 本轮实测：workspace-write 下直写被拒，改为 `agent/created`/`agent/status` 内取服务后立即成功 |
+| DeepSeek 适配器要求 tool_use 紧跟 tool_result，且历史末尾不能悬挂；连续同 wire-role 消息会合并 | `dsh-llm-deepseek/lib/index.js` serialize 尾部校验 |
+
+### 22.2 本轮改动
+
+| 项 | 改动 |
+|---|---|
+| N4 | `injectDate` 默认 `false`（time-context 已注入日期）；`true` 仍可补段；`promptStyle=plugin` 不变 |
+| N3 | 新增 `registerSandboxGrants`：每个会话授予 `memoriesRoot` 写权限（`agent/created` + `agent/status` 懒取服务，`agent/disposed` 释放）；`memory_recall/read/list/status` 标 `isConcurrencySafe:()=>true`（写工具保持排他） |
+| N2 | 新增 `promptChannel: "context"|"system"`（默认 context）：索引与日期改注册到 `systemPrompt.context`（order 155/150、`required`、`interpolate:false`），无 `context()` 自动回退 section；`text()` 加 200ms memo（key = cwd + 各 MEMORY.md mtime/size + 开关） |
+| N1 | `memory_save` 新索引行走 `O_APPEND`（`appendIndexLineIfAbsent`），同名行已存在才回退 `writeIndexGuarded`；symlink 与 UTF-8 守卫保留 |
+| N5 | 新增 `runMemoryToolAgent`：`ctx.llm.stream` 带 `tools`（只读 `memory_list/recall/read`），`block-end(tool-call)` → `ctx.tools.execute` → tool 消息回灌；同参数短路、白名单外调用补错误 result、每轮 ≤6 调用、最后一轮不声明 tools；最终 JSON 仍走 `parseExtraction` + `applyExtraction`。`autoExtractNativeTools`（默认 true）控制；不可用自动退回旧 JSON 多轮 |
+| 测试 | 新增 `tests/append-race.mjs`（两进程追加竞态）、`tests/native-tools.mjs`（工具白名单/去重/回灌/末轮无 tools/落盘+游标）；`smoke` 增加 context 通道与并发标注断言 |
+
+### 22.3 实测（真实 headless，隔离 memoriesRoot + `--patch`）
+
+- `prompt channel context current-date` / `zcode-memory`：N2 生效。
+- 抽取：`extract native tools memory_recall,memory_read,memory_list` → `extract tools 1 memory_list fresh=1` → `extract tools 2 memory_read fresh=1` → `extract {writes:1, head:'replace'}` → `extract applied`：N5 全链路真实跑通。
+- 沙箱：`DSH_PERMISSION_MODE=workspace-write` 下未授权时 Write 直写记忆根报 `[sandbox: file access denied under workspace-write mode]`；修完懒取服务后日志出现 `sandbox grant <session> <dir>`，同一写操作成功。
+- 追加竞态：旧版同测试 265 外部行存活 248（丢 17），新版 261/261 全存活、200 次 save 无失败无重复。
+
+### 22.4 已知边界（本轮新增）
+
+- `memory_update/delete/抽取` 仍整文件重写索引：guard 把窗口压小，跨进程同时改写同一行时后写者可能覆盖（原生 ZCode 无锁，同样存在）。
+- 抽取路由不支持原生 tools 时需手动 `autoExtractNativeTools:false`；插件不会自动探测工具能力。
+- `registerWritableRoot` 的授权是 runtime-only：桌面版 resume/fork 走 `agent/created` 重注册；**只 reload 配置不重启进程不会重跑 apply**，行为同其他插件。

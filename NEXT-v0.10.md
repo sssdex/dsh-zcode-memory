@@ -2,6 +2,9 @@
 
 生成时间：2026-12-05（v0.9.1 发布后）。新会话从这里接手，先读完第 1 节再动代码。
 
+> **状态（2026-12-05，v0.10.0）：N1–N5 已全部完成并实测**，`npm test` 七套全过。本文件保留为设计与验收记录；完成细节见 HANDOFF.md 第 22 节、README 配置表。
+> 完成方式：N4 核实为标准 preset 自带 `dsh-time-context`（injectDate 默认改 false）；N3 `registerSandboxGrants`（服务懒取，修正 apply 时为 undefined 的坑）；N2 `promptChannel:"context"`；N1 `O_APPEND` 追加；N5 `runMemoryToolAgent` 真 tool-calling。
+
 ---
 
 ## 1. 基线

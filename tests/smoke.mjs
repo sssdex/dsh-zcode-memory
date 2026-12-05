@@ -8,7 +8,7 @@ import { join } from "node:path";
 const modUrl = process.argv[2] ? pathToFileURL(process.argv[2]).href : new URL("../index.js", import.meta.url).href;
 const mod = await import(modUrl);
 
-const reg = { sections: [], tools: [], commands: [], handlers: new Map() };
+const reg = { sections: [], contexts: [], tools: [], commands: [], handlers: new Map() };
 const ctx = {
   systemPrompt: { section: (o) => reg.sections.push(o) },
   tools: { register: (d) => reg.tools.push(d) },
@@ -31,7 +31,37 @@ ok(!!sec, "memory section missing");
 ok(!!dateSec, "current-date section missing");
 ok(sec.order === 8900, "section order");
 ok(sec.interpolate === false, "interpolate false");
-ok(/^Today's date is \d{4}-\d{2}-\d{2}\.$/.test(String(dateSec.text({}))), "date section text", dateSec.text({}));
+// injectDate 默认关：DSH standard preset 的 dsh-time-context 已注入带日期的时间快照。
+ok(dateSec.text({}) === "", "date section must be empty by default", dateSec.text({}));
+
+// context 通道：systemPrompt.context 存在时应注册为 required 快照，不再注册 section。
+const reg2 = { sections: [], contexts: [], tools: [], commands: [], handlers: new Map() };
+const ctx2 = {
+  systemPrompt: {
+    section: (o) => reg2.sections.push(o),
+    context: (o) => reg2.contexts.push(o),
+  },
+  tools: { register: (d) => reg2.tools.push(d) },
+  commands: { register: (c) => reg2.commands.push(c) },
+  on: (ev, fn) => { if (!reg2.handlers.has(ev)) reg2.handlers.set(ev, []); reg2.handlers.get(ev).push(fn); },
+  llm: { stream: async function* () {} },
+};
+const root2 = mkdtempSync(join(tmpdir(), "zcm-smoke2-"));
+mod.apply(ctx2, { memoriesRoot: root2, enabled: true, injectDate: true });
+ok(reg2.sections.length === 0, `context mode should not register sections (got ${reg2.sections.length})`);
+ok(reg2.contexts.length === 2, `contexts=${reg2.contexts.length}`);
+const memCtx = reg2.contexts.find((c) => c.name === "zcode-memory");
+const dateCtx = reg2.contexts.find((c) => c.name === "current-date");
+ok(!!memCtx && !!dateCtx, "context entries missing");
+ok(memCtx.order === 155 && dateCtx.order === 150, "context order");
+ok(memCtx.required === true && dateCtx.required === true, "context required");
+ok(memCtx.interpolate === false && dateCtx.interpolate === false, "context interpolate false");
+ok(/^Today's date is \d{4}-\d{2}-\d{2}\.$/.test(String(dateCtx.text({}))), "date context text", dateCtx.text({}));
+// memo：同一 step 的第二次求值命中缓存，返回同一文本。
+const c1 = memCtx.text({ agent: { session: { header: { cwd: process.cwd() } } } });
+const c2 = memCtx.text({ agent: { session: { header: { cwd: process.cwd() } } } });
+ok(c1 === c2, "context memo mismatch");
+try { rmSync(root2, { recursive: true, force: true }); } catch {}
 
 // 空库：原生风格下应有指令文本、不抛错
 const emptyText = sec.text({ agent: { session: { header: { cwd: process.cwd() } } } });
@@ -44,6 +74,16 @@ console.log("tools:", toolNames.join(", "));
 console.log("commands:", cmdNames.join(", "));
 console.log("events:", [...reg.handlers.keys()].join(", "));
 ok(toolNames.includes("memory_save") && toolNames.includes("memory_read"), "core tools");
+
+// 只读工具标记并发安全；写工具不标记（默认排他）。
+for (const n of ["memory_recall", "memory_read", "memory_list", "memory_status"]) {
+  const t = reg.tools.find((x) => x.name === n);
+  ok(!!t && t.isConcurrencySafe?.() === true, `${n}: isConcurrencySafe`);
+}
+for (const n of ["memory_save", "memory_update", "memory_delete", "memory_reindex"]) {
+  const t = reg.tools.find((x) => x.name === n);
+  ok(!!t && t.isConcurrencySafe === undefined, `${n}: must stay exclusive`);
+}
 
 // 每个工具必须有 output schema 与 execute
 for (const t of reg.tools) {

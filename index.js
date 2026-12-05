@@ -17,6 +17,7 @@
 
 import {
   readFileSync,
+  appendFileSync,
   readdirSync,
   lstatSync,
   existsSync,
@@ -44,9 +45,12 @@ const DEFAULTS = {
   enabled: true,
   memoriesRoot: "~/.zcode/cli/memories",
   injectGlobal: false,
-  // ZCode 有独立的 Current Date 段（Today's date is YYYY-MM-DD）；DSH 不注入日期，
-  // 而 # Memory 要求把「今天/上周」换算成绝对日期，native 风格补一个同形状的段。
-  injectDate: true,
+  // ZCode 有独立的 Current Date 段（Today's date is YYYY-MM-DD）。
+  // DSH standard preset 自带 `dsh-time-context`：每个回合至少注入一条
+  // `Time sampled while preparing turn N, step M: <ISO+offset+[ZONE]>` 的 user 快照，
+  // 日期隐含其中（10 分钟刷新，跨天最多延迟一条快照）。所以默认关；没有该插件
+  // （自组 preset / 老版本）时把它设 true 补回同形状的日期段。
+  injectDate: false,
   injectProject: true,
   indexBudgetChars: 25000,
   // ZCode 的 MEMORY.md 索引上限：超过 200 行只加载前 200 行，并警告把细节移到独立文件。
@@ -83,11 +87,18 @@ const DEFAULTS = {
   // （含原生裁剪与 WARNING 措辞）；plugin = 插件自己的中文提示（含 memory_read/recall 指引、
   // 各 scope 绝对目录、当天日期）。
   promptStyle: "native",
+  // 注入通道：context = systemPrompt.context（动态 user 快照，MEMORY.md 变化只换尾部一条
+  // 消息，system 前缀缓存不失效）；system = 旧行为（systemPrompt.section）。
+  // 只在 DSH 提供 systemPrompt.context 时生效，缺失自动回退 section。
+  promptChannel: "context",
   // ZCode 的 workspaceIdentity：设置后用它（trim 后原文）代替 cwd 做项目目录哈希源，
   // 目录 slug 固定为 project（与 zcode.cjs 的 resolveProjectMemoryRoot 一致）。
   workspaceIdentity: "",
   // 抽取是否用「工具型记忆代理」：最多 N 轮，可 read/search/list/forget 后再给最终 writes。
   autoExtractToolAgent: true,
+  // 抽取代理用「真 tool-calling」（ctx.llm.stream 带 tools + ctx.tools.execute 回灌结果），
+  // 与 ZCode 一致：模型可在一轮里并行读多条记忆。不可用时自动退回旧的「单 JSON 动作」多轮。
+  autoExtractNativeTools: true,
   autoExtractAgentRounds: 5,
   autoExtractMaxWrites: 5,
   // 自定义 agent 的 persistent agent memory（ZCode: # Persistent Agent Memory，
@@ -183,7 +194,7 @@ function normCfg(config) {
     v === "false" || v === "0" || v === 0 ? false : v === "true" || v === "1" || v === 1 ? true : typeof v === "boolean" ? v : d;
   c.enabled = toBool(c.enabled, true);
   c.injectGlobal = toBool(c.injectGlobal, false);
-  c.injectDate = toBool(c.injectDate, true);
+  c.injectDate = toBool(c.injectDate, false);
   c.injectProject = toBool(c.injectProject, true);
   // 只有显式数字 0 表示「不限制」；null / "" / 非数字回退默认，
   // 避免 YAML 写 `indexBudgetChars:` 空值把整份索引灌进 system prompt。
@@ -214,8 +225,10 @@ function normCfg(config) {
   c.autoExtractMinIntervalMs = Number.isFinite(interval) && interval >= 0 ? Math.floor(interval) : 0;
   c.keepIndexLinks = toBool(c.keepIndexLinks, true);
   c.promptStyle = String(c.promptStyle || "").toLowerCase() === "plugin" ? "plugin" : "native";
+  c.promptChannel = String(c.promptChannel || "").toLowerCase() === "system" ? "system" : "context";
   c.workspaceIdentity = typeof c.workspaceIdentity === "string" ? c.workspaceIdentity.trim() : "";
   c.autoExtractToolAgent = toBool(c.autoExtractToolAgent, true);
+  c.autoExtractNativeTools = toBool(c.autoExtractNativeTools, true);
   c.autoExtractAgentRounds = toPosInt(c.autoExtractAgentRounds, DEFAULTS.autoExtractAgentRounds);
   c.autoExtractMaxWrites = toPosInt(c.autoExtractMaxWrites, DEFAULTS.autoExtractMaxWrites);
   c.agentMemoryEnabled = toBool(c.agentMemoryEnabled, false);
@@ -225,6 +238,41 @@ function normCfg(config) {
   c.agentMemoryStorageRoot = typeof c.agentMemoryStorageRoot === "string" ? c.agentMemoryStorageRoot.trim() : "";
   c.stampExternalWrites = toBool(c.stampExternalWrites, true);
   return c;
+}
+
+// 注入文本的 memo key：只取会改变输出的输入（cwd、开关、索引文件 mtime/size）。
+// 取不到 stat 或出现异常就回空 key（不命中缓存），避免把「文件刚创建」挡在缓存后面。
+function promptMemoKey(cfg, context) {
+  const session = context?.agent?.session;
+  if (!cfg.enabled || isSubagentSession(session)) return "";
+  const cwd = session?.header?.cwd;
+  const parts = [
+    String(cwd || ""),
+    expandHome(cfg.memoriesRoot),
+    cfg.promptStyle,
+    cfg.injectDate ? "d1" : "d0",
+    cfg.writeEnabled ? "w1" : "w0",
+    cfg.keepIndexLinks ? "l1" : "l0",
+    cfg.indexBudgetChars,
+    cfg.indexMaxLines,
+  ];
+  try {
+    for (const { dir, scope } of scopes(cfg.memoriesRoot, cwd, cfg)) {
+      const st = statSync(join(dir, "MEMORY.md"), { throwIfNoEntry: false });
+      parts.push(`${scope}:${st ? `${st.mtimeMs}:${st.size}` : "-"}`);
+    }
+    if (cfg.agentMemoryEnabled && cfg.agentMemoryScope && cfg.writeEnabled && (cwd || cfg.agentMemoryScope === "user")) {
+      const preset = String(session?.header?.agentPreset || "");
+      const name = cfg.agentMemoryName || (preset && preset !== "standard" ? preset : "");
+      if (name) {
+        const st = statSync(join(agentMemoryRoot(cfg, cwd, name), "MEMORY.md"), { throwIfNoEntry: false });
+        parts.push(`agent:${name}:${st ? `${st.mtimeMs}:${st.size}` : "-"}`);
+      }
+    }
+  } catch {
+    return "";
+  }
+  return parts.join("|");
 }
 
 function expandHome(p) {
@@ -1090,6 +1138,31 @@ function writeIndexGuarded(file, mutate) {
   throw new Error("MEMORY.md 正被外部频繁改写，已放弃本次索引写入；请重试。");
 }
 
+// memory_save 的新条目是一条从未出现过的索引行：用 O_APPEND 追加，不整文件重写。
+// 这样「确认与 rename 之间」的窗口对外部追加者（ZCode 直写 MEMORY.md）是安全的——
+// 追加只会接在文件末尾，不会覆盖别人刚写的行。已存在同名条目时返回 false，
+// 由调用方退回 writeIndexGuarded 做 upsert（替换/去重）。
+function appendIndexLineIfAbsent(mem, rel, line) {
+  const before = existsSync(mem) ? readUtf8Strict(mem) : "";
+  if (before == null) {
+    throw new Error("MEMORY.md 不是 UTF-8 无 BOM 文本；为避免整文件重编码已拒绝改写，请先转码。");
+  }
+  const present = new RegExp(`^[ \\t]*[-*][ \\t]*\\[.*?\\]\\(${indexRelRe(rel)}\\)`, "m").test(before);
+  if (present) return false;
+  // append 会跟随符号链接，拦在 atomicWrite 外面的同一条规矩这里也要守。
+  try {
+    if (lstatSync(mem).isSymbolicLink()) throw new Error(`拒绝写入 symlink：${mem}`);
+  } catch (e) {
+    if (e && e.code !== "ENOENT") throw e;
+    if (e && !e.code) throw e;
+  }
+  const eol = detectEol(before);
+  // 末尾没有换行时先补一个，否则追加行会并进最后一条。
+  const prefix = before.length && !before.endsWith("\n") ? eol : "";
+  appendFileSync(mem, `${prefix}${line}${eol}`, { flag: "a", encoding: "utf8" });
+  return true;
+}
+
 // 索引里的相对路径可能写成 a.md / .\a.md / sub\a.md / sub/a.md：匹配时统一容忍两种分隔符。
 function indexRelRe(rel) {
   const norm = String(rel).replace(/\\/g, "/").replace(/^\.\//, "");
@@ -1564,6 +1637,66 @@ function resolveByName(items, want) {
   return out;
 }
 
+// 记忆根在 workspace-write 边界（session cwd）之外：主模型用 Write/Edit 直写
+// MEMORY.md 会被 dsh-fs-sandbox 以 FS_SANDBOX_DENIED 拒绝。正规授权是
+// sandbox-policy 的 registerWritableRoot(session, dir)。
+// grant 是 runtime-only：resume/fork/clear 都会触发 agent/created，届时重新注册。
+// 只在 Windows 之外由进程工具遵守；Windows 仅 harness 文件工具（Read/Write/Edit）遵守，
+// 这正好是「主模型直写记忆」的路径。read-only 会话模式下 grant 不生效（正确行为）。
+function registerSandboxGrants(ctx, readCfg) {
+  if (typeof ctx.on !== "function") return;
+  // 不能在这里判空：插件 apply 时 sandbox-policy 可能还没挂载（实测 headless 启动顺序）。
+  // 服务只在真正授予时按需取，取不到就等下一个 agent 事件再试。
+  const policyOf = () => {
+    try {
+      return typeof ctx.get === "function" ? ctx.get("sandboxPolicy") : ctx.sandboxPolicy;
+    } catch {
+      return undefined;
+    }
+  };
+  const grants = new Map(); // session -> disposer
+  const grant = (session) => {
+    if (!session || grants.has(session)) return;
+    const policy = policyOf();
+    if (!policy || typeof policy.registerWritableRoot !== "function") return;
+    const dir = resolve(expandHome(readCfg().memoriesRoot));
+    try {
+      // registerWritableRoot 拒绝不存在的目录/符号链接；记忆根是我们自己的目录，建出来。
+      mkdirSync(dir, { recursive: true });
+      grants.set(session, policy.registerWritableRoot(session, dir));
+      debugLog("sandbox grant", session?.header?.id || session?.id || "?", dir);
+    } catch (e) {
+      debugLog("sandbox grant skipped", String(e?.message || e));
+    }
+  };
+  // 子代理不写记忆，不给它们扩写权限。
+  ctx.on("agent/created", ({ agent }) => {
+    if (!isSubagentSession(agent?.session)) grant(agent?.session);
+  });
+  // 服务晚于 agent/created 挂载时，状态切换会补上（grant 已存在时是空操作）。
+  ctx.on("agent/status", ({ agent }) => {
+    if (!isSubagentSession(agent?.session)) grant(agent?.session);
+  });
+  ctx.on("agent/disposed", ({ agent }) => {
+    const session = agent?.session;
+    const dispose = grants.get(session);
+    if (!dispose) return;
+    grants.delete(session);
+    try {
+      dispose();
+    } catch {
+      /* noop */
+    }
+  });
+  // 插件重载/配置热更前已存在的会话：补一次。
+  try {
+    const agents = typeof ctx.get === "function" ? ctx.get("agents") : ctx.agents;
+    for (const agent of agents?.list?.() || []) if (!isSubagentSession(agent?.session)) grant(agent?.session);
+  } catch {
+    /* noop */
+  }
+}
+
 function registerWriteTools(ctx, readCfg) {
   const common = { type: "object", additionalProperties: false };
 
@@ -1626,11 +1759,14 @@ function registerWriteTools(ctx, readCfg) {
             }),
           );
           // 两文件不是事务：索引写失败就回滚新文件，避免「文件存在但索引没有」。
-          // 索引走乐观并发：读-改-写之间若被外部追加，基于最新内容重来而不是整文件覆盖。
+          // 新条目走 O_APPEND 纯追加：外部进程（ZCode 直写）恰好在这时追加的行不会被整文件
+          // 重写覆盖；只有同名行已存在（并发 save/reindex 残留）才退回 guarded upsert。
           try {
-            writeIndexGuarded(mem, (cur) =>
-              toEol(upsertIndexLine(cur, `${name}.md`, indexLine({ title, slug: name, description })), detectEol(cur)),
-            );
+            const rel = `${name}.md`;
+            const line = indexLine({ title, slug: name, description });
+            if (!appendIndexLineIfAbsent(mem, rel, line)) {
+              writeIndexGuarded(mem, (cur) => toEol(upsertIndexLine(cur, rel, line), detectEol(cur)));
+            }
           } catch (e) {
             // 只有「索引编码不可改写」才回滚正文（永久失败，留着就是无索引孤儿）。
             // 索引被瞬时占用（EBUSY/EACCES）时保留正文，下次 reindex 补行——
@@ -1895,6 +2031,8 @@ function registerWriteTools(ctx, readCfg) {
         },
       ],
     },
+    // 只读：不碰父级状态，可与兄弟调用并行。
+    isConcurrencySafe: () => true,
     async execute(args, exec) {
       const c = readCfg();
       const cwd = exec?.agent?.session?.header?.cwd;
@@ -1965,6 +2103,8 @@ function registerWriteTools(ctx, readCfg) {
       },
       render: (_a, v) => [{ type: "text", text: v?.message || "status" }],
     },
+    // 只读：状态文件与索引仅读取。
+    isConcurrencySafe: () => true,
     async execute(_args, exec) {
       const c = readCfg();
       const cwd = exec?.agent?.session?.header?.cwd;
@@ -2375,6 +2515,25 @@ const AGENT_SYSTEM = [
   "forget 只需要 target；replace/forget 的 target 必须是清单括号里的 name/slug，不能填标题。",
   "forget 工具只确认目标；真正的归档在最终 writes 里执行——确认过要忘掉的那条，必须把 {\"op\":\"forget\",\"target\":...} 放进最终 writes，否则不会生效。",
   "最终 writes 尽量精简（默认上限 5 条）；工具调用与最终结果不要混在同一个 JSON 里；没有工具可调时直接给最终结果。",
+].join("\n");
+
+// 真 tool-calling 版本（N5）：工具由请求的 tools 声明，模型可在一轮里并行调用多个；
+// 结果由 ctx.tools.execute 执行后回灌为 tool 消息。最终仍用同一套 writes JSON 落盘，
+// 这样 op 校验、replace 二次确认、skip 原因、配额都复用原有路径。
+const AGENT_SYSTEM_TOOLS = [
+  EXTRACT_SYSTEM,
+  "",
+  "## 工具",
+  "你可以调用 memory_list / memory_recall / memory_read 查看记忆库；一轮可以并行多个调用。",
+  "先查索引确认是否已有条目覆盖同一事实，再决定 create/update；只有确实需要正文细节时才读。",
+  "- memory_list：列出可见记忆（name、标题、type、摘要）",
+  "- memory_recall：按关键词检索，返回最相关的几条正文",
+  "- memory_read：按 name/slug 或标题直接打开一条正文",
+  "",
+  "## 结束条件",
+  "信息足够后停止调用工具，只输出最终 JSON（不要 Markdown 围栏，也不要在 JSON 前后写说明）：",
+  '{"writes":[{"op":"create"|"update"|"replace"|"forget","target":"...","title":"...","description":"...","type":"...","body":"..."}]}',
+  '没有值得保存的就输出 {"writes":[]}。工具调用与最终 JSON 不要出现在同一轮。',
 ].join("\n");
 
 function contentText(content) {
@@ -2904,10 +3063,11 @@ function buildTranscript(items, maxChars) {
   return out.join("\n") + note;
 }
 
-// 一次轻量模型调用：把 chunks 拼成文本。零依赖，不 import dsh-llm 的 assembler。
+// 一次轻量模型调用：把 chunks 拼成文本（以及本轮的工具调用）。
+// 零依赖，不 import dsh-llm 的 assembler。
 // 除了 abort 信号，再加一道 Promise.race 硬超时：某些 adapter 不响应 signal 时，
 // for await 会永远挂着，runMaintenance 卡死会冻结整个 agent。
-async function streamLlmText(ctx, options, timeoutMs, signal) {
+async function streamLlmTurn(ctx, options, timeoutMs, signal) {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   let hardTimer;
@@ -2920,6 +3080,7 @@ async function streamLlmText(ctx, options, timeoutMs, signal) {
     let text = "";
     let sawDelta = false;
     let finish = null;
+    const calls = [];
     debugLog("llm request", { provider: options.provider, model: options.model, aborted: ac.signal.aborted });
     let seen = 0;
     for await (const chunk of ctx.llm.stream({ ...options, signal: ac.signal })) {
@@ -2930,16 +3091,22 @@ async function streamLlmText(ctx, options, timeoutMs, signal) {
         sawDelta = true;
       } else if (!sawDelta && chunk?.type === "block-end" && chunk.block?.type === "text") {
         text += String(chunk.block.text || "");
+      } else if (chunk?.type === "block-end" && chunk.block?.type === "tool-call") {
+        calls.push(chunk.block);
       } else if (chunk?.type === "finish") {
         finish = chunk.reason;
       }
     }
-    // 只把 stop 当成功；aborted/error/max-tokens 都不能推进游标，否则会静默丢掉这一轮。
-    if (finish && finish.kind !== "stop") {
-      throw new Error(`llm finish=${finish.kind}${finish.failure?.code ? `:${finish.failure.code}` : ""}`);
+    // 只把 stop / tool-calls 当成功；aborted/error/max-tokens 都不能推进游标，
+    // 否则会静默丢掉这一轮。
+    const kind = finish?.kind;
+    if (finish && kind !== "stop" && kind !== "tool-calls") {
+      throw new Error(`llm finish=${kind}${finish.failure?.code ? `:${finish.failure.code}` : ""}`);
     }
-    debugLog("llm done", { chars: text.length, aborted: ac.signal.aborted });
-    return text;
+    // finish=tool-calls 却没有组装出 block：协议故障，不能当成「无需保存」。
+    if (kind === "tool-calls" && !calls.length) throw new Error("llm finish=tool-calls but no tool-call block");
+    debugLog("llm done", { chars: text.length, calls: calls.length, aborted: ac.signal.aborted });
+    return { text, calls, finish: kind || "" };
   };
   const hard = new Promise((_, reject) => {
     hardTimer = setTimeout(() => {
@@ -2959,6 +3126,11 @@ async function streamLlmText(ctx, options, timeoutMs, signal) {
     if (signal) signal.removeEventListener("abort", onAbort);
     ac.abort();
   }
+}
+
+async function streamLlmText(ctx, options, timeoutMs, signal) {
+  const { text } = await streamLlmTurn(ctx, options, timeoutMs, signal);
+  return text;
 }
 
 // 模型输出里的一层 JSON 对象（允许 ```json 围栏与前后说明文字）。
@@ -3490,6 +3662,158 @@ async function runMemoryAgent(ctx, cfg, selection, basePrompt, info) {
   throw new Error("memory agent exhausted rounds without final writes");
 }
 
+// 抽取代理可见的工具：只读记忆工具。写仍由最终 writes JSON 走 applyExtraction，
+// 这样索引同步、skip 原因、replace 二次确认、配额都只有一条路径。
+const NATIVE_EXTRACT_TOOLS = ["memory_list", "memory_recall", "memory_read"];
+
+function extractToolSchemas(ctx, agent) {
+  try {
+    const allow = new Set(NATIVE_EXTRACT_TOOLS);
+    return (ctx.tools.schemas(agent) || [])
+      .filter((s) => s && allow.has(s.name))
+      .map((s) => ({ name: s.name, description: s.description, parameters: s.parameters }));
+  } catch {
+    return [];
+  }
+}
+
+// 工具结果回灌的预算：只保留文本块，单条最多 2500 字符，避免一次 read 把上下文撑爆。
+function clipToolResultContent(content, maxChars = 2500) {
+  const blocks = Array.isArray(content) ? content : [];
+  const out = [];
+  let budget = maxChars;
+  for (const b of blocks) {
+    if (!b || b.type !== "text") continue;
+    let text = String(b.text || "");
+    if (!text) continue;
+    if (text.length > budget) text = `${text.slice(0, Math.max(0, budget))}\n…（已截断）`;
+    out.push({ type: "text", text });
+    budget -= text.length;
+    if (budget <= 0) break;
+  }
+  return out.length ? out : [{ type: "text", text: "（工具没有返回文本）" }];
+}
+
+// 真 tool-calling 抽取：流事件里的 block-end(tool-call) → ctx.tools.execute → tool 消息回灌。
+// 硬约束：
+//   1. 每条 tool_use 紧跟一条 tool_result（跳过的调用也要有结果），否则 DeepSeek 适配器 INVALID_REQUEST；
+//   2. 同参数重复调用短路（name+arguments 去重），否则白烧 token；
+//   3. 最后一轮不再声明工具，强制模型交最终 JSON；
+//   4. 没有可用工具（toolSet 被裁剪 / 老版本）时返回 null，调用方退回 JSON 动作模式。
+async function runMemoryToolAgent(ctx, cfg, selection, basePrompt, info) {
+  if (!info?.agent || typeof ctx.tools?.execute !== "function") return null;
+  const schemas = extractToolSchemas(ctx, info.agent);
+  if (!schemas.length) return null;
+  debugLog("extract native tools", schemas.map((s) => s.name).join(","));
+  const rounds = Math.max(2, Math.min(8, cfg.autoExtractAgentRounds));
+  const deadline = Date.now() + Math.max(30000, cfg.autoExtractTimeoutMs * 2);
+  const provider = selection.provider;
+  const model = selection.model;
+  const messages = [{ role: "user", content: [{ type: "text", text: basePrompt }] }];
+  const seen = new Set(); // name+arguments 去重
+  let parseFailures = 0;
+  for (let round = 1; round <= rounds; round++) {
+    if (info.signal?.aborted) throw new Error("extract aborted");
+    const remaining = deadline - Date.now();
+    if (remaining < 5000) break;
+    const lastRound = round === rounds;
+    const turn = await streamLlmTurn(
+      ctx,
+      {
+        provider,
+        model,
+        system: AGENT_SYSTEM_TOOLS,
+        messages: lastRound
+          ? [
+              ...messages,
+              {
+                role: "user",
+                content: [{ type: "text", text: '这是最后一轮：不要再调用工具，只输出最终 JSON {"writes":[...]}。' }],
+              },
+            ]
+          : messages,
+        ...(lastRound ? {} : { tools: schemas }),
+        maxTokens: 8000,
+        temperature: 0.2,
+      },
+      Math.min(cfg.autoExtractTimeoutMs, remaining),
+      info.signal,
+    );
+    const calls = Array.isArray(turn.calls) ? turn.calls.slice(0, 6) : [];
+    if (!calls.length) {
+      try {
+        return parseExtraction(turn.text, cfg.autoExtractMaxWrites, { strict: true });
+      } catch (e) {
+        // 输出不可解析 ≠ 无需保存：给一次纠正机会，仍失败就抛错让游标停住。
+        if (++parseFailures > 1) throw e;
+        messages.push(
+          {
+            role: "assistant",
+            id: randomUUID(),
+            source: { kind: "model", provider, model },
+            content: [{ type: "text", text: String(turn.text || "").slice(0, 2000) }],
+          },
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: '上一轮输出无法解析。只输出严格 JSON {"writes":[...]}（没有就 {"writes":[]}），不要围栏或说明。',
+              },
+            ],
+          },
+        );
+        continue;
+      }
+    }
+    // 本轮全部调用一次性写进同一条 assistant 消息，再按顺序回灌各自的 tool_result。
+    messages.push({
+      role: "assistant",
+      id: randomUUID(),
+      source: { kind: "model", provider, model },
+      content: [
+        ...(turn.text ? [{ type: "text", text: String(turn.text) }] : []),
+        ...calls.map((c) => ({ type: "tool-call", id: c.id, name: c.name, arguments: c.arguments })),
+      ],
+    });
+    const fresh = [];
+    const skipped = new Map(); // callId -> 未执行原因
+    for (const c of calls) {
+      const key = `${c.name}:${String(c.arguments || "")}`;
+      if (!NATIVE_EXTRACT_TOOLS.includes(c.name)) skipped.set(c.id, "工具不在白名单（只允许 memory_list/recall/read）");
+      else if (seen.has(key)) skipped.set(c.id, "同参数重复调用，已跳过");
+      else {
+        seen.add(key);
+        fresh.push(c);
+      }
+    }
+    let resultsById = new Map();
+    if (fresh.length) {
+      try {
+        const batch = await ctx.tools.execute({ calls: fresh, signal: info.signal, agent: info.agent });
+        resultsById = new Map((batch?.results || []).map((r) => [r.callId, r.result]));
+      } catch (e) {
+        // 执行层失败也要给每个调用回一条错误结果，不能留下悬挂的 tool_use。
+        debugLog("extract tool execute failed", String(e?.message || e));
+        for (const c of fresh) skipped.set(c.id, `工具执行失败：${String(e?.message || e).slice(0, 200)}`);
+      }
+    }
+    for (const c of calls) {
+      const res = resultsById.get(c.id);
+      messages.push({
+        role: "tool",
+        id: randomUUID(),
+        source: { kind: "tool", callId: c.id },
+        toolCallId: c.id,
+        isError: res ? res.isError : true,
+        content: res ? clipToolResultContent(res.content) : [{ type: "text", text: skipped.get(c.id) || "工具没有返回结果" }],
+      });
+    }
+    debugLog("extract tools", round, calls.map((c) => c.name).join(","), `fresh=${fresh.length}`);
+  }
+  throw new Error("memory tool agent exhausted rounds without final writes");
+}
+
 // 抽取只写 cwd 项目：fallbackCwd 的项目记忆只读，不能进 manifest 冒充可更新目标，
 // 也不能占用 80 条配额（否则真项目/全局条目被挤掉，update 还会 target not found）。
 function strictProjectPool(cfg, cwd) {
@@ -3539,7 +3863,9 @@ async function runExtraction(ctx, cfg, selection, items, info) {
   // 预算口径：autoExtractMaxChars 覆盖整个 user prompt。system/尾句/包装行先扣，
   // 再给对话至少保留 min(2000, 一半) 额度，剩余才是 manifest 上限——manifest 不能无界，
   // 否则 200 字符地板会让总 prompt 明显超限。
-  const systemLen = cfg.autoExtractToolAgent ? AGENT_SYSTEM.length : EXTRACT_SYSTEM.length;
+  const systemLen = cfg.autoExtractToolAgent
+    ? Math.max(AGENT_SYSTEM.length, AGENT_SYSTEM_TOOLS.length)
+    : EXTRACT_SYSTEM.length;
   const overhead = systemLen + EXTRACT_TAIL.length + 80;
   const dialogueReserve = Math.min(2000, Math.floor(cfg.autoExtractMaxChars / 2));
   const manifest = trimManifestText(fullManifest, Math.max(0, cfg.autoExtractMaxChars - overhead - dialogueReserve));
@@ -3548,8 +3874,15 @@ async function runExtraction(ctx, cfg, selection, items, info) {
   const basePrompt = `## 已有记忆\n${manifest || "（空）"}\n\n## 本回合对话\n${transcript}`;
   let writes;
   if (cfg.autoExtractToolAgent) {
-    const result = await runMemoryAgent(ctx, cfg, selection, basePrompt, info);
-    writes = parseExtraction(JSON.stringify(result), cfg.autoExtractMaxWrites);
+    // 优先真 tool-calling；工具不可用（被 preset 裁剪/老版本/无 agent）时退回 JSON 动作多轮。
+    const native = cfg.autoExtractNativeTools ? await runMemoryToolAgent(ctx, cfg, selection, basePrompt, info) : null;
+    if (native) {
+      writes = native;
+    } else {
+      debugLog("extract native tools unavailable, fallback to JSON agent");
+      const result = await runMemoryAgent(ctx, cfg, selection, basePrompt, info);
+      writes = parseExtraction(JSON.stringify(result), cfg.autoExtractMaxWrites);
+    }
   } else {
     const text = await streamLlmText(
       ctx,
@@ -3655,7 +3988,7 @@ function startPending(ctx, readCfg, agent, st) {
       if (signal.aborted) ac.abort();
       else signal.addEventListener("abort", onAbort, { once: true });
       try {
-        const out = (await runExtraction(ctx, readCfg(), selection, items, { ...info, signal: ac.signal })) || {
+        const out = (await runExtraction(ctx, readCfg(), selection, items, { ...info, signal: ac.signal, agent })) || {
           writes: 0,
           written: 0,
         };
@@ -4411,13 +4744,50 @@ export function apply(ctx, config) {
   // sessionLog 创建时要读持久化游标：这里记下本 profile 的状态文件路径。
   stateFileHint = extractStatePath(readCfg());
 
+  // ---------- 注入通道 ----------
+  // ZCode 把 MEMORY.md 当 instruction file 注入 user 侧；DSH 的等价正规通道是
+  // systemPrompt.context —— 渲染成 durable user 快照（每次 attempt 前 refreshContext），
+  // 索引变化只替换尾部一条消息，不打断 system prompt 的前缀缓存。
+  // 老版本 DSH 没有 context()：按 promptChannel="system" 回退到 section。
+  const registerPrompt = (spec) => {
+    const sp = ctx.systemPrompt;
+    const useContext =
+      spec.contextOrder !== undefined && readCfg().promptChannel !== "system" && typeof sp?.context === "function";
+    const base = {
+      name: spec.name,
+      // 两个通道都必须是 false：MEMORY.md 是用户数据，含 {{ }} 时插值会让整段组装抛错。
+      interpolate: false,
+      text: spec.text,
+    };
+    if (useContext) sp.context({ ...base, order: spec.contextOrder, required: true });
+    else sp.section({ ...base, order: spec.sectionOrder });
+    debugLog("prompt channel", useContext ? "context" : "section", spec.name);
+  };
+
+  // 同一 step 里 context 会被求值两次（assemble + refreshContext）：
+  // 用 cwd + 各 MEMORY.md 的 mtime/size 做 key，200ms 内复用同一次结果。
+  const memoizePromptText = (fn) => {
+    let last = { key: "", text: "", at: 0 };
+    return (context) => {
+      const key = promptMemoKey(readCfg(), context);
+      // 空 key（禁用/子代理/stat 失败）不缓存：否则两次不同会话的求值会串文本。
+      if (!key) return fn(context);
+      const now = Date.now();
+      if (last.key === key && now - last.at < 200) return last.text;
+      const text = fn(context);
+      last = { key, text, at: now };
+      return text;
+    };
+  };
+
   // ---------- 日期（对齐 ZCode 的 Current Date 段） ----------
-  // 原生在 Request User Context 之后注入 `Today's date is YYYY-MM-DD.`；DSH 不注入日期，
-  // 而 # Memory 要求把相对日期换算成绝对日期（写记忆时「今天/上周」不能靠猜）。
-  ctx.systemPrompt.section({
+  // 原生在 Request User Context 之后注入 `Today's date is YYYY-MM-DD.`。
+  // DSH standard preset 的 dsh-time-context 已每回合注入带日期的时间快照（injectDate 默认关）；
+  // 自组 preset / 老版本没有它时，把 injectDate 设 true 补回同形状的段。
+  registerPrompt({
     name: "current-date",
-    order: 9000,
-    interpolate: false,
+    sectionOrder: 9000,
+    contextOrder: 150,
     text: () => {
       const c = readCfg();
       // plugin 风格的中文提示里已经自带「今天是 …（周X）」，不要再注入第二份日期。
@@ -4426,15 +4796,14 @@ export function apply(ctx, config) {
     },
   });
 
-  // ---------- 读取：索引常驻（systemPrompt.section 要求同步） ----------
+  // ---------- 读取：索引常驻（text() 必须同步） ----------
   // 只放「索引」——它随记忆文件变化，不随对话变化；正文走 memory_recall，避免上下文膨胀。
-  // interpolate:false 必须加：MEMORY.md 是用户数据，含 {{...}} 时默认插值会让整个 prompt 组装抛错。
-  // order 放在工具段（500+）之后：索引变化时少失效前面的工具指令与 schema。
-  ctx.systemPrompt.section({
+  // 走 context 通道时排在 cwd(100)/sandbox(110)/approval(115)/subagent(120) 之后。
+  registerPrompt({
     name: "zcode-memory",
-    order: 8900,
-    interpolate: false,
-    text: (context) => {
+    sectionOrder: 8900,
+    contextOrder: 155,
+    text: memoizePromptText((context) => {
       const c = readCfg();
       if (!c.enabled) return "";
       // 子代理拿不到记忆：ZCode 原生同样不给 subagent 项目记忆，避免委派过程被当成本项目事实。
@@ -4530,7 +4899,7 @@ export function apply(ctx, config) {
       }
       const body = lines.join("\n") + "\n\n" + parts.join("\n\n");
       return agentSection ? `${agentSection}\n\n${body}` : body;
-    },
+    }),
   });
 
   // ---------- 按需召回 ----------
@@ -4557,6 +4926,8 @@ export function apply(ctx, config) {
       schema: OUTPUT_SCHEMA,
       render: (_args, value) => [{ type: "text", text: renderMatches(value) }],
     },
+    // 只读：打分/读取全在本地，可与兄弟调用并行。
+    isConcurrencySafe: () => true,
     async execute(args, exec) {
       const c = readCfg();
       if (!c.enabled) return { ok: false, message: "zcode-memory is disabled in settings." };
@@ -4640,6 +5011,8 @@ export function apply(ctx, config) {
       schema: OUTPUT_SCHEMA,
       render: (_args, value) => [{ type: "text", text: renderMatches(value) }],
     },
+    // 只读：打分/读取全在本地，可与兄弟调用并行。
+    isConcurrencySafe: () => true,
     async execute(args, exec) {
       const c = readCfg();
       if (!c.enabled) return { ok: false, message: "zcode-memory is disabled in settings." };
@@ -4729,6 +5102,8 @@ export function apply(ctx, config) {
   });
 
   registerWriteTools(ctx, readCfg);
+  // 记忆目录在 workspace-write 根之外：给每个会话申请写授权（缺失 sandbox-policy 时跳过）。
+  registerSandboxGrants(ctx, readCfg);
   registerMemoryCommand(ctx, readCfg);
   registerAutoExtract(ctx, readCfg);
   registerAutoRemember(ctx, readCfg);
