@@ -6,7 +6,7 @@
 
 在 DeepSeek Harness 里**读写** ZCode / WorkBuddy 的文件式长期记忆（零依赖、无构建）。
 
-> v0.10.1 已落地 `systemPrompt.context` 索引、记忆目录写授权、真 tool-calling 抽取、O_APPEND 索引，并完成三方审查修复（[NEXT-v0.10.md](./NEXT-v0.10.md)、HANDOFF 第 22–23 节）。与 ZCode 原生的剩余差距（Memory Notes 段、抽取 system 复用、agent memory 授权、长回合窗口、敏感路径守卫）见 [NEXT-v0.11.md](./NEXT-v0.11.md)。
+> v0.11.0 已落地 `systemPrompt.context` 索引、记忆目录写授权、真 tool-calling 抽取、O_APPEND 索引、`# Memory, notes and feedback` 段、抽取 system 复用原生规则、agent memory 多目录授权、长回合动态窗口与敏感路径守卫（[NEXT-v0.11.md](./NEXT-v0.11.md)、HANDOFF 第 24 节）。
 
 ## 机制
 
@@ -105,7 +105,7 @@ dsh plugin --profile <profile> add D:/DeepSeek-Workspace/dsh-zcode-memory
 | `fallbackCwd` | `""` | 当前 cwd 找不到项目记忆时，读取退回此路径 |
 | `writeEnabled` | `true` | 写入总开关；关掉即纯只读：`memory_*` 拒绝，`write/edit/apply_patch` 直写记忆目录（含 agent-memory）也会被 pre-execute 拒绝，native 提示换成只读版 |
 | `autoExtract` | `true` | 回合结束后台自动抽取（对齐 ZCode，默认开）；每次一次 `ctx.llm` 调用，关掉即只靠模型主动 `memory_save` |
-| `autoExtractMaxMessages` | `24` | 抽取时最多带上的最近消息数 |
+| `autoExtractMaxMessages` | `48` | 抽取时最多带上的最近消息数（v0.11 由 24 提到 48；窗口仍连续，超预算由 `buildTranscript` 从尾部优先裁剪） |
 | `autoExtractMaxChars` | `24000` | 抽取时清单 + 对话正文的字符上限（整个 user prompt 的主体；工具回灌另算） |
 | `autoExtractToolChars` | `12000` | 真工具路径下工具结果回灌的**累计**预算（跨轮共享，单条另限 2500）；超出部分变成“预算已用尽”占位 |
 | `autoExtractMinUserWords` | `3` | 用户文本少于这个“词数”（中文按字数/2 估算）就不抽取 |
@@ -146,14 +146,14 @@ profile 配置示例：
 |---|---|---|
 | 存储布局 | `memories/projects/<slug>-<sha256(workspaceIdentity \|\| 路径)[:16]>/memory/`（Windows 下路径先小写）；slug 默认 basename，有 workspaceIdentity 时为 `project`；无 global 层 | 读同一布局；按 `*-<hash>` 后缀定位，支持从子目录向上回溯。配置 `workspaceIdentity` 后哈希源/slug 与原生一致；DSH 会话头不暴露该字段，只能按 profile 配置。`global/memory` 是本插件扩展，ZCode 不读 |
 | 索引 | 去 frontmatter 与**顶层** HTML 注释，保留 `[Title](file.md)`，200 行 / 25,000 字符，超限只保留前缀 + WARNING | `promptStyle=native` 时逐字符复刻（同样的 frontmatter/顶层注释处理、链接、200 行/25k、`formatBytes` 口径与 WARNING 原文，含被截断行预览）；`plugin` 风格保留旧行为（去链接、跨 scope 预算、首尾保留、中文 WARNING） |
-| 规则段 | 英文 `# Memory` + `Memory Notes` | `promptStyle=native` 用原生 `# Memory` 全文（frontmatter 模板、类型说明、保存规则、行为约束）；`plugin` 用中文本地化改写（类型、Why/How、日期与负面召回） |
+| 规则段 | 英文 `# Memory` + `# Memory, notes and feedback` | `promptStyle=native` 用原生 `# Memory` 全文 + 逐字符复刻的 `# Memory, notes and feedback`（applicable/durable/软反馈/不要把笔记当确认等规则，v0.11 起；只读模式不注入 Notes）；`plugin` 用中文本地化改写（类型、Why/How、日期与负面召回），不重复英文 Notes |
 | 读取通路 | 索引链接 + 原生 Read | native 模式索引块带 `Contents of <绝对 MEMORY.md 路径>`，模型可沿索引链接/路径用原生 Read；`memory_read`/`memory_recall` 的每条结果都带 `文件：<绝对路径>`，截断时再提示续读。不是路径级等价：模型不能自行 Grep/offset |
 | 抽取调度 | 回合完成后；本轮 memoryRoot 内 Write/Edit 或用户文本 < 3 个空白分词则跳过 | 时机一致（turn-stopping 快照 → idle 启动 → 新消息 abort）；文件写入只认 write/edit/apply_patch 的显式路径（不再因文本提到 MEMORY.md 误判），`memory_save/update/delete` 也算直写；中文词数按 CJK/2 估算，比原生宽松 |
-| 抽取实现 | 5 轮受限 Memory Agent（Read/Grep/Glob/只读 Bash/Edit/Write），可 forget | 默认真 tool-calling 代理：声明 `memory_list/recall/read`，模型可并行调用，结果经 `ctx.tools.execute` 回灌（每轮上限 6 个调用、同参数短路），最终 JSON 支持 create/update/replace/forget（最多 `autoExtractMaxWrites` 条）；`replace` 仍追加独立确认调用（附旧正文，一回合最多精修 1 条）。`autoExtractNativeTools:false` 退回「单 JSON 动作」多轮，`autoExtractToolAgent:false` 回到单次 JSON |
+| 抽取实现 | 5 轮受限 Memory Agent（Read/Grep/Glob/只读 Bash/Edit/Write），可 forget；system 就是系统提示里的 Memory 段 | 默认真 tool-calling 代理：声明 `memory_list/recall/read`，模型可并行调用，结果经 `ctx.tools.execute` 回灌（每轮上限 6 个调用、同参数短路），最终 JSON 支持 create/update/replace/forget（最多 `autoExtractMaxWrites` 条）；`replace` 仍追加独立确认调用（附旧正文，一回合最多精修 1 条）。v0.11 起抽取 system 复用 `# Memory` 的类型/when_to_save/body_structure/不要存/frontmatter 模板 + `# Memory, notes and feedback`，并用「只能交最终 writes JSON，不要调用写工具」替换原生的 Write/mkdir 机制描述；JSON 契约固定在 system 末尾。`autoExtractNativeTools:false` 退回「单 JSON 动作」多轮，`autoExtractToolAgent:false` 回到单次 JSON |
 | 语义召回分支 | 代码存在但 `kV=scc(false)` 硬编码不可达 | 不实现；自研 `memory_recall` 与原生默认（default-index + 打开文件）一致 |
-| 抽取游标 | 进程内闭包，不持久化 | 按 `sessionId + createdAt` 落盘（`_extract-state.json.cursorBySession`）：同一会话恢复后不重抽旧区间；id 重用/seq 重开时 `createdAt` 不同则不套用。窗口保持连续，最多扩到 3×；预算不足时用户消息只截断不省略；被裁/毒丸区间计入 `droppedUnextracted` |
+| 抽取游标 | 进程内闭包，不持久化；按游标取全部 durable messages | 按 `sessionId + createdAt` 落盘（`_extract-state.json.cursorBySession`）：同一会话恢复后不重抽旧区间；id 重用/seq 重开时 `createdAt` 不同则不套用。窗口保持连续，最多扩到 3×；v0.11 默认窗口 24→48，超预算时优先保留「最新用户消息 + 其后内容」（从最新往回），单条工具输出先按 2k 截断，中段才按最早优先补；用户消息只截断不省略；被裁/毒丸区间计入 `droppedUnextracted` |
 | 子代理 | subagent context 不注入项目记忆 | 不注入；`memory_save/update/delete`、`memory_reindex(dryRun:false)` 直接拒绝；落到记忆根内的 `.md`（含 `MEMORY.md` 与 `apply_patch Move to` 目标）会被 `tools/pre-execute` 拒绝，`allow`/`ask` 都拒；补戳跳过。读类工具（`memory_read/recall/list/status`）未拦；非 `.md` 文件不在守卫范围；shell/代码工具（`bash`/`pwsh` 重定向、`run_code`）插件层无法可靠解析，未拦 |
-| 其他原生子系统 | 自定义 agent 另有 `user/project/local` persistent memory | 已实现（`agentMemoryEnabled` + scope）：注入原生 `# Persistent Agent Memory` 全文与 `## MEMORY.md`，目录规则/scope 提示词与 zcode.cjs 一致；默认关，按 `agentPreset` 或 `agentMemoryName` 匹配 |
+| 其他原生子系统 | 自定义 agent 另有 `user/project/local` persistent memory；写入只放行记忆根内、路径不含敏感段（`k5a`）的 Write/Edit | 已实现（`agentMemoryEnabled` + scope）：注入原生 `# Persistent Agent Memory` 全文与 `## MEMORY.md`，目录规则/scope 提示词与 zcode.cjs 一致；默认关，按 `agentPreset` 或 `agentMemoryName` 匹配。v0.11：沙箱授权随开关/scope 授 `memoriesRoot` + 对应 agent-memory scope 根（user 用 `agentMemoryStorageRoot`，project/local 用会话 cwd——DSH 的 workspaceRoot 即 calling session 的 immutable cwd），换 scope/关开关/卸载逐个撤权；`ctx.tools.schemas(agent)` 里没有 Write/Edit 时不注入「用 Write 直接写」，改成只读说明 |
 
 > 「写前预检」与「Dream 整理」不列为对齐项：本构建的 `zcode.cjs` 里没有前者的自动实现，后者只有遥测枚举、没有命令/触发入口。
 
@@ -182,7 +182,12 @@ profile 配置示例：
 - **forget 是两阶段**：工具代理里的 `forget` 只确认目标，真正归档在最终 writes 里执行；这样模型中途 abort/超时/轮数耗尽不会删掉记忆。最终 writes 的 forget 与 create/update 共用一次锁，索引写失败会回滚原文件。
 - **跨进程锁的真实边界**：ZCode 原生**没有记忆锁**（本机 `zcode.cjs` 里只有 Write/Edit 直写与原子写文件，无 lock 文件），因此“与 ZCode 共享锁”无法单向实现。插件自己用目录锁（跨 DSH 进程），并在改写前做乐观并发检查（内容与读取时不一致就放弃），把丢失更新的窗口压到最小，但不能消除 ZCode 侧的无锁写入竞态。
 - **索引追加 vs 整文件重写**：`memory_save` 的新索引行走 `O_APPEND` 纯追加，能防住**并发追加型写者**（实测 200 次 save 与 260+ 次外部追加 0 丢失）。它防不住**整文件重写**：ZCode/模型的 `Write`、`Edit` 与 `memory_update/delete/抽取` 都是读-改-写，恰好在 append 之后重写就会丢掉刚追加的行；停止外部写者后 `memory_reindex` 能收敛（补行/删悬空/去重）。原生 ZCode 同样没有锁，存在相同问题。
-- **写授权只覆盖文件工具**：`registerWritableRoot` 给每个会话授予**整个 `memoriesRoot`**（含 `global/` 与其它项目目录）的写权限，因为索引与 `[[链接]]` 会跨目录；不是最小权限到当前项目。read-only 会话模式不生效（正确行为），Windows 上也只有 harness 文件工具（Read/Write/Edit）遵守，`bash`/`pwsh` 进程权限不变。子代理不授予；`enabled`/`writeEnabled` 关闭即撤权。
+- **写授权只覆盖文件工具**：`registerWritableRoot` 给每个会话授予**整个 `memoriesRoot`**（含 `global/` 与其它项目目录）的写权限，因为索引与 `[[链接]]` 会跨目录；不是最小权限到当前项目。开启 `agentMemoryEnabled` 时另授对应 scope 根（v0.11，多目录逐个授权/撤权）。read-only 会话模式不生效（正确行为），Windows 上也只有 harness 文件工具（Read/Write/Edit）遵守，`bash`/`pwsh` 进程权限不变。子代理不授予；`enabled`/`writeEnabled` 关闭即撤权。
+- **敏感段守卫（v0.11）**：对齐 `zcode.cjs` 的 `k5a`/`T5a`/`x5a`——记忆根内相对路径的任一段归一化（小写、去 bidi/零宽/ufeff、取 `:` 前、去尾部 `.`/空格）后命中 `.git`、`hooks`、`node_modules`、`.zcode`、`skills`、`commands`、`agents`、`.cargo` 等即拒绝：`memory_update/delete` 的 `rel`、抽取的 create/update/forget 目标、`write/edit/apply_patch` 直写（主代理也拒）、直写补戳、`memory_reindex` 补行都覆盖。比原生多收 U+200B（ZWSP），其余逐字符一致。守卫只看记忆根内的 rel，不会误伤 `<cwd>/.zcode/agent-memory*` 这些授权目录本身。
+- **没有写工具时的只读降级**：`ctx.tools.schemas(agent)` 里没有 `write`/`edit`/`apply_patch` 时，native `# Memory` 段与 agent memory 段都换成为只读说明（不再出现「用 Write 直接写」），也不注入 Notes 与保存规则；memo key 含工具集，避免同 cwd/preset 的不同权限会话在 200ms 内串文本。拿不到 `schemas`（老版本 DSH）时按「可写」处理，保持旧行为。
+- **敏感段只读侧也隐藏**：`walkMd` 跳过敏感段目录，所以升级前已经位于 `memory/config/`、`memory/agents/` 等目录里的文件不会出现在 `memory_list`/`memory_read`/`memory_recall`/索引里；`memory_reindex` 也会清掉指向它们的索引行（与写入侧的拒绝保持一致）。需要找回这类文件请直接看文件系统并把内容搬到合法目录。
+- **抽取 system 的最小预算**：v0.11 的抽取 system 约 4.0–4.4KB；把 `autoExtractMaxChars` 设到 ≤4.2k 时 system 本身就会超出该预算，对话部分只剩 200 字符托底。需要更小预算时请接受这一下限，或改小 `autoExtractMaxMessages` 而不动 `autoExtractMaxChars`。
+- **升级注意（v0.11）**：`autoExtractMaxMessages` 默认 24→48，抽取 prompt 会比 v0.10 多带约一倍的对话（`autoExtractMaxChars` 仍是硬上限，超了从尾部优先裁）。native 注入段新增 `# Memory, notes and feedback`（只读模式不加），索引前缀因此变化一次，缓存放冷。
 - **升级注意（v0.10）**：`injectDate` 默认由 `true` 改为 `false`，因为 DSH `standard` preset 的 `dsh-time-context` 已每回合注入带日期的时间快照。自组 preset / 老版本 DSH 没有该插件时，请显式设 `injectDate: true`，否则模型失去日期锚点。
 - **真工具路径的运行时失败**：路由接受 `tools` 但持续返回 `finish=error/max-tokens` 时不会自动降级（避免把瞬时故障误判为不支持）；游标不推进、按退避重试，可在 `/memory status` 看到 `lastError`。确认路由不支持 tools 后设 `autoExtractNativeTools: false`。旧版 DSH 的单调用 `execute` 形状会被自动探测并永久退回 JSON 模式。
 - **超长记忆不 replace**：旧正文超过 12,000 字符时 `replace` 直接跳过（`replace target too long`），避免只看到截断后的旧正文就整段覆盖、丢掉尾部事实；`update`（只合并）不受此限制。

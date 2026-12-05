@@ -31,7 +31,7 @@ import {
   fsyncSync,
   statSync,
 } from "node:fs";
-import { join, basename, dirname, resolve, sep } from "node:path";
+import { join, basename, dirname, resolve, sep, relative, isAbsolute } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 
@@ -70,7 +70,10 @@ const DEFAULTS = {
   // 自动抽取（对齐 ZCode memoryExtractionScheduler）：回合结束后用一次模型调用，
   // 只看本回合对话，把可长期复用的事实写入记忆。没有可存内容时返回空。
   autoExtract: true,
-  autoExtractMaxMessages: 24,
+  // v0.11：24 → 48。原生按游标把 durable messages 全给抽取器，prompt 再让它看最近 ~N 条；
+  // 24 条在工具密集的长回合里常常只覆盖到一半。窗口仍然连续，超出预算的部分由
+  // buildTranscript 从尾部优先裁剪（不会跳项推进游标）。
+  autoExtractMaxMessages: 48,
   autoExtractMaxChars: 24000,
   // 真 tool-calling 抽取里，工具结果回灌的累计预算（所有轮次共享）。
   // autoExtractMaxChars 管清单+对话；工具结果另算，否则 5 轮 × 6 次 read × 2500 字符
@@ -723,6 +726,9 @@ function walkMd(dir, out, depth = 0) {
     if (ent.isSymbolicLink()) continue;
     // _archive 是删除归档，不再作为活记忆召回。
     if (ent.name === "_archive") continue;
+    // 敏感段目录（config/agents/.git/node_modules…）不是记忆：读侧也一并隐藏，
+    // 否则这些文件会「可见、可读、但 update/delete 全部拒绝」，变成无法修正的僵尸条目。
+    if (ent.isDirectory() && sensitiveMemorySegment(ent.name)) continue;
     const full = join(dir, ent.name);
     if (ent.isDirectory()) {
       walkMd(full, out, depth + 1);
@@ -1436,6 +1442,67 @@ function isIndexPath(dir, file) {
   return pathKey(resolve(file)) === pathKey(resolve(join(dir, "MEMORY.md")));
 }
 
+// ===================== 敏感路径守卫（对齐 zcode.cjs） =====================
+// 原生只允许「Write/Edit 到记忆根内、且路径不含敏感段」的写入走记忆专用放行规则；
+// 命中 .git/hooks/node_modules/.zcode/skills 等目录的写入会退回普通权限判定。
+// 复刻：T5a 归一化（小写 → 去 bidi/零宽/ufeff → 取冒号前 → 去尾部 [. ]+）、
+// x5a 按 [\\/]+ 分段、k5a 集合。比原生的字符类多收一个 U+200B（ZWSP）：
+// 原生漏掉它，而 `skills\u200b` 与 `skills` 在多数文件系统里是不同目录名，属于同一类绕过。
+const SENSITIVE_MEMORY_SEGMENTS = new Set([
+  ".git",
+  "hooks",
+  ".husky",
+  ".githooks",
+  "node_modules",
+  ".vscode",
+  ".idea",
+  "head",
+  "config",
+  "objects",
+  "refs",
+  ".claude",
+  ".zcode",
+  "skills",
+  "commands",
+  "agents",
+  ".cargo",
+  ".devcontainer",
+  ".yarn",
+  ".mvn",
+]);
+
+// zcode.cjs normalizeSensitiveSegment（T5a）。
+function normalizeSensitiveSegment(segment) {
+  return String(segment)
+    .toLowerCase()
+    .replace(/[\u200b-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/gu, "")
+    .split(":", 1)[0]
+    .replace(/[. ]+$/u, "");
+}
+
+// 命中的归一化敏感段；未命中返回 ""。
+function sensitiveMemorySegment(rel) {
+  for (const seg of String(rel ?? "").split(/[\\/]+/u)) {
+    const n = normalizeSensitiveSegment(seg);
+    if (SENSITIVE_MEMORY_SEGMENTS.has(n)) return n;
+  }
+  return "";
+}
+
+// zcode.cjs isContainedRelativePath（V6o）+ x5a：非空、不出根、非绝对路径、无敏感段。
+function isSafeMemoryPath(rel) {
+  const r = String(rel ?? "");
+  if (!r || r === "..") return false;
+  if (r.startsWith("../") || r.startsWith("..\\")) return false;
+  if (isAbsolute(r)) return false;
+  return !sensitiveMemorySegment(r);
+}
+
+// 目录内相对路径（统一 /，与索引行一致）。
+function relInDir(dir, file) {
+  return relative(dir, file).replace(/\\/g, "/");
+}
+
 function findMemoryFile(dir, name) {
   const want = String(name || "").trim().toLowerCase().replace(/\.md$/, "");
   // 保留名：Windows 大小写不敏感，memory.md 就是 MEMORY.md，绝不能当记忆命中。
@@ -1485,6 +1552,9 @@ function findMemoryFilesExact(dir, name, opts = {}) {
   // 用字符串 Set 会把它算成两条，导致 update/delete 误报"匹配到 2 条"。
   const found = new Map();
   const add = (f) => {
+    // 敏感段（.git/hooks/node_modules/.zcode/skills…）里的 .md 不是记忆：
+    // 更新/删除/抽取绝不能把它当目标（原生同样不把这些路径算作记忆写）。
+    if (sensitiveMemorySegment(relInDir(dir, f))) return;
     const k = pathKey(resolve(f));
     if (!found.has(k)) found.set(k, f);
   };
@@ -1698,16 +1768,47 @@ function registerSandboxGrants(ctx, readCfg) {
       return undefined;
     }
   };
-  const grants = new Map(); // session -> { dir, dispose }
+  const grants = new Map(); // session -> { key, dirs, dispose: [fn...] }
   const disposeGrant = (session) => {
     const g = grants.get(session);
     if (!g) return;
     grants.delete(session);
-    try {
-      g.dispose();
-    } catch {
-      /* noop */
+    for (const fn of g.dispose || []) {
+      try {
+        fn();
+      } catch {
+        /* noop */
+      }
     }
+  };
+  // 需要授权的目录：Memories 根（MEMORY.md 子系统）+ persistent agent memory 的 scope 根。
+  // 原生 jgc 用 workspaceRoot；DSH 的 workspaceRoot 就是 calling session 的 immutable cwd
+  // （app.asar 原文：derive workspaceRoot from the calling session's immutable cwd），
+  // 所以这里与 agentMemoryRoot 一样用 session.header.cwd。
+  const grantDirs = (c, session) => {
+    const dirs = [resolve(expandHome(c.memoriesRoot))];
+    if (c.agentMemoryEnabled && c.agentMemoryScope) {
+      const cwd = session?.header?.cwd;
+      const preset = String(session?.header?.agentPreset || "");
+      // 与 buildAgentMemorySection 的注入条件保持一致：standard preset（或未配置 name 的
+      // 普通会话）永远不会注入 persistent memory，也不该给它建目录/扩权。
+      const mismatch = c.agentMemoryName && preset && preset !== c.agentMemoryName;
+      const presetName = preset && preset !== "standard" ? preset : "";
+      const name = c.agentMemoryName || presetName;
+      // user scope 不依赖 cwd；project/local 没有 cwd 就不授（agentMemoryRoot 会回落到
+      // process.cwd()，那会把进程目录误授权）。
+      if (!mismatch && name && (c.agentMemoryScope === "user" || cwd)) {
+        dirs.push(resolve(agentMemoryRoot(c, cwd, name)));
+      }
+    }
+    // Windows 大小写不敏感：按 pathKey 去重，避免同一目录被注册两次。
+    const seen = new Set();
+    return dirs.filter((d) => {
+      const k = pathKey(d);
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
   };
   const grant = (session) => {
     if (!session) return;
@@ -1718,21 +1819,40 @@ function registerSandboxGrants(ctx, readCfg) {
       disposeGrant(session);
       return;
     }
-    const dir = resolve(expandHome(c.memoriesRoot));
-    const existing = grants.get(session);
-    // 运行时改 memoriesRoot（配置对象热更）：旧根撤权，按新根重授。
-    if (existing && existing.dir === dir) return;
-    disposeGrant(session);
+    const dirs = grantDirs(c, session);
+    // key 含根/scope/name：运行时改 memoriesRoot 或开关 agent memory / 换 scope 都会重授。
+    const key = dirs.join("\n");
     const policy = policyOf();
     if (!policy || typeof policy.registerWritableRoot !== "function") return;
-    try {
-      // registerWritableRoot 拒绝不存在的目录/符号链接；记忆根是我们自己的目录，建出来。
-      mkdirSync(dir, { recursive: true });
-      grants.set(session, { dir, dispose: policy.registerWritableRoot(session, dir) });
-      debugLog("sandbox grant", session?.header?.id || session?.id || "?", dir);
-    } catch (e) {
-      debugLog("sandbox grant skipped", String(e?.message || e));
+    const missingOf = (entry) =>
+      dirs.filter((d) => !entry.dirs.some((g) => pathKey(g) === pathKey(d)));
+    const tryGrant = (entry, dir) => {
+      try {
+        // registerWritableRoot 拒绝不存在的目录/符号链接；这些是我们自己的目录，建出来。
+        mkdirSync(dir, { recursive: true });
+        entry.dispose.push(policy.registerWritableRoot(session, dir));
+        entry.dirs.push(dir);
+        debugLog("sandbox grant", session?.header?.id || session?.id || "?", dir);
+        return true;
+      } catch (e) {
+        // 一个目录失败不影响其它目录：agent memory 目录被 ACL 拒绝时，Memories 根仍要可用。
+        debugLog("sandbox grant skipped", dir, String(e?.message || e));
+        return false;
+      }
+    };
+    const existing = grants.get(session);
+    if (existing && existing.key === key) {
+      // 同配置下重试上次失败的目录（ACL/瞬时错误恢复后下次 agent 事件补授）。
+      const missing = missingOf(existing);
+      if (!missing.length) return;
+      for (const dir of missing) tryGrant(existing, dir);
+      return;
     }
+    disposeGrant(session);
+    const entry = { key, dirs: [], dispose: [] };
+    for (const dir of dirs) tryGrant(entry, dir);
+    // 一个都没授成功就不记状态：下次 agent 事件整体重试（sandboxPolicy 可能晚挂载）。
+    if (entry.dispose.length) grants.set(session, entry);
   };
   // 子代理不写记忆，不给它们扩写权限。
   ctx.on("agent/created", ({ agent }) => {
@@ -1801,6 +1921,11 @@ function registerWriteTools(ctx, readCfg) {
       if (!title || !body) return { ok: false, message: "title 和 body 不能为空" };
       const name = slugify(args?.name || title);
       if (name === "memory") return { ok: false, message: "name 不能为 memory（与 MEMORY.md 冲突）" };
+      // 真正的保证来自 slugify（只保留 [a-z0-9CJK] 与 `-`，不产生分隔符），下面的检查
+      // 在当前 slugify 下实际恒为通过；保留它是为了让「未来放宽 slugify」时不会静默失守。
+      if (!isSafeMemoryPath(`${name}.md`)) {
+        return { ok: false, message: `名称 "${name}" 落在敏感路径上，拒绝保存。` };
+      }
       const type = ["user", "feedback", "project", "reference"].includes(String(args?.type))
         ? String(args.type)
         : "project";
@@ -1893,7 +2018,13 @@ function registerWriteTools(ctx, readCfg) {
         const relArg = String(args?.rel ?? "").trim().replace(/\\/g, "/").replace(/^\.\//, "");
         let found = "";
         if (relArg) {
-          if (relArg.split("/").includes("..")) return { ok: false, message: "rel 不能包含 ..（越出记忆目录）。" };
+          if (relArg.split("/").includes("..") || isAbsolute(relArg)) {
+            return { ok: false, message: "rel 不能包含 .. 或是绝对路径（越出记忆目录）。" };
+          }
+          const badSeg = sensitiveMemorySegment(relArg);
+          if (badSeg) {
+            return { ok: false, message: `rel 命中敏感段 "${badSeg}"（.git/hooks/node_modules/.zcode/skills 等），拒绝操作。` };
+          }
           const cand = join(dir, relArg);
           if (!existsSync(cand) || isIndexPath(dir, cand)) {
             return { ok: false, message: `rel 指向的记忆不存在：${relArg}` };
@@ -1913,6 +2044,11 @@ function registerWriteTools(ctx, readCfg) {
         if (!found) {
           const near = titleCandidates(dir, name);
           return { ok: false, message: `找不到记忆 "${name}"${near.length ? `；接近的：${near.join("、")}` : ""}` };
+        }
+        // 部分匹配（findMemoryFile）也可能落进敏感子目录：在这里统一拒绝，别改错文件。
+        const foundSeg = sensitiveMemorySegment(relInDir(dir, found));
+        if (foundSeg) {
+          return { ok: false, message: `记忆落在敏感段 "${foundSeg}" 中，拒绝改写：${relInDir(dir, found)}` };
         }
         const file = assertInside(expandHome(c.memoriesRoot), found);
         const rel = found.slice(dir.length + 1).replace(/\\/g, "/");
@@ -2006,7 +2142,13 @@ function registerWriteTools(ctx, readCfg) {
         const relArg = String(args?.rel ?? "").trim().replace(/\\/g, "/").replace(/^\.\//, "");
         let found = "";
         if (relArg) {
-          if (relArg.split("/").includes("..")) return { ok: false, message: "rel 不能包含 ..（越出记忆目录）。" };
+          if (relArg.split("/").includes("..") || isAbsolute(relArg)) {
+            return { ok: false, message: "rel 不能包含 .. 或是绝对路径（越出记忆目录）。" };
+          }
+          const badSeg = sensitiveMemorySegment(relArg);
+          if (badSeg) {
+            return { ok: false, message: `rel 命中敏感段 "${badSeg}"（.git/hooks/node_modules/.zcode/skills 等），拒绝操作。` };
+          }
           const cand = join(dir, relArg);
           if (!existsSync(cand) || isIndexPath(dir, cand)) {
             return { ok: false, message: `rel 指向的记忆不存在：${relArg}` };
@@ -2026,6 +2168,10 @@ function registerWriteTools(ctx, readCfg) {
         if (!found) {
           const near = titleCandidates(dir, name);
           return { ok: false, message: `找不到记忆 "${name}"${near.length ? `；接近的：${near.join("、")}` : ""}` };
+        }
+        const foundSeg = sensitiveMemorySegment(relInDir(dir, found));
+        if (foundSeg) {
+          return { ok: false, message: `记忆落在敏感段 "${foundSeg}" 中，拒绝归档：${relInDir(dir, found)}` };
         }
         const rel = found.slice(dir.length + 1).replace(/\\/g, "/");
         const slug = basename(found, ".md");
@@ -2341,6 +2487,9 @@ function registerWriteTools(ctx, readCfg) {
               continue;
             }
             if (st.isSymbolicLink() || !st.isFile()) continue;
+            // 敏感段里的 .md 不是记忆：不补索引行（否则会把 .git/node_modules 下的文件
+            // 变成常驻注入的死条目）。
+            if (sensitiveMemorySegment(relInDir(dir, f))) continue;
             const rec = parseMemory(readText(f), f);
             if (!rec.body && !rec.description) continue;
             const slug = basename(f, ".md");
@@ -2363,8 +2512,8 @@ function registerWriteTools(ctx, readCfg) {
             if (/^[a-zA-Z]:[\\/]|^[\\/]/.test(rel)) continue; // 绝对路径不是本目录的记忆
             if (rel.split(/[\\/]/).includes("..")) continue;
             const target = resolve(join(dir, rel));
-            // _archive 里的文件存在但不再是活记忆：索引行仍要清掉，否则注入段留死条目。
-            const archived = lowerPath(target).includes(archiveSeg);
+            // _archive / 敏感段里的文件存在但不再是活记忆：索引行仍要清掉，否则注入段留死条目。
+            const archived = lowerPath(target).includes(archiveSeg) || Boolean(sensitiveMemorySegment(rel));
             linked.set(lowerPath(target), { rel, target, archived });
           }
           const dirAdded = items.filter((x) => !linked.has(lowerPath(resolve(x.file))));
@@ -2542,65 +2691,78 @@ function registerAutoRemember(ctx, readCfg) {
 // 默认开启，跳过条件是"本轮已直接写过记忆"或"用户文本太短"。这里用一次 ctx.llm
 // 调用代替多轮工具子代理：成本更低，落盘仍走与 memory_save/update 相同的锁与索引同步。
 
-const EXTRACT_SYSTEM = [
-  "你是记忆抽取子代理。阅读下面的「已有记忆」和「本回合对话」，判断其中是否有值得长期保存的非显然事实。",
+// ===================== 抽取 system（v0.11：复用 Memory 规则 + Notes） =====================
+// 原生抽取子代理的 system 就是系统提示里的 Memory 段本身（"Apply the memory types,
+// what-not-to-save criteria, and frontmatter format from the Memory section of your system
+// prompt"）。这里把 nativeMemoryHeader 里的类型/何时保存/不要存/frontmatter 模板抽成
+// 独立常量，但去掉「用 Write 直接写 / mkdir」这类机制描述，换成「只能交最终 writes JSON」
+// ——否则抽取器会尝试调用它没有的写工具。
+const EXTRACT_MEMORY_RULES = [
+  "# Memory rules",
+  "Each memory is one file holding one fact. Use one of these types:",
+  "- user: who the user is (role, expertise, preferences). <when_to_save>When you learn details about the user's role, preferences, responsibilities, or knowledge.</when_to_save>",
+  "- feedback: guidance on how you should work, from corrections AND confirmed approaches. <when_to_save>When the user corrects your approach or confirms a non-obvious approach worked; include why.</when_to_save> Body: lead with the rule, then a **Why:** line and a **How to apply:** line.",
+  "- project: ongoing work, goals, or constraints not derivable from the code or git history. <when_to_save>When you learn who is doing what, why, or by when; convert relative dates to absolute dates.</when_to_save>",
+  "- reference: pointers to external resources (URLs, dashboards, tickets). <when_to_save>When you learn about resources in external systems and their purpose.</when_to_save>",
   "",
-  "只依据对话里明确出现的内容，不要推测、不要补充对话之外的代码知识。以下内容不要保存：",
-  "- 仓库/代码里已经记录的内容（代码结构、历史修复、git 历史、CLAUDE.md）",
-  "- 一次性任务过程、临时状态、计划或状态摘要、寒暄",
-  "- 显而易见的信息，或只对本次会话有意义的内容",
+  "Frontmatter format of each file (the harness writes it from your final writes — do not call any write tool yourself):",
+  "---",
+  "name: <short-kebab-case-slug>",
+  "description: <one-line summary, used to decide relevance during recall>",
+  "metadata:",
+  "  type: user | feedback | project | reference",
+  "---",
+  "<the fact; for feedback/project, follow with **Why:** and **How to apply:** lines. Link related memories with [[their-name]].>",
   "",
-  "值得保存的典型：用户偏好/纠正（feedback）、项目目标与约束（project）、本机环境与验证过的命令/坑、",
-  "外部资源指针（reference）、用户是谁（user）。一个事实一个文件，正文 5–15 行；",
-  "feedback/project 正文写清 **Why:** 与 **How to apply:**；相对时间换算成绝对日期。",
-  "已有记忆覆盖同一事实时用 update，不要新建重复条目。",
-  "",
-  '只输出严格 JSON，不要 Markdown 代码块：{"writes":[{"op":"create"|"update"|"replace","target":"update/replace 时填已有 slug 或标题","title":"短标题","description":"一句 hook","type":"user|feedback|project|reference","body":"Markdown 正文"}]}',
-  "op=update 用于补充/合并同一事实；op=replace 只在用户明确纠正一条**错误**事实时才用，" +
-    "replace 的 target **必须填清单括号里的 name/slug，不能填标题**，body 必须是**完整新正文**" +
-    "（保留旧记忆里仍然成立的其它事实）；文件与索引标题保持不变；没有明确纠正就不要用 replace，缺 type 时沿用旧记忆的 type。",
-  "清单里标了 [全局] 的记忆只读，不要作为 update/replace 的目标（本插件只写项目记忆）。",
-  '没有值得保存的就输出 {"writes":[]}。',
+  "Don't save what the repo already records (code structure, past fixes, git history, CLAUDE.md), transient task plans or status, step-by-step work logs, completed-work records (commits, merges, review outcomes, status summaries), or anything that only matters to this conversation. Update an existing file rather than creating a duplicate.",
+].join("\n");
+
+// 输出契约放最后：长文本（规则/Notes）会把夹在中间的 JSON 约束稀释掉。
+// 细节（op 语义）在前，最后两行只讲「输出什么」——实测尾部 300 字符内能覆盖。
+const EXTRACT_JSON_RULES = [
+  "op=update appends/merges into an existing memory. op=replace only when the user explicitly corrected a wrong fact: target must be the exact name/slug in parentheses in the manifest (not the title), body must be the complete new text keeping other still-valid facts. op=forget only needs target. Memories marked [全局] are read-only.",
+  '{"writes":[{"op":"create"|"update"|"replace"|"forget","target":"slug or title","title":"short title","description":"one-line hook","type":"user|feedback|project|reference","body":"Markdown body"}]}',
+  'Output strict JSON only (no fences, no prose); nothing worth saving → {"writes":[]}.',
 ].join("\n");
 
 const MEMORY_TOOL_WRITE = new Set(["memory_save", "memory_update", "memory_delete"]);
 
 // 工具型记忆代理（对齐 ZCode 的多轮 Memory Agent）：每轮只输出一个 JSON 动作，
 // 插件在本地执行工具并把结果回灌，最多 autoExtractAgentRounds 轮。
-const AGENT_SYSTEM = [
-  EXTRACT_SYSTEM,
-  "",
+const EXTRACT_TOOLS_LEGACY = [
   "## 工具（多轮）",
-  "在给出最终结果前，你可以先逐个调用工具查看记忆库（每轮只输出一个 JSON）：",
+  "生成最终结果前可以先逐个调用工具查看记忆库（每轮只输出一个 JSON）：",
   '- {"tool":"list"}：列出项目记忆（标题、slug、摘要）',
   '- {"tool":"search","query":"关键词"}：按关键词检索项目记忆正文',
   '- {"tool":"read","target":"slug 或标题"}：读取一条记忆的完整正文',
   '- {"tool":"forget","target":"slug 或标题"}：确认要归档的记忆（本工具只确认目标，不执行归档）',
-  "信息足够后输出最终结果：",
-  '{"writes":[{"op":"create"|"update"|"replace"|"forget","target":"...","title":"...","description":"...","type":"...","body":"..."}]}',
-  "forget 只需要 target；replace/forget 的 target 必须是清单括号里的 name/slug，不能填标题。",
-  "forget 工具只确认目标；真正的归档在最终 writes 里执行——确认过要忘掉的那条，必须把 {\"op\":\"forget\",\"target\":...} 放进最终 writes，否则不会生效。",
-  "最终 writes 尽量精简（默认上限 5 条）；工具调用与最终结果不要混在同一个 JSON 里；没有工具可调时直接给最终结果。",
+  "信息足够后输出最终结果；工具调用与最终结果不要混在同一个 JSON 里；没有工具可调时直接给最终结果。",
+  "forget 工具只确认目标；确认过要忘掉的那条，必须把 {\"op\":\"forget\",\"target\":...} 放进最终 writes，否则不会生效。",
 ].join("\n");
 
 // 真 tool-calling 版本（N5）：工具由请求的 tools 声明，模型可在一轮里并行调用多个；
-// 结果由 ctx.tools.execute 执行后回灌为 tool 消息。最终仍用同一套 writes JSON 落盘，
-// 这样 op 校验、replace 二次确认、skip 原因、配额都复用原有路径。
-const AGENT_SYSTEM_TOOLS = [
-  EXTRACT_SYSTEM,
-  "",
+// 结果由 ctx.tools.execute 执行后回灌为 tool 消息。最终仍用同一套 writes JSON 落盘。
+const EXTRACT_TOOLS_NATIVE = [
   "## 工具",
   "你可以调用 memory_list / memory_recall / memory_read 查看记忆库；一轮可以并行多个调用。",
   "先查索引确认是否已有条目覆盖同一事实，再决定 create/update；只有确实需要正文细节时才读。",
-  "- memory_list：列出可见记忆（name、标题、type、摘要）",
-  "- memory_recall：按关键词检索，返回最相关的几条正文",
-  "- memory_read：按 name/slug 或标题直接打开一条正文",
-  "",
-  "## 结束条件",
-  "信息足够后停止调用工具，只输出最终 JSON（不要 Markdown 围栏，也不要在 JSON 前后写说明）：",
-  '{"writes":[{"op":"create"|"update"|"replace"|"forget","target":"...","title":"...","description":"...","type":"...","body":"..."}]}',
-  '没有值得保存的就输出 {"writes":[]}。工具调用与最终 JSON 不要出现在同一轮。',
 ].join("\n");
+
+// 一次构造、按实际路径选择（native tool-calling / legacy 多轮 / 单次 JSON）。
+// mode 必须由调用方按「真正要走的路径」传入：native 工具不可用而回退 legacy 时，
+// 不能继续用 EXTRACT_TOOLS_NATIVE（模型会以为可以并行调用真工具，却拿不到协议说明）。
+function buildExtractSystem(cfg, mode) {
+  const m = mode === "native" || mode === "legacy" || mode === "none"
+    ? mode
+    : cfg.autoExtractToolAgent
+      ? (cfg.autoExtractNativeTools ? "native" : "legacy")
+      : "none";
+  const parts = [EXTRACT_MEMORY_RULES, "", NATIVE_MEMORY_NOTES];
+  if (m === "native") parts.push("", EXTRACT_TOOLS_NATIVE);
+  else if (m === "legacy") parts.push("", EXTRACT_TOOLS_LEGACY);
+  parts.push("", EXTRACT_JSON_RULES);
+  return parts.join("\n");
+}
 
 function contentText(content) {
   if (!Array.isArray(content)) return "";
@@ -2887,6 +3049,12 @@ async function stampExternalWrites(exec, result, cfg) {
   const stamped = [];
   for (const file of candidates) {
     if (signal?.aborted) break;
+    // 敏感段里的写不是「记忆写」：不补戳（否则等于给它盖合法记忆的章）。
+    const stampSeg = sensitiveMemorySegment(relInDir(root, file));
+    if (stampSeg) {
+      debugLog("stamp skip sensitive", relInDir(root, file));
+      continue;
+    }
     try {
       const st = lstatSync(file);
       if (!st.isFile() || st.isSymbolicLink()) continue;
@@ -2956,6 +3124,19 @@ function registerSubagentGuard(ctx, readCfg) {
         memoryWritePaths(exec, root, cwd, { includeIndex: true, patchLines: name === "apply_patch" }),
       );
       if (!paths.length) return decision;
+      // 敏感段（.git/hooks/node_modules/.zcode/skills 等）里的 .md 不是记忆：
+      // 主代理/子代理、只读/可写一律拒绝直写（原生对这些路径同样不走记忆放行规则）。
+      for (const p of paths) {
+        for (const root of roots) {
+          const rel = relInDir(root, p);
+          if (rel.startsWith("..") || isAbsolute(rel)) continue;
+          const seg = sensitiveMemorySegment(rel);
+          if (seg) {
+            debugLog("deny sensitive memory path", rel);
+            return { kind: "deny", reason: `记忆写入命中敏感段 "${seg}"（${rel}），已拒绝。` };
+          }
+        }
+      }
       // writeEnabled=false 是只读承诺：主代理/子代理直写记忆文件一律拒绝
       // （memory_* 工具内部已自行拒绝，这里补的是 Write/Edit/apply_patch 绕过路径）。
       if (!c.writeEnabled) {
@@ -3093,10 +3274,24 @@ function trimSessionLog(st, maxMessages, maxChars) {
   }
 }
 
-// 抽取 prompt 的对话部分：按预算「最早未抽取优先」，同时保证最新一条用户消息在窗口内。
-// 直接 slice(-N) 会把本回合早期的工具结果整段丢掉——工具密集回合里最有价值的恰恰是这些。
+// 抽取 prompt 的对话部分：预算内优先保住「最新用户消息 + 其后内容」（v0.11 长回合），
+// 再保住其余用户消息，最后才用剩余预算按「最早未抽取优先」补中段工具结果。
+// 直接 slice(-N) 会把本回合早期的工具结果整段丢掉；反过来只保留前缀又会丢掉用户最后的
+// 问题与其后的工具结论。单条非用户消息先按 2k 截断，避免一次巨型工具输出吃光预算。
 // maxChars 是**对话部分的净预算**（manifest / system / 固定文案已由调用方扣除）；
 // 省略说明行的长度也预先从预算里扣，避免「说明行不计预算」导致实际 prompt 超限。
+const TRANSCRIPT_LINE_CAP = 2000;
+const TRANSCRIPT_CAP_MARK = "…（中段已截断）…";
+// 超长单条（通常是助手长文本；工具结果入缓冲时已被截到 2000）保留头 + 尾：
+// 命令退出码、`Error:`、总结行都在尾部，只留头会把结论切掉。
+function capTranscriptLine(line, cap = TRANSCRIPT_LINE_CAP) {
+  if (line.length <= cap) return line;
+  const keep = Math.max(0, cap - TRANSCRIPT_CAP_MARK.length);
+  const head = Math.ceil(keep * 0.65);
+  const tail = keep - head;
+  return `${line.slice(0, head)}${TRANSCRIPT_CAP_MARK}${tail > 0 ? line.slice(-tail) : ""}`;
+}
+
 function buildTranscript(items, maxChars) {
   const fmt = (x) => `[${x.role === "user" ? "用户" : x.role === "tool" ? "工具" : "助手"}] ${x.text}`;
   const lines = items.map(fmt);
@@ -3105,25 +3300,46 @@ function buildTranscript(items, maxChars) {
   const note = `\n（本回合共 ${items.length} 条消息，按 ${maxChars} 字符预算省略了部分工具输出/助手说明；用户消息只截断不省略）`;
   let budget = Math.max(0, maxChars - note.length);
   const kept = new Map();
-  // 用户消息全部保留：旧版只保证最新一条，其余用户消息可能被静默跳过，而游标照样前进
-  // → 永久丢事实且 droppedUnextracted 为 0。这里超预算时按条平分额度并显式截断。
+  const capped = lines.map((line, i) => (items[i].role === "user" ? line : capTranscriptLine(line)));
+  // 第一步：所有用户消息都保留。用户消息整条被丢 = 游标照常前进、事实永久漏抽，
+  // 所以先按条平分额度（每条至少留几个字符 + …），再谈尾段/中段。
   const userIdx = [];
   for (let i = 0; i < items.length; i++) if (items[i].role === "user") userIdx.push(i);
   if (userIdx.length) {
     const sum = userIdx.reduce((n, i) => n + lines[i].length + 1, 0);
-    const share = sum > budget ? Math.max(40, Math.floor(budget / userIdx.length)) : Infinity;
+    let share = sum > budget ? Math.max(2, Math.floor(budget / userIdx.length)) : Infinity;
     for (const i of userIdx) {
-      let text = lines[i];
-      if (text.length + 1 > share) text = `${text.slice(0, Math.max(24, share - 1))}…（用户消息已截断）`;
+      let text = capped[i];
+      if (text.length + 1 > share) {
+        const avail = Math.max(1, share - 1);
+        const suffix = "…（用户消息已截断）";
+        text =
+          avail > suffix.length + 8
+            ? `${text.slice(0, avail - suffix.length)}${suffix}`
+            : `${text.slice(0, Math.max(1, avail - 1))}…`;
+      }
       kept.set(i, text);
       budget -= text.length + 1;
+      if (budget < 0) budget = 0;
     }
   }
-  for (let i = 0; i < items.length && budget > 0; i++) {
-    if (kept.has(i)) continue;
-    if (lines[i].length + 1 > budget) continue;
-    kept.set(i, lines[i]);
-    budget -= lines[i].length + 1;
+  // 第二步：尾部优先（最新用户消息之后的非用户消息，从最新往回），再补更早的中段。
+  // 没有用户消息时也从最新往回——否则末条（通常正是结论）永远选不中。
+  let lastUser = -1;
+  for (let i = 0; i < items.length; i++) if (items[i].role === "user") lastUser = i;
+  const order = [];
+  if (lastUser >= 0) {
+    for (let i = items.length - 1; i > lastUser; i--) order.push(i);
+    for (let i = lastUser - 1; i >= 0; i--) if (items[i].role !== "user") order.push(i);
+  } else {
+    for (let i = items.length - 1; i >= 0; i--) order.push(i);
+  }
+  for (const i of order) {
+    if (budget <= 0) break;
+    const line = capped[i];
+    if (line.length + 1 > budget) continue;
+    kept.set(i, line);
+    budget -= line.length + 1;
   }
   const out = [...kept.keys()].sort((a, b) => a - b).map((i) => kept.get(i));
   return out.join("\n") + note;
@@ -3307,6 +3523,13 @@ function applyExtraction(writes, cfg, cwd, sessionId) {
         }
         const file = assertInside(root, f);
         const rel = file.slice(dir.length + 1).replace(/\\/g, "/");
+        // 敏感段里的文件不是记忆：抽取（无人确认）绝不能归档它。
+        const forgetSeg = sensitiveMemorySegment(rel);
+        if (forgetSeg) {
+          w.skip = `sensitive segment ${forgetSeg}`;
+          debugLog("extract forget sensitive path", rel);
+          continue;
+        }
         const archiveDir = safeArchiveDir(dir);
         if (!archiveDir) {
           w.skip = "archive dir unsafe";
@@ -3348,6 +3571,14 @@ function applyExtraction(writes, cfg, cwd, sessionId) {
       }
       if (hit) {
         const file = assertInside(root, hit);
+        // replace 的 w.file 来自 refineReplaces，可能绕过 findMemoryFilesExact 的过滤：
+        // 落盘前统一再核一次敏感段。
+        const hitSeg = sensitiveMemorySegment(relInDir(dir, file));
+        if (hitSeg) {
+          w.skip = `sensitive segment ${hitSeg}`;
+          debugLog("extract skip sensitive target", relInDir(dir, file));
+          continue;
+        }
         // 目标记忆非 UTF-8/BOM 时同样拒绝改写：renderMemory 输出 UTF-8，重写会丢原始字节。
         const rawTarget = readUtf8Strict(file);
         if (rawTarget == null) {
@@ -3444,6 +3675,11 @@ function applyExtraction(writes, cfg, cwd, sessionId) {
       for (let n = 2; existsSync(join(dir, `${name}.md`)) || name === "memory"; n++) {
         name = `${base}-${n}`;
       }
+      if (!isSafeMemoryPath(`${name}.md`)) {
+        w.skip = "sensitive path";
+        debugLog("extract skip sensitive create", name);
+        continue;
+      }
       const file = assertInside(root, join(dir, `${name}.md`));
       atomicWrite(
         file,
@@ -3524,7 +3760,7 @@ function writeExtractState(cfg, patch) {
 // replace 是唯一破坏性路径：抽取模型只看得到标题/摘要，看不到旧正文，直接让它在盲状态下
 // 整段重写会丢掉旧记忆里仍然成立的其它事实。这里补一次聚焦调用：把旧正文给它，
 // 要求输出完整新正文；失败就跳过 replace（保留旧记忆），宁可不改也不改坏。
-// replace 的二次调用有独立 system prompt：EXTRACT_SYSTEM 要求输出 {"writes":[...]}，
+// replace 的二次调用有独立 system prompt：抽取 system 要求输出 {"writes":[...]}，
 // 两者混用会让真实模型按 writes 格式回答，导致 body 为空、replace 永远被跳过。
 const REWRITE_SYSTEM = [
   "你在维护一条长期记忆，用户明确纠正了其中的错误事实。",
@@ -3667,7 +3903,7 @@ function extractToolForget(cfg, cwd, target) {
 }
 
 // 多轮工具循环：每轮一次轻量调用，直到模型输出最终 writes 或轮数用尽。
-async function runMemoryAgent(ctx, cfg, selection, basePrompt, info) {
+async function runMemoryAgent(ctx, cfg, selection, basePrompt, info, system) {
   const rounds = Math.max(1, Math.min(8, cfg.autoExtractAgentRounds));
   // 总时限：单轮超时 × 2（至少 30s）。多轮不能让 headless 的 whenIdle 无限等下去。
   const deadline = Date.now() + Math.max(30000, cfg.autoExtractTimeoutMs * 2);
@@ -3689,7 +3925,7 @@ async function runMemoryAgent(ctx, cfg, selection, basePrompt, info) {
       {
         provider: selection.provider,
         model: selection.model,
-        system: AGENT_SYSTEM,
+        system: system || buildExtractSystem(cfg),
         messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
         maxTokens: 8000,
         temperature: 0.2,
@@ -3771,7 +4007,7 @@ function clipToolResultContent(content, maxChars = 2500) {
 //   2. 同参数重复调用短路（name+arguments 去重），否则白烧 token；
 //   3. 最后一轮不再声明工具，强制模型交最终 JSON；
 //   4. 没有可用工具（toolSet 被裁剪 / 老版本）时返回 null，调用方退回 JSON 动作模式。
-async function runMemoryToolAgent(ctx, cfg, selection, basePrompt, info) {
+async function runMemoryToolAgent(ctx, cfg, selection, basePrompt, info, system) {
   if (!info?.agent || typeof ctx.tools?.execute !== "function" || nativeToolsUnsupported) return null;
   const schemas = extractToolSchemas(ctx, info.agent);
   if (!schemas.length) return null;
@@ -3794,7 +4030,7 @@ async function runMemoryToolAgent(ctx, cfg, selection, basePrompt, info) {
       {
         provider,
         model,
-        system: AGENT_SYSTEM_TOOLS,
+        system: system || buildExtractSystem(cfg),
         messages: lastRound
           ? [
               ...messages,
@@ -3983,9 +4219,15 @@ async function runExtraction(ctx, cfg, selection, items, info) {
   // 预算口径：autoExtractMaxChars 覆盖整个 user prompt。system/尾句/包装行先扣，
   // 再给对话至少保留 min(2000, 一半) 额度，剩余才是 manifest 上限——manifest 不能无界，
   // 否则 200 字符地板会让总 prompt 明显超限。
-  const systemLen = cfg.autoExtractToolAgent
-    ? Math.max(AGENT_SYSTEM.length, AGENT_SYSTEM_TOOLS.length)
-    : EXTRACT_SYSTEM.length;
+  // v0.11：system 从 1.5KB 中文摘要变成复用 Memory 规则 + Notes，长度必须实测；
+  // 再留 200 字符余量（tool 请求里的 schema 走 tools 字段，但保守起见一起算）。
+  // 预算按「可能走的最长 system」算：开工具代理时 native 可能失败回退 legacy。
+  const sysNative = buildExtractSystem(cfg, "native");
+  const sysLegacy = buildExtractSystem(cfg, "legacy");
+  const sysNone = buildExtractSystem(cfg, "none");
+  const systemLen =
+    Math.max(cfg.autoExtractToolAgent ? sysNative.length : 0, cfg.autoExtractToolAgent ? sysLegacy.length : 0, sysNone.length) +
+    200;
   const overhead = systemLen + EXTRACT_TAIL.length + 80;
   const dialogueReserve = Math.min(2000, Math.floor(cfg.autoExtractMaxChars / 2));
   const manifest = trimManifestText(fullManifest, Math.max(0, cfg.autoExtractMaxChars - overhead - dialogueReserve));
@@ -3995,12 +4237,15 @@ async function runExtraction(ctx, cfg, selection, items, info) {
   let writes;
   if (cfg.autoExtractToolAgent) {
     // 优先真 tool-calling；工具不可用（被 preset 裁剪/老版本/无 agent）时退回 JSON 动作多轮。
-    const native = cfg.autoExtractNativeTools ? await runMemoryToolAgent(ctx, cfg, selection, basePrompt, info) : null;
+    // 两条路径各用各的 system：回退后必须带 `{"tool":"list"}` 协议说明。
+    const native = cfg.autoExtractNativeTools
+      ? await runMemoryToolAgent(ctx, cfg, selection, basePrompt, info, sysNative)
+      : null;
     if (native) {
       writes = native;
     } else {
       debugLog("extract native tools unavailable, fallback to JSON agent");
-      const result = await runMemoryAgent(ctx, cfg, selection, basePrompt, info);
+      const result = await runMemoryAgent(ctx, cfg, selection, basePrompt, info, sysLegacy);
       writes = parseExtraction(JSON.stringify(result), cfg.autoExtractMaxWrites);
     }
   } else {
@@ -4011,7 +4256,7 @@ async function runExtraction(ctx, cfg, selection, items, info) {
         model: selection.model,
         // 抽取是轻量 JSON 任务：不继承主回合的 reasoningEffort，避免推理 token 吃满
         // maxTokens 后正文为空（2026-12-05 headless 实测：只收到 usage/finish）。
-        system: EXTRACT_SYSTEM,
+        system: sysNone,
         messages: [{ role: "user", content: [{ type: "text", text: `${basePrompt}\n\n${EXTRACT_TAIL}` }] }],
         maxTokens: 8000,
         temperature: 0.2,
@@ -4616,27 +4861,59 @@ function nativeMemoryHeader(rootLabel) {
   ].join("\n");
 }
 
+// zcode.cjs buildMemoryNotesSection（fcc）逐字符复刻：Memory 段之后、索引块之前。
+// 原生无条件注入（文本自己声明「只有本会话有记忆目录时才适用」）；插件只在可写时注入，
+// 否则「怎么保存」的规则会与 writeEnabled=false 的承诺互相矛盾。
+const NATIVE_MEMORY_NOTES = [
+  "# Memory, notes and feedback",
+  "This adds to the Memory section and takes precedence over it. The rules about saving apply only if this session has a directory for saving memories.",
+  "",
+  "Save only what is applicable and durable:",
+  "applicable: it would directly change your behavior in future sessions, such as an approach the user corrected or steered you away from, or a standing preference they expressed. Not ambient code context or state.",
+  "durable: it applies to multiple future sessions and tasks, not just this one. Not transient task plans or status. If you are uncertain whether something is durable, assume it is not and do not save it.",
+  "",
+  "Avoid saving an unnecessary record of completed work (commits, merges, review outcomes, status summaries). Pointers to external resources and environment facts the user would otherwise have to restate are still worth saving.",
+  "",
+  "Don't overindex on soft feedback - give it the appropriate weight based on the context, and if you can't tell whether it's an instruction or just a comment, ask once but carry on. When saving feedback, record the specifics (what, who, when, why, scope) and label your own interpretations as yours.",
+  "",
+  "Same for your notes - if they contain some caution or limitation, question whether the reason still holds and drop it if not. This isn't a reason to take risky, irreversible, destructive actions without confirmation though, and an old or general go-ahead doesn't count as confirmation, so if the caution is about these kinds of actions then keep it until a human gives confirmation (even if you wrote it yourself).",
+  "",
+  "Don't create planning, decision, or analysis documents unless the user asks for them \u2014 work from the context, not intermediate files.",
+].join("\n");
+
 // zcode.cjs buildInstructionSourceFile 的渲染形状 + j2n 类型串。
 function nativeIndexBlock(memoryIndexPath, formatted) {
   return `Contents of ${memoryIndexPath} (user's auto-memory, persists across conversations):\n\n${formatted}`;
 }
 
-function buildNativeMemorySection(c, dirs, cwd) {
+function buildNativeMemorySection(c, dirs, cwd, hasWriteTools = true) {
   // Memory 段里的「write to it directly」必须指向插件真正会写入的目录：
   // 不能是 fallbackCwd（只读）或 memories/projects（所有项目的父目录，collect 读不到）。
   const globalDir = (dirs.find((d) => d.scope === "global") || {}).dir;
   const rootLabel = c.injectProject
     ? projectWriteDirPath(c, cwd)
     : globalDir || join(expandHome(c.memoriesRoot), "global", "memory");
-  const header = c.writeEnabled
-    ? nativeMemoryHeader(rootLabel)
-    : [
+  // 只读的三种来源分开写：配置关写、本会话没有 Write/Edit 工具。后者若仍用原生
+  // 全文（write to it directly with the Write tool），会与同快照里的 agent memory
+  // 只读说明自相矛盾，也会把模型推向调用不存在的工具。
+  const header = !c.writeEnabled
+    ? [
         "# Memory",
         "",
         "Memory is read-only in this session (`writeEnabled=false`). Use the index below to open memories; " +
           "do not create, update, or delete memory files.",
-      ].join("\n");
-  const parts = [header];
+      ].join("\n")
+    : hasWriteTools
+      ? nativeMemoryHeader(rootLabel)
+      : [
+          "# Memory",
+          "",
+          "Memory is read-only in this session (no Write/Edit tool is available). Use the index below to open " +
+            "memories; do not attempt to create, update, or delete memory files.",
+        ].join("\n");
+  // Notes 是「怎么保存」的规则：只读（配置关写或没有写工具）时不注入。
+  const canSave = c.writeEnabled && hasWriteTools;
+  const parts = canSave ? [header, NATIVE_MEMORY_NOTES] : [header];
   for (const { dir, scope } of dirs) {
     // 原生只有一个项目记忆根，没有 global 层：native 风格不注入 global 索引，
     // 否则模型会把 ZCode 永远不会加载的全局记忆当成项目事实。
@@ -4812,7 +5089,7 @@ function agentMemoryRoot(cfg, cwd, name) {
 
 const agentMemoryReady = new Set();
 
-function buildAgentMemorySection(c, context) {
+function buildAgentMemorySection(c, context, hasWriteTools) {
   if (!c.agentMemoryEnabled || !c.agentMemoryScope) return "";
   // 只读模式不注入「写记忆」提示（提示里的 write directly 会把模型推向被拒的写操作）。
   if (!c.writeEnabled) return "";
@@ -4845,18 +5122,44 @@ function buildAgentMemorySection(c, context) {
   }
   const idx = formatMemoryIndexBody(raw);
   const rootWithSep = root.endsWith(sep) ? root : `${root}${sep}`;
-  // 路径可能含 $& / $' / $`：必须用函数替换，字符串替换会被当成替换模式。
-  const body = NATIVE_AGENT_MEMORY.replace("<MEMORY_ROOT>/", () => rootWithSep).replace(
-    "<SCOPE_GUIDANCE>",
-    () => NATIVE_AGENT_SCOPE[c.agentMemoryScope],
-  );
+  // 工具可达性：restricted preset 可能没有 Write/Edit（探针见 agentHasWriteTools）。
+  // 这时不要教「write to it directly with the Write tool」——模型会去调不存在的工具。
+  // 也不整段跳过：索引仍有价值，给一段诚实的只读说明。
+  const body = hasWriteTools
+    ? // 路径可能含 $& / $' / $`：必须用函数替换，字符串替换会被当成替换模式。
+      NATIVE_AGENT_MEMORY.replace("<MEMORY_ROOT>/", () => rootWithSep).replace(
+        "<SCOPE_GUIDANCE>",
+        () => NATIVE_AGENT_SCOPE[c.agentMemoryScope],
+      )
+    : [
+        "# Persistent Agent Memory",
+        "",
+        `You have a persistent, file-based memory system at \`${rootWithSep}\`. This session has no Write/Edit tool, so it is read-only here: do not attempt to save or modify these files. The index below is still available as context.`,
+      ].join("\n");
   return [
     body,
     "",
     "## MEMORY.md",
     "",
-    idx || "Your MEMORY.md is currently empty. When you save new memories, they will appear here.",
+    idx ||
+      (hasWriteTools
+        ? "Your MEMORY.md is currently empty. When you save new memories, they will appear here."
+        : "Your MEMORY.md is currently empty."),
   ].join("\n");
+}
+
+// 探针：本会话的 agent 是否声明了文件写工具（Write/Edit/apply_patch）。
+// 拿不到 schemas（老版本 DSH / 无 agent）时按「可达」处理，保持 v0.10 行为。
+function agentHasWriteTools(ctx, agent) {
+  try {
+    if (!agent || typeof ctx?.tools?.schemas !== "function") return true;
+    const names = new Set((ctx.tools.schemas(agent) || []).map((s) => String(s?.name || "").toLowerCase()));
+    if (!names.size) return false;
+    for (const n of STAMP_TOOLS) if (names.has(n)) return true;
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 export function apply(ctx, config) {
@@ -4889,7 +5192,14 @@ export function apply(ctx, config) {
   const memoizePromptText = (fn) => {
     let last = { key: "", text: "", at: 0 };
     return (context) => {
-      const key = promptMemoKey(readCfg(), context);
+      // native Memory 段与 agent memory 段是否含「用 Write 直接写」取决于本会话工具集；
+      // 同 cwd/preset 的两个会话（不同权限模式）在 200ms 内先后求值时不能互相串文本。
+      const c = readCfg();
+      const toolDependent = c.writeEnabled && (c.promptStyle === "native" || c.agentMemoryEnabled);
+      const baseKey = promptMemoKey(c, context);
+      const key = baseKey && toolDependent
+        ? `${baseKey}|wt${agentHasWriteTools(ctx, context?.agent) ? 1 : 0}`
+        : baseKey;
       // 空 key（禁用/子代理/stat 失败）不缓存：否则两次不同会话的求值会串文本。
       if (!key) return fn(context);
       const now = Date.now();
@@ -4935,11 +5245,11 @@ export function apply(ctx, config) {
       const dirs = scopes(c.memoriesRoot, cwd, c);
       // upgraded: persistent agent memory 是另一套子系统（ZCode # Persistent Agent Memory），
       // 与 MEMORY.md 索引并行注入；默认关，按 agent 开启。
-      const agentSection = buildAgentMemorySection(c, context);
+      const agentSection = buildAgentMemorySection(c, context, agentHasWriteTools(ctx, context?.agent));
       // 原生风格：Memory 段 + `Contents of <MEMORY.md>` 索引块（原生裁剪/WARNING 文案）。
       // indexBudgetChars / indexMaxLines 不再参与（原生是每文件 200 行 / 25k 字符）。
       if (c.promptStyle === "native") {
-        const native = buildNativeMemorySection(c, dirs, cwd);
+        const native = buildNativeMemorySection(c, dirs, cwd, agentHasWriteTools(ctx, context?.agent));
         return agentSection ? `${agentSection}\n\n${native}` : native;
       }
       // 全新机器（尤其没装 ZCode）第一次运行时，记忆根目录和 MEMORY.md 都还不存在。

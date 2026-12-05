@@ -868,3 +868,96 @@ esources\glm\zcode.cjs` 的原生实现。
 ### 23.4 测试
 
 新增 `context-memo`（同 cwd 不同 preset 不串、跨 cwd、子代理）、`sandbox-grants`（一次注册/换根/关闭撤权/卸载清理/服务缺失）、`native-tools-edge`（重复 id/partial/抛错/无 block/abort/8→6/旧版回退）、`save-append-edges`（无换行/CRLF/GBK/BOM/symlink/同名 upsert）。`npm test` 十一套全过；`context-memo` 与 `sandbox-grants` 对 `00ba1b6` 均能复现失败（2 条 / 6 条断言），修复后全过。
+
+---
+
+## 24. 第十一轮：NEXT-v0.11 五项落地（v0.11.0，2026-12-05）
+
+基线 `5b2be0d` / 0.10.1。范围按用户确认的 P0+P1：A、B 提示词级对齐，C、D、E 集成/边界补齐。
+
+### 24.1 改动
+
+| 项 | 改动 | 关键位置 |
+|---|---|---|
+| A | 逐字符复刻原生 `# Memory, notes and feedback`（`NATIVE_MEMORY_NOTES`），在 Memory 段之后、索引块之前注入；`writeEnabled=false` 不注入；`promptStyle=plugin` 不重复（已有中文等价） | `NATIVE_MEMORY_NOTES`、`buildNativeMemorySection` |
+| B | `EXTRACT_MEMORY_RULES`（类型 + `<when_to_save>` + body_structure + 不要存 + frontmatter 模板，去掉 Write/mkdir 机制描述，换成「只能交最终 writes JSON」）+ `NATIVE_MEMORY_NOTES` + 工具段 + `EXTRACT_JSON_RULES`（固定末尾）。`buildExtractSystem(cfg)` 一次构造，native/legacy/单 JSON 三条路径共用；`runExtraction` 用实测长度 + 200 预留做 systemLen 预算 | `EXTRACT_MEMORY_RULES`、`buildExtractSystem`、`runMemoryToolAgent`/`runMemoryAgent`/`runExtraction` |
+| C | `registerSandboxGrants` 多目录：`memoriesRoot` + （开启 agent memory 时）对应 scope 根。user → `<agentMemoryStorageRoot>/agent-memory/<agent>`；project/local → `session.header.cwd/.zcode/agent-memory[-local]/<agent>`（核对过原生 `jgc` 用 workspaceRoot，而 DSH 的 workspaceRoot 即 calling session 的 immutable cwd）。Map 改 `{key, dirs, dispose:[fn]}`，换根/换 scope/关开关/卸载逐个撤权。`ctx.tools.schemas(agent)` 无 Write/Edit 时，agent memory 段改注入只读说明 | `registerSandboxGrants`、`agentHasWriteTools`、`buildAgentMemorySection` |
+| D | 默认窗口 24→48；`buildTranscript` 改为尾部优先：最新用户消息 → 其后内容（从最新往回）→ 旧用户消息 → 中段（最早优先）；单条非用户消息先按 2k 截断；省略说明行仍在预算内。`extractWindowFor` 的连续性/3× 扩展不变 | `DEFAULTS.autoExtractMaxMessages`、`buildTranscript` |
+| E | 复刻 `T5a`/`x5a`/`k5a` 新增 `isSafeMemoryPath`/`sensitiveMemorySegment`/`normalizeSensitiveSegment`。接入：`memory_update/delete` 的 `rel`（含绝对路径/`..`）、`findMemoryFilesExact`（防部分匹配命中）、抽取 create/update/forget、`memory_save` slug、`stampExternalWrites`（不补戳）、`registerSubagentGuard`（主代理也 deny）、`memory_reindex`（不补行）。字符类比原生多收 U+200B | 敏感路径守卫一节 |
+
+### 24.2 测试
+
+`npm test` 十五套全过（新增 `memory-notes`、`extract-system`、`sensitive-path`、`extract-window`，扩展 `sandbox-grants`）。
+
+对旧基线 `5b2be0d` 自证（全部 FAIL，锁得住回归）：
+
+```
+memory-notes old-exit=1
+extract-system old-exit=1
+sensitive-path old-exit=1
+extract-window old-exit=1
+sandbox-grants old-exit=1
+```
+
+`extract-system` 实测 system 长度：native-tools 4131、legacy-json 4383、single-json 4006（≤4500，JSON 契约在最后 300 字符内）。
+
+### 24.3 真实 headless（2026-12-05）
+
+隔离 `memoriesRoot` + `--patch`，`DSH_PERMISSION_MODE=workspace-write`，`ZCODE_MEMORY_DEBUG=1`，共 6 次：
+
+- `prompt channel context current-date` / `zcode-memory`：注入通道正常。
+- `sandbox grant <session> D:\zcode文件\_tmp\v11-mem`：授权正常。
+- 直写路径：模型用 Write 写 `release-command.md` → `stamped external memory writes [...]`（E 的守卫未误伤合法路径）。
+- 抽取路径：`extract native tools memory_recall,memory_read,memory_list` → `llm done {chars:13}` → `extract {writes:0}` → `extract ok {seq}`（新 system 被真实路由接受；该次模型判断无值得保存内容）。
+- 其余几次（含 `read-only` 权限模式）模型都直接调 `memory_save`，`lastSkipReason=direct-write`——按设计跳过抽取。
+
+> 说明：本轮真实运行覆盖了 system/tools/游标/授权/补戳；`extract applied` 分支仍由单测（`extract`、`extract-window`）覆盖——真实模型 6 次里要么直写、要么判空。
+
+### 24.4 已知边界（本轮新增）
+
+- restricted preset 只降级 agent memory 段；native `# Memory` 段仍逐字符含「write … with the Write tool」。
+- 敏感段守卫拒绝主代理直写记忆根内 `.git/hooks/node_modules/.zcode/skills` 等路径（比原生的「退回普通权限」更严格）；`.zcode` 在集合里，但守卫只看记忆根内 rel，不会误伤 `<cwd>/.zcode/agent-memory*` 授权目录本身。
+- U+200B（ZWSP）是原生字符类之外的一处加固，其余与 `T5a` 一致。
+- 抽取 system 从 1.5KB 中文摘要变为 ~4KB 英文规则 + Notes：manifest/对话预算相应变少（`autoExtractMaxChars` 未变）。
+
+### 24.5 三个独立审查代理（cc2824c）与修复
+
+审查对象 `cc2824c`，三个内置代理并行、只读（探针放 %TEMP%）。结论：
+
+| 代理 | 结论 |
+|---|---|
+| 逐条正确性 | A/B/C/D/E 主路径全部核对通过（含 Notes 1710 字符逐字符一致、system 三路径长度与尾部契约、`jgc`/workspaceRoot 证据、窗口连续性/游标、`k5a` 20 项集合）；9 条问题，其中 7 条为实现/文档缺陷 |
+| 对抗新风险 | 10 条（1 条 P1、4 条 P2、5 条 P3）：积压用户消息被整条丢弃、回退 system 错用 native 协议、授权部分失败不重试、standard preset 无谓扩权、只读矛盾、僵尸条目、2k 截断砍尾、无 user 窗口丢末条、system 吃穿小预算、save 守卫不可达 |
+| 边界实测 | A 24/24、B 48/48、C 31/31、D 47/49、E 91/91；唯一真实根因是「超长用户消息被整条丢弃」（P2），与风险代理第 1 条同源 |
+
+#### 修复（并入 v0.11.0 发布，未单独发 v0.11.1）
+
+| 问题 | 修法 |
+|---|---|
+| D P1/P2：积压/超长用户消息整条丢；无 user 窗口丢末条 | `buildTranscript` 重写：先按用户条数平分额度（每条至少留片段 + `…`），保证「只截断不省略」；尾部内容从最新往回；无 user 时也从末条往回；超长非用户消息改「头 65% + 尾」保留（命令退出码/`Error:` 在尾部） |
+| B P2：native→legacy 回退拿到 native 工具段 | `buildExtractSystem(cfg, mode)`；`runExtraction` 分别构造 native/legacy/none，回退时传 legacy（含 `{"tool":"list"}` 协议）；`systemLen` 取三者最大值 + 200 |
+| C P2：部分授权失败不重试 | grant 状态按已授目录计算 `missing`；同 key 下重试失败目录；一个都没授成功则不记状态、整体重试 |
+| C P2：standard preset 无谓建目录/扩权 | `grantDirs` 与 `buildAgentMemorySection` 同条件：`agentMemoryName` 与 preset 不匹配、或 name 为空（standard）则不授、不 mkdir |
+| A/C P3：无 Write 工具时 native Memory 段仍教用 Write | `buildNativeMemorySection(..., hasWriteTools)`：无写工具时换只读说明、不注入 Notes；memo key 的 `wt` 维度扩到 native 风格 |
+| E P3：敏感段条目「可见可读、不可改删」 | `walkMd` 跳过敏感段目录（list/read/recall/viewer/reindex 一致）；reindex 把指向敏感段的索引行按悬空清掉 |
+| E P3：stamp 是「跳过」而非「拒绝」 | 保持 post-execute 只能跳过（写入已发生），拒绝由 pre-execute 完成；文档与测试按此口径 |
+| 文档 | README:9 版本行更新；新增「没有写工具时的只读降级」「敏感段只读侧也隐藏」「抽取 system 的最小预算」三条限制；HANDOFF 本节 |
+
+#### 修复后测试
+
+`npm test` 十五套全过；四套新增用例对 `cc2824c` 自证 FAIL：
+
+```
+extract-window  cc2824c-exit=1  （超长/积压用户消息）
+extract-system  cc2824c-exit=1  （回退 legacy 协议）
+sandbox-grants  cc2824c-exit=1  （部分失败重试、standard 不扩权、native 只读降级）
+sensitive-path  cc2824c-exit=1  （read/list 不再返回敏感段条目）
+```
+
+真实 headless 复验（修复后）：`prompt channel context`、`sandbox grant`、直写补戳正常；`extract native tools` 仍在旧 bug 场景下被触发。
+
+#### 保留为已知边界
+
+- `autoExtractMaxChars ≤ ~4.2k` 时 system 本身会吃穿预算（已写进 README）。
+- post-execute 无法拒绝已发生的写，只能不补戳；拒绝在 pre-execute。
+- 敏感段目录名（如 `config/`）作为普通记忆子目录同样会被隐藏/拒绝——与原生「敏感段不当记忆」一致。
