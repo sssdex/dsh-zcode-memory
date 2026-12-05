@@ -1078,10 +1078,23 @@ function splitFlowPairs(s) {
   const out = [];
   let depth = 0;
   let quote = "";
+  let escapeNext = false;
   let cur = "";
   let lastSig = "";
   for (const ch of String(s || "")) {
     if (quote) {
+      // 双引号串里的反斜杠转义：`\"` 不闭合（复查 P2）。
+      if (quote === '"' && ch === "\\") {
+        cur += ch;
+        escapeNext = true;
+        continue;
+      }
+      if (escapeNext) {
+        cur += ch;
+        escapeNext = false;
+        lastSig = ch;
+        continue;
+      }
       cur += ch;
       if (ch === quote) {
         quote = "";
@@ -2375,6 +2388,7 @@ function registerWriteTools(ctx, readCfg) {
               lastError: { type: "string" },
               lastSkipReason: { type: "string" },
               lastSkipAt: { type: "string" },
+              lastLimit: { type: "string" },
               lastCwd: { type: "string" },
               droppedUnextracted: { type: "number" },
               droppedThroughSeq: { type: "number" },
@@ -2433,6 +2447,7 @@ function registerWriteTools(ctx, readCfg) {
         lastError: String(ex.lastError || ""),
         lastSkipReason: String(ex.lastSkipReason || ""),
         lastSkipAt: String(ex.lastSkipAt || ""),
+        lastLimit: String(ex.lastLimit || ""),
         lastCwd: String(ex.lastCwd || ""),
         droppedUnextracted: Number(ex.droppedUnextracted) || 0,
         droppedThroughSeq: Number(ex.droppedThroughSeq) || 0,
@@ -2455,6 +2470,8 @@ function registerWriteTools(ctx, readCfg) {
       if (extract.lastSkipReason) {
         bits2.push(`跳过（${extract.lastSkipReason}）@ ${localStamp(extract.lastSkipAt)}`);
       }
+      // 续抽触顶/时限：与「跳过」区分开——这一段是「还没抽」，不是「这轮不该抽」。
+      if (extract.lastLimit) bits2.push(`续抽触顶（${extract.lastLimit}）`);
       if (extract.consecutiveFailures > 0) bits2.push(`连续失败 ${extract.consecutiveFailures} 次`);
       if (extract.lastError) bits2.push(`错误：${extract.lastError}`);
       // 逐条 skip 原因只在 debug 里会丢：状态摘要里点名被跳过的写入。
@@ -3441,17 +3458,24 @@ function seedLogFromHistory(st, session, cfg) {
   // 事件从 seq === inherited 开始，所以 from = inherited - 1（保留 seq >= inherited）。
   const forkCut = header.isSeeded ? inherited : 0;
   if (forkCut > 0) from = Math.max(from, forkCut - 1);
-  if (!(from > 0)) {
+  if (!(st.cursorSeq > 0)) {
+    // 无持久化游标：只回看最近一窗。fork 会话的下限是 inherited（父前缀不重抽），
+    // 不能从 inherited 一路把分叉后的全部历史都当 seed（复查 P3）。
+    const floor = forkCut > 0 ? forkCut - 1 : 0;
     let count = 0;
     for (let i = events.length - 1; i >= 0; i--) {
       if (!recognized(events[i])) continue;
+      const sSeq = Number(events[i]?.seq) || 0;
+      if (sSeq <= floor) continue;
       count += 1;
       if (count >= maxMessages) {
-        from = Math.max(0, (Number(events[i]?.seq) || 0) - 1);
+        from = sSeq - 1;
         break;
       }
     }
+    if (!(from > floor)) from = floor;
   }
+  const liveSeqs = new Set(st.items.map((x) => x.seq));
   const seeded = [];
   for (const ev of events) {
     try {
@@ -3460,8 +3484,13 @@ function seedLogFromHistory(st, session, cfg) {
       if (type === "turn/start") {
         // 即使 seq <= from 也要应用：游标可能落在回合中间，不恢复 st.turn 会把后面的用户消息
         // 记到 turn 0，导致 userScore 缺失、整轮被误判 short-prose 跳过（复查 P2-2）。
-        st.turn = Number(ev.data?.turn) || st.turn;
-        st.turnStartSeq = seq || st.turnStartSeq;
+        // 但不能把 live 已推进的回合号回滚（否则 trim 的分回合裁剪会漏掉 live 项）——
+        // 只允许单调递增，并同步 turnStartSeq。
+        const t = Number(ev.data?.turn) || 0;
+        if (t > st.turn) {
+          st.turn = t;
+          st.turnStartSeq = seq || st.turnStartSeq;
+        }
         continue;
       }
       if (seq <= from) continue;
@@ -3470,7 +3499,8 @@ function seedLogFromHistory(st, session, cfg) {
         const text = contentText(ev.data?.content);
         if (!text) continue;
         seeded.push({ seq, turn: st.turn, role: "user", text });
-        st.userScore.set(st.turn, (st.userScore.get(st.turn) || 0) + proseScore(text));
+        // 无 firstLiveSeq 的兜底路径会把 live 段也当 seed：同一条不能重复计分。
+        if (!liveSeqs.has(seq)) st.userScore.set(st.turn, (st.userScore.get(st.turn) || 0) + proseScore(text));
       } else if (type === "assistant/message") {
         const text = contentText(ev.data?.message?.content);
         if (!text) continue;
@@ -3522,10 +3552,10 @@ const TRANSCRIPT_CAP_MARK = "…（中段已截断）…";
 const EXTRACT_CONTINUATION_MAX_PASSES = 12;
 const EXTRACT_CONTINUATION_DEADLINE_MS = 300000;
 // 缓冲上限（复查 P2）：窗口 48 时若只留 3×=144 条，500 条的长回合会在首次抽取前就丢掉
-// 356 条头部（还没抽过却已删除）。当前回合的**未抽取**消息放宽到 12× 窗口（=12 窗续抽），
-// 超出才记账丢弃；更老的回合仍按 3× 保守裁剪。
+// 356 条头部（还没抽过却已删除）。当前回合的**未抽取**消息放宽到 12× 窗口（=12 窗续抽）；
+// 字符上限同理（每窗 prompt 预算 × 12），否则 2000 字符的工具结果仍会在抽取前被成批丢弃。
 const EXTRACT_CURRENT_TURN_FACTOR = 12;
-const EXTRACT_CURRENT_TURN_CHARS_FACTOR = 6;
+const EXTRACT_CURRENT_TURN_CHARS_FACTOR = 12;
 // 超长单条（通常是助手长文本；工具结果入缓冲时已被截到 2000）保留头 + 尾：
 // 命令退出码、`Error:`、总结行都在尾部，只留头会把结论切掉。
 function capTranscriptLine(line, cap = TRANSCRIPT_LINE_CAP) {
@@ -3542,8 +3572,8 @@ function buildTranscript(items, maxChars) {
   const total = lines.reduce((n, l) => n + l.length + 1, 0);
   if (total <= maxChars) return { text: lines.join("\n"), used: items.length };
   const noteFor = (used) =>
-    `\n（本回合/积压共 ${items.length} 条消息，按 ${maxChars} 字符预算本次只带前 ${used} 条；` +
-    `余下 ${items.length - used} 条由续抽继续，不会丢）`;
+    `\n（本次窗口带前 ${used} 条（共 ${items.length} 条），按 ${maxChars} 字符预算截断/续抽；` +
+    `余下部分由后续窗口继续。若回合本身超出缓冲上限，更早的消息会记入 droppedUnextracted，不会静默消失）`;
   // 预留说明行（used 越小时「余下」位数越多，多留 4 字符）。
   let budget = Math.max(0, maxChars - noteFor(items.length).length - 4);
   const out = [];
@@ -3560,10 +3590,20 @@ function buildTranscript(items, maxChars) {
       continue;
     }
     // 放不下：截断当前条（保留一部分，游标可以安全越过它），然后收尾。
+    // 非用户行若已被 capTranscriptLine 处理（含中段截断标记），二次截断也要保住尾部：
+    // 退出码 / `Error:` / 总结行在尾部，只留头会把结论切掉（复查 P2）。
     const cut = items[i].role === "user" ? USER_CUT : LINE_CUT;
     const avail = Math.max(0, budget - 1);
     if (avail > cut.length + 8) {
-      out.push(`${line.slice(0, avail - cut.length)}${cut}`);
+      let piece;
+      if (items[i].role !== "user" && line.includes(TRANSCRIPT_CAP_MARK)) {
+        const keep = avail - cut.length;
+        const tail = Math.min(Math.floor(keep * 0.35), 40);
+        piece = `${line.slice(0, keep - tail)}${cut}${tail > 0 ? line.slice(-tail) : ""}`;
+      } else {
+        piece = `${line.slice(0, avail - cut.length)}${cut}`;
+      }
+      out.push(piece);
       used = i + 1;
     } else if (!out.length) {
       // 第一条就超预算：保证至少带一条，宁可只剩标记（否则 used=0 会让窗口永远原地打转）。
