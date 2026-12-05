@@ -3231,6 +3231,8 @@ function sessionLog(session) {
       extracting: false,
       // 游标持久化（按 sessionId）：同一会话进程重启/恢复后，已抽取过的区间不会重抽。
       cursorSeq: readPersistedCursor(session),
+      // G2：恢复的会话 seed 事件不会重放 session/event，缓冲要自己从持久化日志补一次。
+      seeded: false,
       lastExtractAt: 0,
       extractFailures: 0,
       pending: null,
@@ -3297,6 +3299,91 @@ function trimSessionLog(st, maxMessages, maxChars) {
     total -= x.text.length;
     dropped(x);
   }
+}
+
+// ===================== G2：重启/恢复后的未抽取区间 =====================
+// 恢复的会话把持久化日志作为 seed 装进 session（snapshotEvents 可读），但 DSH 不会为
+// seed 重放 session/event，所以缓冲在重启后是空的：上一进程没来得及抽的尾部会永久丢。
+// 这里在首个 turn-stopping 时从「seed 段」（seq < firstLiveSeq）重建一次缓冲：
+// - 有持久化游标：只补游标之后的区间，不重抽已覆盖部分；
+// - 没有游标（插件首次接管一段已有历史）：只回看最近一窗，避免把陈年历史全送进模型。
+function seedLogFromHistory(st, session, cfg) {
+  if (st.seeded) return;
+  st.seeded = true;
+  const seedEnd = Number(session?.firstLiveSeq) || 0;
+  if (!(seedEnd > 0) || typeof session?.snapshotEvents !== "function") return;
+  let events;
+  try {
+    events = session.snapshotEvents(0, seedEnd);
+  } catch {
+    return;
+  }
+  if (!Array.isArray(events) || !events.length) return;
+  const recognized = (ev) => {
+    const t = String(ev?.type || "");
+    return t === "turn/start" || t === "user/message" || t === "assistant/message" || t === "tool/call" || t === "tool/result";
+  };
+  const maxMessages = cfg.autoExtractMaxMessages;
+  let from = st.cursorSeq > 0 ? st.cursorSeq : 0;
+  if (!(st.cursorSeq > 0)) {
+    let count = 0;
+    for (let i = events.length - 1; i >= 0; i--) {
+      if (!recognized(events[i])) continue;
+      count += 1;
+      if (count >= maxMessages) {
+        from = Math.max(0, (Number(events[i]?.seq) || 0) - 1);
+        break;
+      }
+    }
+  }
+  const seeded = [];
+  for (const ev of events) {
+    try {
+      const type = String(ev?.type || "");
+      const seq = Number(ev?.seq) || 0;
+      if (seq <= from) continue;
+      if (type === "turn/start") {
+        st.turn = Number(ev.data?.turn) || st.turn;
+        st.turnStartSeq = seq || st.turnStartSeq;
+      } else if (type === "user/message") {
+        if (ev.data?.source?.kind !== "user") continue;
+        const text = contentText(ev.data?.content);
+        if (!text) continue;
+        seeded.push({ seq, turn: st.turn, role: "user", text });
+        st.userScore.set(st.turn, (st.userScore.get(st.turn) || 0) + proseScore(text));
+      } else if (type === "assistant/message") {
+        const text = contentText(ev.data?.message?.content);
+        if (!text) continue;
+        seeded.push({ seq, turn: Number(ev.data?.turn) || st.turn, role: "assistant", text });
+      } else if (type === "tool/call") {
+        const callId = String(ev.data?.callId || "");
+        const name = String(ev.data?.name || "");
+        if (callId && name) st.toolNames.set(callId, name);
+        if (name && isMemoryWriteCall(name, ev.data?.arguments, expandHome(cfg.memoriesRoot), session?.header?.cwd)) {
+          st.memWrite.add(Number(ev.data?.turn) || st.turn);
+        }
+      } else if (type === "tool/result") {
+        const text = contentText(ev.data?.message?.content);
+        if (!text) continue;
+        const name = st.toolNames.get(String(ev.data?.message?.toolCallId || "")) || "tool";
+        seeded.push({
+          seq,
+          turn: Number(ev.data?.turn) || st.turn,
+          role: "tool",
+          name,
+          text: `[${name}] ${text}`.slice(0, 2000),
+        });
+      }
+    } catch {
+      /* 单条坏事件不影响整体 */
+    }
+  }
+  if (!seeded.length) return;
+  // 与重启后先到的 live 事件合并：seed 段 seq 一定更小，前置后按 seq 排一次。
+  if (st.items.length) st.items = [...seeded, ...st.items].sort((a, b) => a.seq - b.seq);
+  else st.items = seeded;
+  trimSessionLog(st, maxMessages, cfg.autoExtractMaxChars);
+  debugLog("extract seeded history", { events: seeded.length, from, cursor: st.cursorSeq });
 }
 
 // 抽取 prompt 的对话部分：预算内优先保住「最新用户消息 + 其后内容」（v0.11 长回合），
@@ -4625,6 +4712,8 @@ function registerAutoExtract(ctx, readCfg) {
       if (!st) return;
       // 没有 cwd 时不写：resolveWriteDir 会退回进程 cwd，可能把记忆写进错误项目。
       if (!session.header?.cwd) return;
+      // G2：恢复的会话 seed 事件不会重放 session/event——首个回合关闭时补一次历史缓冲。
+      seedLogFromHistory(st, session, c);
       const turn = Number(payload.turn) || st.turn;
       const turnItems = st.items.filter((x) => x.turn === turn);
       const turnLastSeq = turnItems.length
