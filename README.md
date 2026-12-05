@@ -6,7 +6,7 @@
 
 在 DeepSeek Harness 里**读写** ZCode / WorkBuddy 的文件式长期记忆（零依赖、无构建）。
 
-> v0.10.0 已把索引迁到 `systemPrompt.context`（M1 计划见 [NEXT-v0.10.md](./NEXT-v0.10.md)）：记忆目录写授权、真 tool-calling 抽取代理、跨进程纯追加索引、日期段默认关闭均已落地并实测。
+> v0.10.1 已落地 `systemPrompt.context` 索引、记忆目录写授权、真 tool-calling 抽取、O_APPEND 索引，并完成三方审查修复（[NEXT-v0.10.md](./NEXT-v0.10.md)、HANDOFF 第 22–23 节）。与 ZCode 原生的剩余差距（Memory Notes 段、抽取 system 复用、agent memory 授权、长回合窗口、敏感路径守卫）见 [NEXT-v0.11.md](./NEXT-v0.11.md)。
 
 ## 机制
 
