@@ -961,3 +961,30 @@ sensitive-path  cc2824c-exit=1  （read/list 不再返回敏感段条目）
 - `autoExtractMaxChars ≤ ~4.2k` 时 system 本身会吃穿预算（已写进 README）。
 - post-execute 无法拒绝已发生的写，只能不补戳；拒绝在 pre-execute。
 - 敏感段目录名（如 `config/`）作为普通记忆子目录同样会被隐藏/拒绝——与原生「敏感段不当记忆」一致。
+
+## 25. 第十二轮：NEXT-v0.12 九项落地 + 用户决策（v0.12.0，2026-12-05）
+
+#### 落地清单
+
+| 项 | 改动 | 测试 |
+|---|---|---|
+| G1 | `startPending` 的 maintenance 内按游标连续切窗（`EXTRACT_CONTINUATION_MAX_PASSES=6` / `DEADLINE=180s`），每窗成功即提交游标；触顶只 debugLog，不伪造游标 | `extract-window` 新增 100 条单回合用例 |
+| G2 | `seedLogFromHistory`：首个 turn-stopping 从 `session.snapshotEvents(0, firstLiveSeq)` 补缓冲；有游标只补 `seq > cursor`，无游标回看最近一窗；与 live 事件按 seq 合并 | 新 `resume-recovery` |
+| G3 | `extractRoleLine(n)` 置顶 + `buildExtractSystem(cfg, mode, messageCount)` | `extract-system` 断言置顶与条数 |
+| G4 | `stripTopLevelHtmlComments` 加列表项状态机（`itemIndent`），列表缩进内注释保留；`stripIndexMeta` 改调用它 | 新 `index-comments` |
+| G5 | `stampFrontmatter` 支持单行标量 flow map：展开成块式再补戳；嵌套/多行/空值/指示符/注释仍跳过；已带齐戳不重写 | `save-append-edges` 新用例 |
+| G6 | `buildNativeMemoryIndex` 在 `injectGlobal` 时注入 global 块并标注 scope | `prompt-split` §7 |
+| G7 | 默认精确哈希（`ancestorLookup:false`）；开启后祖先命中标注；`fallbackCwd` 精确 + fallback 标注；写路径/抽取池/status 同步 | 新 `ancestor-lookup` |
+| G8 | G9 拆分后规则/索引构建器在 `!cwd` 时保留 user-scope agent memory | `prompt-split` §6 |
+| G9 | 规则段 `zcode-memory-rules`（section, 8890）；索引段 `zcode-memory`（context, 155）；`rulesMemoKey` 去掉索引 stat；日期/agent `## MEMORY.md` 归索引段 | 新 `prompt-split`；`smoke`/`memory-notes`/`context-memo`/`sandbox-grants` 改跨段断言 |
+| 授权 | `grantScope` 默认 `dirs`：只授项目/global/agent 目录，不建空目录；`root` 保留旧行为 | `sandbox-grants` §11 |
+
+#### 用户决策（2026-12-05）
+
+- G7：**改精确哈希**（文档推荐），`ancestorLookup:true` 为可选回溯。
+- 写授权：**默认收窄到实际目录**（`grantScope:"dirs"`）。
+
+#### 实测
+
+- `npm test` 十九套全过；每套新断言对基线 `16fb03b` 自证 FAIL。
+- 真实 headless（隔离 memoriesRoot）：`prompt channel section zcode-memory-rules` + `prompt channel context zcode-memory`、`extract native tools`、`sandbox grant` 只授项目 memory 目录；抽取 `create` 落盘、索引同步、游标推进。
