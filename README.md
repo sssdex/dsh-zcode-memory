@@ -13,9 +13,9 @@
 | 层 | 做法 |
 |---|---|
 | 规则段 | v0.12 起**规则回 system**：`# Memory` + `# Memory, notes and feedback`（native）/ 中文指引（plugin）注册为 `systemPrompt.section`（`zcode-memory-rules`，order 8890，`interpolate:false`）。文本只依赖配置/cwd/preset/工具集，会话内恒定，索引增删不打断 system 前缀缓存 |
-| 索引 | `~/.zcode/cli/memories/{global,projects/<slug>-<hash>}/memory/MEMORY.md` 默认注入 **`systemPrompt.context`**（动态 user 快照，order 155、`required`、`interpolate:false`）：MEMORY.md 变化时 DSH 追加一条新快照、并在 intro 里声明替代旧值（旧快照留在历史里，system prompt 前缀缓存不失效）。`promptChannel:"system"` 回退旧行为（`systemPrompt.section`，order 8900）；DSH 没有 `context()` 时自动回退。默认 `promptStyle=native`：复刻 zcode.cjs 的 `Contents of <MEMORY.md> (user's auto-memory, …)` 索引块，保留 `[标题](slug.md)` 链接、200 行 / 25,000 字符、原生裁剪与 WARNING 文案；`promptStyle=plugin` 退回中文提示（去链接、跨 scope 预算、各 scope 绝对目录、当天日期）。索引段只放「索引/目录/日期/agent memory 的 `## MEMORY.md`」；无 cwd 时只保留 user scope 的 agent memory 索引 |
+| 索引 | `~/.zcode/cli/memories/{global,projects/<slug>-<hash>}/memory/MEMORY.md` 默认注入 **`systemPrompt.context`**（动态 user 快照，order 155、`required`、`interpolate:false`）：MEMORY.md 变化时 DSH 追加一条新快照、并在 intro 里声明替代旧值（旧快照留在历史里，system prompt 前缀缓存不失效）。`promptChannel:"system"` 回退旧行为（`systemPrompt.section`，order 8900）；DSH 没有 `context()` 时自动回退。默认 `promptStyle=native`：复刻 zcode.cjs 的 `Contents of <MEMORY.md> (user's auto-memory, …)` 索引块，保留 `[标题](slug.md)` 链接、默认 200 行 / 25,000 字符、原生裁剪与 WARNING 文案（超限时默认按文件 mtime 保留最新行，`indexTruncateOrder:"native"` 回到保留前缀）；`promptStyle=plugin` 退回中文提示（可去链接、跨 scope 预算、各 scope 绝对目录、当天日期）。索引段只放「索引/目录/日期/agent memory 的 `## MEMORY.md`」；无 cwd 时只保留 user scope 的 agent memory 索引 |
 | 打开 | `memory_read`：索引里点名的条目直接按名字/标题打开（支持部分匹配），对齐 ZCode「看索引 → 读文件」的主通路 |
-| 召回 | `memory_recall`：Intl.Segmenter 分词 + 2-gram 兜底 + 同义词，title×4 / name×5 / description×3 / body 命中；按命中位置取窗口，带 `updated`/`ageDays`/`stale`/`truncated`/`score` |
+| 召回 | `memory_recall`：Intl.Segmenter 分词 + 2-gram 兜底 + 同义词，title×4 / name×5 / description×3 / body×3；门槛用相对匹配率（`minMatchRatio`），排序再用 IDF（唯一词最多 2×）、正文长度归一、温和时效加成；同义词扩展在排序上打折（只补召回不抢名次）。按命中位置取窗口，带 `updated`/`ageDays`/`stale`/`truncated`/`score` |
 | 定位 | `sha256(cwd)` 前 16 位 → `<slug>-<hash16>`（扫描 `projects/*-<hash>`，不依赖前缀）；v0.12 起默认**精确哈希**（对齐原生）；`ancestorLookup:true` 才从子目录向上回溯并标注「来自祖先工作区」；`fallbackCwd` 始终精确哈希、标注「fallback 工作区」，并作为**只读次级项目 scope 常驻**（本会话建出自己的项目目录后也不会消失） |
 | 写入 | 一个事实一个 `.md` + `MEMORY.md` 一行；frontmatter `name/description/metadata.type/originSessionId`；原子写 + 目录锁 + 索引同步；删除只归档 `<project>/_archive/`（与 `memory/` 平级） |
 | 自愈 | `memory_reindex`：补缺索引行、删悬空行、报近重复（2-gram Dice），默认 dry-run |
@@ -100,24 +100,26 @@ dsh plugin --profile <profile> add D:/DeepSeek-Workspace/dsh-zcode-memory
 | `enabled` | `true` | 总开关 |
 | `memoriesRoot` | `~/.zcode/cli/memories` | ZCode 记忆根目录 |
 | `injectProject` | `true` | 注入项目索引 |
-| `indexBudgetChars` | `25000` | 索引上限（对齐 ZCode 的 25,000 字符）；**0 = 不限制** |
+| `indexBudgetChars` | `25000` | 索引字符上限；默认值就是 ZCode 的 25,000，不配置时与原生逐字符一致；**0 = 不限制**。`native` 下是**每个 MEMORY.md 各自**的上限，`plugin` 下是**跨 scope 的总预算**，agent memory 的 `## MEMORY.md` 另算一份 |
 | `recallTopK` | `3` | 默认返回条数（上限 10） |
-| `recallBodyChars` | `4000` | 单条正文上限，按命中位置取窗口 |
-| `recallTotalChars` | `10000` | 一次 recall 的总字符上限 |
-| `minScore` | `3` | 低于此分不返回 |
+| `recallBodyChars` | `2500` | 单条正文上限，按命中位置取窗口（v0.12.0 及更早为 4000） |
+| `recallTotalChars` | `6000` | 一次 recall 的总字符上限（v0.12.0 及更早为 10000） |
+| `minMatchRatio` | `0.5` | 召回门槛：**字段覆盖率** = 字段分 /（5 × 命中 token 权重和），分母只数命中的 token。单字段命中恒为 0.6（正文/描述）、0.8（标题）、1.0（名称），所以默认 0.5 等价于「至少一个字段命中」，「两字词只命中标题」不再被误杀；想只保留标题/名称命中就调到 0.61 以上。字段权重或分词权重调整不需要重算。`0` = 关闭 |
+| `minScore` | `0` | 绝对分下限（可选硬过滤）；`0` = 不启用，只按 `minMatchRatio` 判定。v0.12.0 及更早是 `3` 的绝对阈值 |
 | `fallbackCwd` | `""` | 当前 cwd 找不到项目记忆时，读取退回此路径（**精确哈希**，不再向上回溯）；注入时会标注「fallback 工作区」。v0.12 起它是**只读次级项目 scope**：本会话建出自己的项目目录后仍常驻注入/read/recall，写入永远只认 cwd |
 | `writeEnabled` | `true` | 写入总开关；关掉即纯只读：`memory_*` 拒绝，`write/edit/apply_patch` 直写记忆目录（含 agent-memory）也会被 pre-execute 拒绝，native 提示换成只读版 |
 | `autoExtract` | `true` | 回合结束后台自动抽取（对齐 ZCode，默认开）；每次一次 `ctx.llm` 调用，关掉即只靠模型主动 `memory_save` |
 | `autoExtractMaxMessages` | `48` | 抽取时每个窗口最多带上的最近消息数（v0.11 由 24 提到 48）。v0.12 起窗口按游标**连续前缀**切分，超预算的消息不会被省略，而是留给同一 idle 内的续抽窗口（最多 12 窗 / 300 秒） |
 | `autoExtractMaxChars` | `24000` | 抽取时清单 + 对话正文的字符上限（整个 user prompt 的主体；工具回灌另算） |
-| `autoExtractToolChars` | `12000` | 真工具路径下工具结果回灌的**累计**预算（跨轮共享，单条另限 2500）；超出部分变成“预算已用尽”占位 |
+| `autoExtractToolChars` | `6000` | 真工具路径下工具结果回灌的**累计**预算（跨轮共享，单条另限 2500）；超出部分变成“预算已用尽”占位（v0.12.0 及更早为 12000） |
 | `autoExtractMinUserWords` | `3` | 用户文本少于这个“词数”（中文按字数/2 估算）就不抽取 |
 | `autoExtractTimeoutMs` | `60000` | 单次抽取模型调用超时 |
 | `autoExtractProvider` | `""` | 抽取用的 provider；与 `autoExtractModel` 同时填才生效，留空沿用会话模型 |
 | `autoExtractModel` | `""` | 抽取用的 model；可填便宜/免费路由压成本 |
-| `autoExtractMinIntervalMs` | `0` | 两次抽取最小间隔；`0`＝每个合格回合都抽（对齐 ZCode），`300000`＝5 分钟一次并合并期间消息 |
+| `autoExtractMinIntervalMs` | `300000` | 两次抽取最小间隔；默认 5 分钟一次，间隔内的回合跳过（`lastSkipReason: "interval"`，**跳过不是出错**）并把消息留到下次一起抽（游标不动）。`0`＝每个合格回合都抽（ZCode 原生行为）。失败重试不受该间隔限制 |
 | `autoRemember` | `false` | 旧版工具后提示；默认关。开启后也只渲染为 context 行 |
-| `indexMaxLines` | `200` | MEMORY.md 最多注入前 200 行（对齐 ZCode），超出会带 WARNING |
+| `indexMaxLines` | `200` | MEMORY.md 最多注入多少个**索引条目（链接行）**；默认值就是 ZCode 的 200，**0 = 不限**。`newest` 模式下标题/空行等结构行不占配额（松散列表不会把条目挤掉）；`native` 模式按原生总行数口径。超出会带 WARNING，但索引**全是**结构行（无链接可裁）时整段保留、不打 WARNING |
+| `indexTruncateOrder` | `"newest"` | 索引超限时保留哪一段。`newest`＝按各记忆文件的 **mtime 从新到旧**选行，再按原顺序输出（索引是追加写的，最新存的记忆不会掉出注入）；`native`＝保留前 N 行（zcode.cjs 行为，逐字符对齐，但会丢掉最新条目） |
 | `keepIndexLinks` | `true` | 索引是否保留 `[标题](slug.md)` 链接（原生保留）。`false` 省约 20–23% token，`promptStyle=native` 下会与原生格式不同 |
 | `promptStyle` | `"native"` | `native`＝逐字符复刻 zcode.cjs 的 Memory 段与索引渲染（含原生 WARNING）；`plugin`＝插件中文提示（memory_read/recall 指引、绝对目录、当天日期、跨 scope 预算） |
 | `promptChannel` | `"context"` | 注入通道：`context`＝`systemPrompt.context` 动态 user 快照（索引变化不打断 system 前缀缓存）；`system`＝旧的 `systemPrompt.section`。没有 `context()` 的 DSH 版本自动回退 `section` |
@@ -150,7 +152,7 @@ profile 配置示例：
 | 项 | 原生 | 本插件 |
 |---|---|---|
 | 存储布局 | `memories/projects/<slug>-<sha256(workspaceIdentity \|\| 路径)[:16]>/memory/`（Windows 下路径先小写）；slug 默认 basename，有 workspaceIdentity 时为 `project`；无 global 层 | 读同一布局；按 `*-<hash>` 后缀定位。v0.12 起默认只按 workspaceRoot 精确哈希（对齐原生 `Oqe`）；`ancestorLookup:true` 才从子目录向上回溯（注入文本标注来源）。配置 `workspaceIdentity` 后哈希源/slug 与原生一致；DSH 会话头不暴露该字段，只能按 profile 配置。`global/memory` 是本插件扩展，ZCode 不读 |
-| 索引 | 去 frontmatter 与**顶层** HTML 注释，保留 `[Title](file.md)`，200 行 / 25,000 字符，超限只保留前缀 + WARNING | `promptStyle=native` 时逐字符复刻（同样的 frontmatter/顶层注释处理、链接、200 行/25k、`formatBytes` 口径与 WARNING 原文，含被截断行预览）；`plugin` 风格保留旧行为（去链接、跨 scope 预算、首尾保留、中文 WARNING） |
+| 索引 | 去 frontmatter 与**顶层** HTML 注释，保留 `[Title](file.md)`，200 行 / 25,000 字符，超限只保留前缀 + WARNING | `promptStyle=native` 时逐字符复刻（同样的 frontmatter/顶层注释处理、链接、默认 200 行/25k 上限、`formatBytes` 口径与 WARNING 原文，含被截断行预览）。**唯一有意的偏离**：索引超限时默认 `indexTruncateOrder:"newest"` 按各记忆文件 mtime 保留最新行、再按原顺序输出（原生保留前缀，索引是追加写的，最新存的条目会永远落在裁剪区外）；设 `indexTruncateOrder:"native"` 即回到逐字符对齐。`plugin` 风格保留旧行为（按 `keepIndexLinks` 去链接、跨 scope 预算、中文 WARNING）；字符预算裁剪也按 mtime 丢整条，`clipLinesSmart` 只在没有可裁链接行时兜底 |
 | 规则段 | 英文 `# Memory` + `# Memory, notes and feedback` | `promptStyle=native` 用原生 `# Memory` 全文 + 逐字符复刻的 `# Memory, notes and feedback`（applicable/durable/软反馈/不要把笔记当确认等规则，v0.11 起；只读模式不注入 Notes）；`plugin` 用中文本地化改写（类型、Why/How、日期与负面召回），不重复英文 Notes |
 | 读取通路 | 索引链接 + 原生 Read | native 模式索引块带 `Contents of <绝对 MEMORY.md 路径>`，模型可沿索引链接/路径用原生 Read；`memory_read`/`memory_recall` 的每条结果都带 `文件：<绝对路径>`，截断时再提示续读。不是路径级等价：模型不能自行 Grep/offset |
 | 抽取调度 | 回合完成后；本轮 memoryRoot 内 Write/Edit 或用户文本 < 3 个空白分词则跳过 | 时机一致（turn-stopping 快照 → idle 启动 → 新消息 abort）；文件写入只认 write/edit/apply_patch 的显式路径（不再因文本提到 MEMORY.md 误判），`memory_save/update/delete` 也算直写；中文词数按 CJK/2 估算，比原生宽松 |
@@ -175,11 +177,11 @@ profile 配置示例：
 ## 限制
 
 - **自动抽取是多轮工具子代理（v0.10 起为真 tool-calling）**：对齐 ZCode 的触发时机、跳过条件与落盘结果；默认最多 `autoExtractAgentRounds`(5) 轮，模型可并行调用 `memory_list/recall/read`，最终一次给出 create/update/replace 列表（上限 autoExtractMaxWrites，默认 5 条）。出现 `op=replace` 时会再追一次独立确认调用（附旧正文，一回合最多精修 1 条）。抽取在后台跑，用户紧接着发下一条消息时会立即中止本次抽取，未处理的消息留到下一轮再抽。路由不支持原生 tools 时把 `autoExtractNativeTools` 设 `false`。
-- **抽取成本**：每个合格回合通常一次模型调用（清单 + 对话受 `autoExtractMaxChars` 约束，默认 24k 字符；真工具路径的工具回灌另有 `autoExtractToolChars` 累计上限，默认 12k；输出上限 8k tokens），有 replace 时追加一次精修调用。ZCode 原生同样按回合触发、默认开启，但用最多 5 轮的工具子代理，通常比本插件更贵。压成本可选：`autoExtractMinIntervalMs: 300000`（5 分钟合并一次）、`autoExtractMaxChars: 12000`、`autoExtractToolChars: 4000`、`autoExtractProvider`/`autoExtractModel` 填便宜路由，或 `autoExtract: false` 完全关闭（退回模型自己 `memory_save`）。旧的 60 秒一次提示是 `autoRemember`，默认已关。
+- **抽取成本**：每次抽取通常一次模型调用（默认 5 分钟合并一次；清单 + 对话受 `autoExtractMaxChars` 约束，默认 24k 字符；真工具路径的工具回灌另有 `autoExtractToolChars` 累计上限，默认 6k；输出上限 8k tokens），有 replace 时追加一次精修调用。ZCode 原生同样按回合触发、默认开启，但用最多 5 轮的工具子代理，通常比本插件更贵。压成本可选：`autoExtractMinIntervalMs: 300000`（默认值，5 分钟合并一次）、`autoExtractMaxChars: 12000`、`autoExtractToolChars: 4000`、`autoExtractProvider`/`autoExtractModel` 填便宜路由，或 `autoExtract: false` 完全关闭（退回模型自己 `memory_save`）。旧的 60 秒一次提示是 `autoRemember`，默认已关。
 - **不做语义召回注入**：ZCode 当前发行版里 `semantic-recall` 分支是写死的不可达代码（`kV=scc(false)`），默认只有「MEMORY.md 索引 + 模型自己 Read」。插件与这个默认行为一致；`memory_recall` 是插件额外提供的关键词兜底。
 - **抽取门槛**：用户文本少于 3 词不抽取；中文按「字数/2」估算，约 6 个字才算达标，极短但含事实的指令可能不触发。自动抽取只做精确目标匹配（slug / name / 索引标题），不会因标题是子串而写进别的记忆。`op:"replace"` 只应在用户明确纠正错误事实时出现（集成提示词里已约束），replace 是唯一会整段替换正文的路径，update 永远只合并不覆盖。
 - **编码策略（写读不对称）**：读取仍兼容 GBK/BOM（`readText` 宽松解码，只看不改）；但任何**改写**（`memory_save/update/delete`、自动抽取的 create/update/replace、`memory_reindex`）都要求目标是 UTF-8 无 BOM，否则拒绝改写并提示先转码——零依赖无法输出 GBK，`readText→atomicWrite` 等于静默重编码。改写沿用原文件行尾（CRLF 更新后仍是 CRLF），索引同样按原 EOL 追加；归档保存在 `<project>/_archive`，保留原始字节。
-- **promptStyle 与预算键**：默认 `native` 逐字符对齐原生（英文 Memory 段 + 原生索引/WARNING），代价是 `indexBudgetChars` / `indexMaxLines` 不再生效（原生是每文件 200 行 / 25k）、注入文本为英文；需要中文指引、跨 scope 总预算或各 scope 绝对目录时设 `promptStyle: "plugin"`。
+- **promptStyle 与预算键**：默认 `native` 逐字符对齐原生（英文 Memory 段 + 原生索引/WARNING）。`indexBudgetChars` / `indexMaxLines` 在两种风格下都生效，且**默认值就是原生值**（200 行 / 25k），所以不配置时输出不变、对齐不破；显式调小/设为 `0`（不限）时 native 也会跟着变。注入文本为英文；需要中文指引、跨 scope 总预算或各 scope 绝对目录时设 `promptStyle: "plugin"`。索引超限时的取舍见 `indexTruncateOrder`。
 - **工具型抽取的成本**：默认最多 5 轮，简单回合第一轮就给最终 JSON（仍是 1 次调用）；只有模型主动调用工具时才追加调用（每轮一次，单轮最多 6 个并行工具）。可用 `autoExtractNativeTools: false` 回到「单 JSON 动作」多轮，或 `autoExtractToolAgent: false` 回到单次 JSON（上限 autoExtractMaxWrites，默认 5 条），或用 `autoExtractAgentRounds` 调低轮数。
 - **persistent agent memory 是另一套子系统**：它写入 `<cwd>/.zcode/agent-memory[-local]/<agent>` 或 `<agentMemoryStorageRoot>/agent-memory/<agent>`，与 MEMORY.md 的 `memory_save/recall` 互不共享；默认关，开启后由模型用 Write/Edit 直接维护，插件只注入提示与索引。
 - **native 注入位置是近似**：插件复刻的是原生 `# Memory` 段与 `Contents of …` 索引块本身；原生把索引块放在 meta_user 的 instruction-files 汇总里并带 `Codebase and user instructions are shown below…` 前言，插件走 `systemPrompt.context`（动态 user 快照，v0.10 起默认；老行为是 systemPrompt 段），与原生同样在 user 侧、但不是同一个注入点，也不注入 `global` 以外的原生 instruction 文件。文本逐字符、位置不同。
@@ -199,6 +201,13 @@ profile 配置示例：
   - 项目记忆默认改为**精确哈希**：以子目录为 workspace 的会话不再自动看到祖先目录记忆。需要旧行为请设 `ancestorLookup: true`（命中会标注「来自祖先工作区」）；`fallbackCwd` 现在只按精确哈希解析，并作为**只读次级项目 scope 常驻**（子会话保存自己的记忆后，父工作区记忆不会消失）。
   - 写授权默认收窄到实际 memory 目录；需要跨项目直写设 `grantScope: "root"`。
   - 单回合超过一个窗口（默认 48 条）时会在**同一次 idle 的 maintenance 内续抽**（最多 12 窗 / 300 秒，缓冲保留 12×窗口的未抽取消息）；每窗只把游标推进到真正进入 prompt 的前缀，触顶后剩余区间不推进游标，记为 `backlogCount`/`backlogThroughSeq` + `lastLimit`，`memory_status` 与 `/memory status` 都显示「续抽触顶（原因）」和「还有 N 条积压待续抽」，下一回合或进程重启后的 seed 恢复继续。失败/abort 也会保留已完成窗口的写入计数与剩余积压，`lastPoison.throughSeq` 指向真正失败的窗口末条。
+- **升级注意（v1.0.0：索引 / 召回 / 抽取默认值）**：
+  - **索引截断策略默认改为按 mtime 保留最新**（`indexTruncateOrder: "newest"`）：只有 MEMORY.md 超过 `indexMaxLines`（默认 200 行）或 `indexBudgetChars`（默认 25,000）时才可见变化；想严格逐字符对齐原生（保留前 N 行、丢掉最新条目）设 `indexTruncateOrder: "native"`。
+  - `promptStyle: "native"` 现在也读 `indexBudgetChars` / `indexMaxLines`（默认值不变，已写过这两个键的 profile 会开始真正生效）；这两个键与 `indexTruncateOrder` 同样作用于 agent memory 的 `## MEMORY.md` 索引。升级后第一轮索引快照文本可能变化一次（前缀缓存放冷一次），属预期。
+  - **自动抽取默认改为 5 分钟合并一次**（`autoExtractMinIntervalMs: 0 → 300000`）：间隔内完成的回合不抽取，`memory_status`/`/memory status` 会显示「跳过（interval）」，**跳过不是出错**；被跳过的消息留在游标之后，间隔过后一次性抽取。积压达到一个抽取窗口（`autoExtractMaxChars`/`autoExtractMaxMessages`）时会**提前强制抽取**，所以正常使用不会因为合并而丢消息；只有 5 分钟内积压超过 3× 预算（72k 字符 / 576 条）才会记账丢弃（`memory_status` 的 `droppedUnextracted`）。失败重试不受该间隔限制；要回到 ZCode 原生的每回合都抽就设 `0`。
+  - **预算默认值下调**：`autoExtractToolChars` 12000→6000、`recallBodyChars` 4000→2500、`recallTotalChars` 10000→6000。要用更长的正文/更多工具回灌时显式调大。
+  - **单条记忆正文上限 6000 字符**：`memory_save` / `memory_update` 显式传超长 `body` 会被截断并在返回消息里提示（抽取路径一直是这个上限；「replace 精修」给模型看的旧正文窗口另限 12000）；只改 `description`/`type` 时不会动既有正文。
+  - **召回门槛改为相对匹配率**：`minMatchRatio`（默认 `0.5`）取代绝对分阈值；`minScore` 降为可选的绝对分下限（默认 `0`）。两字词只命中单一字段现在能召回（旧版 `4×0.45 < 3` 必漏）。**旧 profile 里显式写过 `minScore: 3` 的请删掉那一行**，否则它仍会作为绝对分下限生效：对高频词（或多个条目都含该词）会重新全部漏掉；唯一词因为 IDF 有加成，分数可能仍过 3，未必漏。排序另加 IDF / 正文长度归一 / 温和时效；同义词扩展只补召回、排序打折。分数数值含义随之变化，别拿旧分数做对比。
 - **G2 重启恢复依赖 `session.snapshotEvents()`**：DSH 恢复会话时把持久化日志作为 seed 装进 session（`seq < firstLiveSeq`），插件在首个 `turn-stopping` 从 seed 段补缓冲；没有持久化游标时只回看最近一窗（避免把陈年历史全部送进模型），有游标时只补游标之后。该 API 在 DSH 里标记为 deprecated；缺失时静默不恢复（不会假装恢复）。
 - **flow-map 补戳是窄支持**：只处理「单行 flow map + 值全是标量」（`metadata: {type: user}`），会展开成块式再补 `node_type`/`originSessionId`；嵌套（`tags: [a, b]`）、多行 flow、空值、YAML 指示符、注释一律整文件跳过。已带齐戳的文件不会被重写。
 - **真工具路径的运行时失败**：路由接受 `tools` 但持续返回 `finish=error/max-tokens` 时不会自动降级（避免把瞬时故障误判为不支持）；游标不推进、按退避重试，可在 `/memory status` 看到 `lastError`。确认路由不支持 tools 后设 `autoExtractNativeTools: false`。旧版 DSH 的单调用 `execute` 形状会被自动探测并永久退回 JSON 模式。

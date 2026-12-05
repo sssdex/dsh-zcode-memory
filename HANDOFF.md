@@ -1044,3 +1044,35 @@ backlog 状态已统一（§26）；P3：fence 未清 itemStack、`- - -` 被当
 - `git push origin main` 直连成功（未走 API 中转）；`git tag v0.12.0 f02e737… && git push origin v0.12.0`；`gh release create v0.12.0 --notes-file RELEASE-NOTES-v0.12.0.md`。
 - 远端 main = `f02e73769ace5c18bd8aeff410306bd151d8e8de`，release：https://github.com/sssdex/dsh-zcode-memory/releases/tag/v0.12.0
 - 发布后需重启 DSH 桌面（↻）加载新代码。
+
+## 27. 第十四轮：FIX-PLAN 四项 + 三份审查加固（v1.0.0 正式发布，2026-12-05）
+
+计划文档 `FIX-PLAN-2026-12-05.md`（问题 1 索引截断 / 2 native 死配置 / 3 两字词召回 / 4 抽取成本），按 `2 → 1 → 4 → 3` 实施，随后三份独立只读审查（逐条正确性 / 对抗新风险 / 边界实测）整改。
+
+#### 四项功能
+
+| 项 | 改动 |
+|---|---|
+| 1 索引截断 | `indexTruncateOrder`（默认 `newest`）：按记忆文件 mtime 选行、按原顺序输出；`native` 可回退逐字符对齐。`pickNewestIndexLines` + `indexLinkPath`（fragment/query/括号/title 兼容）。行+字符双超限时先丢最旧整条 |
+| 2 native 预算 | `formatMemoryIndexBody` 参数化上限（默认 200/25000）；`buildNativeMemoryIndex` / `buildAgentMemoryIndex` 透传配置；`0`/`"0"` = 不限（`indexMaxLines:` 空值回退默认） |
+| 3 召回打分 | 门槛改字段覆盖率 `minMatchRatio`（默认 0.5）、`minScore` 降为可选绝对下限；排序加 IDF（≤2×）、body 长度归一、时效；正文重复不加分；`needHits` 只数原词；同义词单字键独立成词才扩、单字扩展值移除、纯扩展命中 ×0.6；token 上限 512 原词优先 |
+| 4 抽取成本 | `autoExtractMinIntervalMs` 0→300000；`autoExtractToolChars` 12000→6000；`recallBodyChars` 4000→2500；`recallTotalChars` 10000→6000；`memory_save/update` body 上限 6000（`capMemoryBody`，不切代理对） |
+
+#### 审查整改（要点）
+
+- **P0 数据丢失**：间隔跳过期间会话缓冲按 24k 裁剪，被跳过回合被删后游标越过 → 永久漏抽。修法：未抽取积压额度提到 `EXTRACT_BACKLOG_CHARS_FACTOR=3`；间隔门前检查积压，达到一个抽取窗口即强制抽取。
+- **P1**：结构行不占行数配额；`clipBody` 命中在开头时头+尾两段；`indexLinkPath` 多候选（fragment/query/括号）；plugin 字符裁剪按 mtime 丢整条（`clipOldestLinesToBudget`）。
+- **P2/P3**：单字扩展值清理、`startPending` 查 `nextRetryAt`、`lastAttemptAt` 兜底间隔门、抽取路径代理对、`indexTruncateOrder` trim、测试临时目录泄漏、README/注释一致性十余处。
+
+#### 测试与实测
+
+- `npm test` **24 套**全绿（新增 `index-truncate` / `index-budget` / `extract-cost` / `recall-score`）。
+- 四个新测试对基线 `70f2cb2` 共 **52 条断言 FAIL**（13/15/13/11）；native 顺序与基线在「未超限 / 超行 / 超字符 / 250 长行 / noLinks」五组场景逐字符相同。
+- 真实库（69 条）10 个两字查询：命中数无一下降；`断网` 首位回到 TUN 根因；「判断一下这个逻辑对不对」零假阳性；无关查询 0 条。
+- 真实 headless 三次（隔离 memoriesRoot）：`prompt channel` 分通道、`sandbox grant`、`memory_save` 与索引行写入正常。
+- 边界实测：0/1/200/201/250 行、25000/25001 字符、CRLF/BOM/frontmatter/注释、悬空/外链、emoji 截断、200 条库 recall 约 0.15s/次、2000 行索引渲染约 19.5ms/次（memo 命中 0.3ms）。
+
+#### 发布
+
+- 版本 `1.0.0`；`npm test` → 提交 → `git push origin main` → `git tag v1.0.0` → `git push origin v1.0.0` → `gh release create v1.0.0 --notes-file RELEASE-NOTES-v1.0.0.md`。
+- 发布后需重启 DSH 桌面（↻）加载新代码。
