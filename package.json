@@ -1,16 +1,18 @@
 {
   "name": "dsh-zcode-memory",
-  "version": "1.0.0",
-  "description": "在 DeepSeek Harness 中读写 ZCode/WorkBuddy 的文件式长期记忆：MEMORY.md 索引常驻 + memory_recall 按需召回 + 回合结束后台自动抽取 + save/update/delete 原地写回。",
+  "version": "1.1.0",
+  "description": "在 DeepSeek Harness 中读写 ZCode/WorkBuddy 的文件式长期记忆：MEMORY.md 索引常驻 + memory_recall 按需召回 + 回合结束后台自动抽取 + save/update/delete 原地写回 + 设置页展示与总开关。",
   "type": "module",
   "main": "index.js",
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
+    "client.js",
     "cordis.patch.yml",
     "README.md",
     "tests"
@@ -31,12 +33,19 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-slots"
+      ]
     }
   },
   "engines": {
     "dsh": ">=0.2.2-rc.3"
   },
   "scripts": {
-    "test": "node tests/smoke.mjs && node tests/func.mjs && node tests/extract.mjs && node tests/extract-retry.mjs && node tests/abort-loop.mjs && node tests/append-race.mjs && node tests/native-tools.mjs && node tests/native-tools-edge.mjs && node tests/save-append-edges.mjs && node tests/context-memo.mjs && node tests/sandbox-grants.mjs && node tests/memory-notes.mjs && node tests/prompt-split.mjs && node tests/resume-recovery.mjs && node tests/index-comments.mjs && node tests/ancestor-lookup.mjs && node tests/extract-system.mjs && node tests/sensitive-path.mjs && node tests/extract-window.mjs && node tests/backlog-state.mjs && node tests/index-truncate.mjs && node tests/index-budget.mjs && node tests/extract-cost.mjs && node tests/recall-score.mjs"
+    "test": "node tests/smoke.mjs && node tests/func.mjs && node tests/extract.mjs && node tests/extract-retry.mjs && node tests/abort-loop.mjs && node tests/append-race.mjs && node tests/native-tools.mjs && node tests/native-tools-edge.mjs && node tests/save-append-edges.mjs && node tests/context-memo.mjs && node tests/sandbox-grants.mjs && node tests/memory-notes.mjs && node tests/prompt-split.mjs && node tests/resume-recovery.mjs && node tests/index-comments.mjs && node tests/ancestor-lookup.mjs && node tests/extract-system.mjs && node tests/sensitive-path.mjs && node tests/extract-window.mjs && node tests/backlog-state.mjs && node tests/index-truncate.mjs && node tests/index-budget.mjs && node tests/extract-cost.mjs && node tests/recall-score.mjs && node tests/settings-api.mjs && node tests/settings-disable.mjs && node tests/client-bundle.mjs"
   }
 }

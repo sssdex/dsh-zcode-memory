@@ -2147,6 +2147,328 @@ q.addEventListener('input',render); render(); if(DATA.length) show(0);
 </script></body></html>`;
 }
 
+// ---------- 设置页（v1.1） ----------
+// 状态文件与 _extract-state.json 同目录：它是「这份记忆库」的 UI 偏好，跟着 memoriesRoot 走。
+// 语义：profile 里的 enabled:false 是硬关闭；设置页只能在此之上再关，不能把硬关闭打开。
+const SETTINGS_STATE_MAX_BYTES = 64 * 1024;
+// 单条展示预算：正文 1,600，摘要/标题等也限长——否则一个 20,000 字的 description
+// 会把响应撑大，和「一次 GET 不拖几 MB」的目标矛盾。
+const SETTINGS_BODY_CAP = 1600;
+const SETTINGS_DESC_CAP = 500;
+const SETTINGS_TITLE_CAP = 300;
+const SETTINGS_NAME_CAP = 200;
+const SETTINGS_TYPE_CAP = 40;
+// 设置页默认只返回最新 200 条（总共可能上千条）；客户端可翻页。
+const SETTINGS_PAGE_LIMIT = 200;
+const SETTINGS_PAGE_MAX = 500;
+
+function settingsStatePath(cfg) {
+  return join(expandHome(cfg.memoriesRoot), "_settings.json");
+}
+
+// 返回 { enabled, error }。error 是短码："" 正常/无文件，其余为
+// "symlink" / "not-file" / "too-large" / "invalid" / "read"——页面据此提示，
+// 不能把「读不出来」静默当成「没有偏好」。
+function readSettingsState(cfg) {
+  const file = settingsStatePath(cfg);
+  let text;
+  try {
+    const st = lstatSync(file);
+    if (st.isSymbolicLink()) return { enabled: null, error: "symlink" };
+    if (!st.isFile()) return { enabled: null, error: "not-file" };
+    if (st.size > SETTINGS_STATE_MAX_BYTES) return { enabled: null, error: "too-large" };
+    text = readFileSync(file, "utf8");
+  } catch (e) {
+    return { enabled: null, error: e && e.code === "ENOENT" ? "" : "read" };
+  }
+  try {
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { enabled: null, error: "invalid" };
+    return { enabled: typeof parsed.enabled === "boolean" ? parsed.enabled : null, error: "" };
+  } catch {
+    return { enabled: null, error: "invalid" };
+  }
+}
+
+function writeSettingsState(cfg, enabled) {
+  const file = settingsStatePath(cfg);
+  const dir = dirname(file);
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  // 只覆盖 enabled，保留未来字段；坏文件不阻塞开关（与抽取状态同一取舍）。
+  let prev = {};
+  try {
+    const st = lstatSync(file);
+    if (st.isFile() && !st.isSymbolicLink() && st.size <= SETTINGS_STATE_MAX_BYTES) {
+      const parsed = JSON.parse(readFileSync(file, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) prev = parsed;
+    }
+  } catch {
+    /* 坏文件/不存在都直接覆盖 */
+  }
+  atomicWrite(file, `${JSON.stringify({ ...prev, version: 1, enabled: enabled === true }, null, 2)}\n`);
+}
+
+// 第一遍只 walk + stat（不读正文），按 mtime 倒序；翻页后只 parse 当前页，
+// 避免「上千条记忆时每次 GET 都把所有正文读一遍」。
+function scanSettingsIndex(cfg) {
+  const entries = [];
+  let project = 0;
+  let global = 0;
+  const addDir = (dir, scope, workspace, workspaceId) => {
+    if (!existsSync(dir)) return;
+    try {
+      const rootStat = lstatSync(dir);
+      // 根目录本身是 symlink 时同样拒绝：walkMd 只跳过遍历到的 symlink 项，不覆盖根。
+      if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return;
+    } catch {
+      return;
+    }
+    const files = [];
+    walkMd(dir, files);
+    const titles = indexTitles(readText(join(dir, "MEMORY.md")));
+    for (const full of files) {
+      let st;
+      try {
+        st = lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      entries.push({ full, dir, scope, workspace, workspaceId, mtimeMs: st.mtimeMs, titles });
+      if (scope === "global") global += 1;
+      else project += 1;
+    }
+  };
+  for (const ws of listWorkspaces(cfg)) addDir(ws.dir, "project", ws.label, ws.id);
+  addDir(join(expandHome(cfg.memoriesRoot), "global", "memory"), "global", "", "global");
+  entries.sort((a, b) => b.mtimeMs - a.mtimeMs || a.full.localeCompare(b.full));
+  return { entries, total: entries.length, project, global };
+}
+
+function readSettingsPage(entries, offset, limit) {
+  const items = [];
+  for (const e of entries.slice(offset, offset + limit)) {
+    const rec = parseMemory(readText(e.full), e.full);
+    if (!rec.body && !rec.description) continue;
+    const rel = e.full.slice(e.dir.length + 1).replace(/\\/g, "/");
+    const slug = basename(e.full, ".md");
+    const body = String(rec.body || "");
+    const clipped = body.length > SETTINGS_BODY_CAP ? dropTrailingHighSurrogate(body.slice(0, SETTINGS_BODY_CAP)) : body;
+    items.push({
+      scope: e.scope,
+      workspace: e.workspace,
+      workspaceId: e.workspaceId,
+      slug,
+      // rel 是同一工作区内的唯一键（子目录可有同名文件）；客户端拿它做 React key。
+      rel,
+      title: String(e.titles.get(slug.toLowerCase()) || rec.name || slug).slice(0, SETTINGS_TITLE_CAP),
+      name: String(rec.name || "").slice(0, SETTINGS_NAME_CAP),
+      description: String(rec.description || "").slice(0, SETTINGS_DESC_CAP),
+      type: String(rec.type || "").slice(0, SETTINGS_TYPE_CAP),
+      updated: localDate(e.mtimeMs),
+      mtimeMs: e.mtimeMs,
+      chars: body.length,
+      truncated: clipped.length < body.length,
+      body: clipped,
+    });
+  }
+  return items;
+}
+
+function parseSettingsPage(query) {
+  const intOf = (v, d) => {
+    // query.get() 缺省返回 null；Number(null)=0 会被误当成「limit=0」→ 只回 1 条。
+    if (v == null || String(v).trim() === "") return d;
+    const n = Math.floor(Number(v));
+    return Number.isFinite(n) && n >= 0 ? n : d;
+  };
+  const offset = intOf(query.get("offset"), 0);
+  const limit = Math.min(SETTINGS_PAGE_MAX, Math.max(1, intOf(query.get("limit"), SETTINGS_PAGE_LIMIT)));
+  return { offset, limit };
+}
+
+function settingsSnapshot(cfg, toggle, page) {
+  const scan = scanSettingsIndex(cfg);
+  const offset = Math.min(page.offset, scan.total);
+  const items = readSettingsPage(scan.entries, offset, page.limit);
+  return {
+    ok: true,
+    // enabled 是有效值；stateEnabled 是用户在设置页里的选择（null = 跟随 profile 配置）。
+    enabled: cfg.enabled === true,
+    configEnabled: cfg.configEnabled !== false,
+    stateEnabled: typeof toggle.enabled === "boolean" ? toggle.enabled : null,
+    stateError: toggle.error || "",
+    memoriesRoot: expandHome(cfg.memoriesRoot),
+    counts: { total: scan.total, project: scan.project, global: scan.global },
+    page: { offset, limit: page.limit, returned: items.length, hasMore: offset + page.limit < scan.total },
+    items,
+  };
+}
+
+// POST 只回开关状态，不回记忆列表：切换开关不该同步重扫全库。
+function settingsLightSnapshot(cfg, toggle) {
+  return {
+    ok: true,
+    enabled: cfg.enabled === true,
+    configEnabled: cfg.configEnabled !== false,
+    stateEnabled: typeof toggle.enabled === "boolean" ? toggle.enabled : null,
+    stateError: toggle.error || "",
+  };
+}
+
+function isLoopbackAddress(addr) {
+  const v = String(addr || "").trim().toLowerCase();
+  if (v === "") return true; // 内部协议（dsh-app://）分发没有 TCP peer
+  if (v === "::1") return true;
+  if (v.startsWith("::ffff:")) return /^::ffff:127\./.test(v) || v === "::ffff:127.0.0.1";
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(v);
+}
+
+function isLoopbackHostName(value) {
+  const v = String(value || "").toLowerCase().replace(/^\[|\]$/g, "");
+  return v === "localhost" || v === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(v);
+}
+
+// 本机信任判定：不只看可伪造的 Host，还要看 TCP 对端地址、Origin 与 Sec-Fetch-Site。
+// 目标：跨站网页无法盲 POST（CSRF），非 loopback 部署也不会把记忆正文暴露给远端。
+function trustedRequest(req) {
+  const remote = req.socket?.remoteAddress;
+  // 没有 TCP 对端 = 宿主内部协议（dsh-app://）分发：进程内请求，直接信任。
+  if (!remote) return true;
+  if (!isLoopbackAddress(remote)) return false;
+  const host = String(req.headers?.host ?? "").trim();
+  // 空 Host 只在已确认 loopback 对端时放行：远端伪造 Host 会先被上面的地址检查拦住。
+  if (host !== "") {
+    // Host 可能带端口、IPv6 方括号；0.0.0.0 是监听地址，不是可访问目标，拒绝。
+    const bare = host.replace(/:\d+$/, "");
+    if (!isLoopbackHostName(bare)) return false;
+  }
+  const origin = String(req.headers?.origin ?? "").trim();
+  if (origin !== "") {
+    if (origin.toLowerCase() === "null") return false;
+    let ok = false;
+    try {
+      const u = new URL(origin);
+      // 桌面端页面走自定义协议；Web 端走 loopback http(s)。
+      ok = u.protocol === "dsh-app:" || ((u.protocol === "http:" || u.protocol === "https:") && isLoopbackHostName(u.hostname));
+    } catch {
+      ok = false;
+    }
+    if (!ok) return false;
+  }
+  const site = String(req.headers?.["sec-fetch-site"] ?? "").toLowerCase();
+  // 只放行同源/用户直接导航；cross-site、same-site 都拒绝。
+  if (site !== "" && site !== "same-origin" && site !== "none") return false;
+  return true;
+}
+
+function httpError(status, code, message) {
+  const e = new Error(message);
+  e.status = status;
+  e.code = code;
+  return e;
+}
+
+async function readJsonBody(req, limitBytes = 64 * 1024) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limitBytes) throw httpError(413, "too_large", "请求体过大");
+    chunks.push(chunk);
+  }
+  const text = Buffer.concat(chunks).toString("utf8");
+  if (text.trim() === "") throw httpError(400, "bad_request", "请求体为空");
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw httpError(400, "bad_request", "JSON 无效");
+  }
+}
+
+const SETTINGS_ROUTE = "/dsh-zcode-memory-api";
+
+// 设置页的同源接口：GET 读快照（分页），POST { enabled } 写开关。
+// webServer 缺失时静默降级——记忆功能不依赖这条路由存活。
+// hooks.refresh(force) 让 GET/POST 读到其他进程刚写的状态；hooks.afterToggle 用来
+// 在开关变化后立刻撤/补 sandbox 授权并 abort 在途抽取。
+function registerSettingsApi(ctx, readCfg, toggle, hooks = {}) {
+  const refresh = (force) => { try { hooks.refresh?.(force); } catch { /* noop */ } };
+  const afterToggle = (enabled) => { try { hooks.afterToggle?.(enabled); } catch { /* noop */ } };
+  try {
+    ctx.inject(["webServer"], (scoped) => {
+      scoped.effect(() => scoped.webServer.register({
+        kind: "prefix",
+        path: SETTINGS_ROUTE,
+        handler(req, res) {
+          const respond = (status, value) => {
+            res.writeHead(status, {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "no-store",
+              "X-Content-Type-Options": "nosniff",
+              Vary: "Origin",
+            });
+            res.end(JSON.stringify(value));
+          };
+          if (!trustedRequest(req)) {
+            respond(403, { ok: false, code: "forbidden", error: "只接受本机同源请求" });
+            return;
+          }
+          const method = String(req.method ?? "GET").toUpperCase();
+          if (method === "GET") {
+            try {
+              refresh(true);
+              const url = new URL(String(req.url ?? SETTINGS_ROUTE), "http://127.0.0.1");
+              respond(200, settingsSnapshot(readCfg(), toggle, parseSettingsPage(url.searchParams)));
+            } catch (error) {
+              respond(500, { ok: false, code: "read_failed", error: error && error.message ? error.message : String(error) });
+            }
+            return;
+          }
+          if (method === "POST") {
+            // 跨站简单请求（text/plain、表单）不能带 application/json；强制它，
+            // 浏览器就会先发预检，而本路由不响应 CORS，跨站写被挡下。
+            const ct = String(req.headers?.["content-type"] ?? "").toLowerCase();
+            if (!ct.startsWith("application/json")) {
+              respond(415, { ok: false, code: "unsupported_media_type", error: "需要 Content-Type: application/json" });
+              return;
+            }
+            void (async () => {
+              try {
+                const body = await readJsonBody(req);
+                if (typeof body.enabled !== "boolean") {
+                  respond(400, { ok: false, code: "bad_request", error: "需要 { enabled: boolean }" });
+                  return;
+                }
+                // profile 的 enabled:false 是硬关闭：允许落盘，但快照里的有效值仍为 false，
+                // 界面会显示「偏好已保存，但被 profile 配置压着」。
+                writeSettingsState(readCfg(), body.enabled);
+                toggle.enabled = body.enabled;
+                toggle.error = "";
+                refresh(true);
+                afterToggle(body.enabled);
+                respond(200, settingsLightSnapshot(readCfg(), toggle));
+              } catch (error) {
+                const status = Number(error?.status) >= 400 ? Number(error.status) : 500;
+                const code = error?.code || "write_failed";
+                respond(status, { ok: false, code, error: error && error.message ? error.message : String(error) });
+              }
+            })();
+            return;
+          }
+          res.writeHead(405, {
+            Allow: "GET, POST",
+            "Content-Type": "application/json; charset=utf-8",
+          });
+          res.end(JSON.stringify({ ok: false, code: "method_not_allowed", error: "method not allowed" }));
+        },
+      }), "zcode-memory: settings route");
+    });
+  } catch (error) {
+    ctx.logger?.warn?.(`zcode-memory: 设置页路由注册失败（开关不可用，记忆功能照常）：${error && error.message}`);
+  }
+}
+
 // 按名字/标题解析记忆：精确 > 包含。ZCode 的用法是「看索引 → 打开那条」，
 // 名字匹配比关键词打分更贴近这种用法，避免口语查询把对的那条排掉。
 // 返回 [{ it, tier }]，tier 4=精确 3=名字包含 2=标题包含 1=描述包含。
@@ -2190,6 +2512,20 @@ function resolveByName(items, want) {
 // 等下一个 agent 事件补授会让规则段的「save 后即可直写」变成空话。写工具成功后
 // 直接调这个 hook，本回合内立即补授。
 let sandboxGrantHook = null;
+// 开关变化后的即时刷新（由 registerSandboxGrants 注册）：enabled=true 补授、false 撤权。
+let sandboxGrantRefreshHook = null;
+// 在途自动抽取的 AbortController 集合（由 registerAutoExtract 维护）；关闭开关时统一 abort，
+// 避免已经发给模型的请求在关闭后继续落盘。只放活跃的 controller，数量很小。
+const activeExtractionAborts = new Set();
+function abortActiveExtractions() {
+  for (const ac of activeExtractionAborts) {
+    try {
+      ac.abort();
+    } catch {
+      /* noop */
+    }
+  }
+}
 
 function notifySandboxGrant(session) {
   try {
@@ -2307,6 +2643,19 @@ function registerSandboxGrants(ctx, readCfg) {
   };
   // 写工具成功后的即时补授入口（P2-3）。模块级变量：插件单实例，重载时覆盖。
   sandboxGrantHook = grant;
+  // 设置页开关变化后的即时撤/补授：不等下一个 agent 事件，否则「关闭即撤权」不成立。
+  sandboxGrantRefreshHook = (enabled) => {
+    try {
+      const agents = typeof ctx.get === "function" ? ctx.get("agents") : ctx.agents;
+      for (const agent of agents?.list?.() || []) {
+        if (!agent?.session || isSubagentSession(agent.session)) continue;
+        if (enabled) grant(agent.session);
+        else disposeGrant(agent.session);
+      }
+    } catch {
+      /* noop */
+    }
+  };
   // 子代理不写记忆，不给它们扩写权限。
   ctx.on("agent/created", ({ agent }) => {
     if (!isSubagentSession(agent?.session)) grant(agent?.session);
@@ -2332,6 +2681,7 @@ function registerSandboxGrants(ctx, readCfg) {
     ctx.effect(() => () => {
       for (const session of [...grants.keys()]) disposeGrant(session);
       if (sandboxGrantHook === grant) sandboxGrantHook = null;
+      sandboxGrantRefreshHook = null;
     }, "zcode-memory: writable root grants");
   }
 }
@@ -2363,6 +2713,7 @@ function registerWriteTools(ctx, readCfg) {
     },
     async execute(args, exec) {
       const c = readCfg();
+      if (!c.enabled) return { ok: false, message: "zcode-memory is disabled in settings." };
       if (!c.writeEnabled) return { ok: false, message: "writeEnabled=false" };
       if (isSubagentSession(exec?.agent?.session)) {
         return { ok: false, message: "子代理不写项目记忆（origin=subagent）；需要记的事实请交回主代理。" };
@@ -2460,6 +2811,7 @@ function registerWriteTools(ctx, readCfg) {
       render: (_a, v) => [{ type: "text", text: v?.message || "updated" }],
     },    async execute(args, exec) {
       const c = readCfg();
+      if (!c.enabled) return { ok: false, message: "zcode-memory is disabled in settings." };
       if (!c.writeEnabled) return { ok: false, message: "writeEnabled=false" };
       if (isSubagentSession(exec?.agent?.session)) {
         return { ok: false, message: "子代理不写项目记忆（origin=subagent）；需要记的事实请交回主代理。" };
@@ -2590,6 +2942,7 @@ function registerWriteTools(ctx, readCfg) {
     },
     async execute(args, exec) {
       const c = readCfg();
+      if (!c.enabled) return { ok: false, message: "zcode-memory is disabled in settings." };
       if (!c.writeEnabled) return { ok: false, message: "writeEnabled=false" };
       if (isSubagentSession(exec?.agent?.session)) {
         return { ok: false, message: "子代理不写项目记忆（origin=subagent）；需要记的事实请交回主代理。" };
@@ -2711,6 +3064,7 @@ function registerWriteTools(ctx, readCfg) {
     isConcurrencySafe: () => true,
     async execute(args, exec) {
       const c = readCfg();
+      if (!c.enabled) return { ok: false, message: "zcode-memory is disabled in settings.", items: [] };
       const cwd = exec?.agent?.session?.header?.cwd;
       const raw = String(args?.scope ?? "all").toLowerCase();
       const scope = ["all", "project", "global"].includes(raw) ? raw : "all";
@@ -2786,6 +3140,7 @@ function registerWriteTools(ctx, readCfg) {
     isConcurrencySafe: () => true,
     async execute(_args, exec) {
       const c = readCfg();
+      if (!c.enabled) return { ok: false, message: "zcode-memory is disabled in settings.", dirs: [], files: 0, indexLines: 0, brokenLinks: [] };
       const cwd = exec?.agent?.session?.header?.cwd;
       const dirs = scopes(c.memoriesRoot, cwd, c);
       const items = collect(c.memoriesRoot, cwd, c);
@@ -2918,6 +3273,9 @@ function registerWriteTools(ctx, readCfg) {
     },
     async execute(args, exec) {
       const c = readCfg();
+      if (!c.enabled) {
+        return { ok: false, message: "zcode-memory is disabled in settings.", dryRun: true, written: false, skipped: [] };
+      }
       // 子代理连索引自愈也不能做：dryRun:false 会直接改 MEMORY.md。
       if (isSubagentSession(exec?.agent?.session)) {
         return { ok: false, message: "子代理不改项目记忆索引（origin=subagent）。", dryRun: true, written: false };
@@ -2925,7 +3283,8 @@ function registerWriteTools(ctx, readCfg) {
       const cwd = exec?.agent?.session?.header?.cwd;
       const rawScope = String(args?.scope ?? "all").toLowerCase();
       const scope = ["all", "project", "global"].includes(rawScope) ? rawScope : "all";
-      const dryRun = args?.dryRun !== false || !c.writeEnabled;
+      // 有效 dryRun：参数未显式要求写入、只读配置、或总开关关闭时都必须是 true。
+      const dryRun = args?.dryRun !== false || !c.writeEnabled || !c.enabled;
       // 写操作只认 cwd 解析出的项目目录：fallbackCwd 仅供读取，不能写进别的项目。
       const dirs = scopesStrict(c.memoriesRoot, cwd, c).filter((d) => scope === "all" || d.scope === scope);
       if (!dirs.length) return { ok: false, message: `未找到记忆目录（cwd=${cwd ?? "?"}）。`, dryRun, written: false, skipped: [] };
@@ -3615,12 +3974,27 @@ function registerSubagentGuard(ctx, readCfg) {
   ctx.on("tools/pre-execute", async (exec, next) => {
     const decision = await next();
     const c = readCfg();
-    if (!c.enabled) return decision;
     const name = String(exec?.name || "").toLowerCase();
     if (!STAMP_TOOLS.has(name)) return decision;
     const cwd = exec?.agent?.session?.header?.cwd;
     try {
       const roots = [expandHome(c.memoriesRoot)];
+      // 开关状态文件不是记忆，但它在（grantScope=root 时的）可写根里；模型不能改它。
+      // memoryWritePaths 只看 .md，这里单独按落点路径检查。
+      try {
+        const settingsFile = settingsStatePath(c);
+        let rawArgs = exec?.arguments;
+        if (typeof rawArgs === "string") rawArgs = JSON.parse(rawArgs);
+        for (const p of collectCandidatePaths(rawArgs, new Set(), 0, name === "apply_patch")) {
+          const full = resolve(cwd || process.cwd(), expandHome(String(p)));
+          if (pathKey(full) === pathKey(settingsFile)) {
+            debugLog("deny write to settings state file", full);
+            return { kind: "deny", reason: "开关状态文件由设置页管理，拒绝直接写入。" };
+          }
+        }
+      } catch {
+        /* 解析失败交给下面的路径守卫 */
+      }
       // agent memory 可能落在仓库 .zcode 或 storageRoot：writeEnabled=false 同样要拦。
       if (c.agentMemoryEnabled && c.agentMemoryScope) {
         const preset = String(exec?.agent?.session?.header?.agentPreset || "");
@@ -3630,6 +4004,11 @@ function registerSubagentGuard(ctx, readCfg) {
         memoryWritePaths(exec, root, cwd, { includeIndex: true, patchLines: name === "apply_patch" }),
       );
       if (!paths.length) return decision;
+      // 总开关关闭：即使仍有残留授权，也不允许主代理/子代理用 Write/Edit 绕过工具写记忆。
+      if (!c.enabled) {
+        debugLog("deny write because zcode-memory disabled", paths);
+        return { kind: "deny", reason: "zcode-memory 已禁用：记忆写入已关闭。" };
+      }
       // 敏感段（.git/hooks/node_modules/.zcode/skills 等）里的 .md 不是记忆：
       // 主代理/子代理、只读/可写一律拒绝直写（原生对这些路径同样不走记忆放行规则）。
       for (const p of paths) {
@@ -3731,6 +4110,8 @@ function sessionLog(session) {
       // 而不是静默消失。
       droppedUnextracted: 0,
       droppedThroughSeq: 0,
+      // 关闭期间游标落盘的节流时间：重启后 seed 不会把关闭期间的对话补抽。
+      offPersistedAt: 0,
     };
     sessionLogs.set(session, st);
   }
@@ -4153,6 +4534,11 @@ function parseExtraction(raw, maxWrites = 2, { strict = false } = {}) {
 
 function applyExtraction(writes, cfg, cwd, sessionId) {
   if (!writes.length) return { written: 0 };
+  // 兜底：开关在模型调用期间被关掉时，哪怕调用方已经拿到 writes，也绝不落盘。
+  // cfg 是发请求那一刻的快照；这里直接读状态文件，不能依赖它。
+  if (!cfg.enabled || !cfg.writeEnabled || readSettingsState(cfg).enabled === false) {
+    return { written: 0, disabled: true };
+  }
   const dir = resolveWriteDir(cfg, cwd, "project");
   const root = expandHome(cfg.memoriesRoot);
   const readIndex = (mem) => (existsSync(mem) ? readUtf8Strict(mem) : "");
@@ -4860,6 +5246,10 @@ function trimManifestText(text, budget) {
 
 async function runExtraction(ctx, cfg, selection, items, info) {
   if (!items.length) return { writes: 0, written: 0 };
+  // 关闭后不再发起模型调用/写盘；游标由调用方按 coveredSeq 越过本窗。
+  if (!cfg.enabled || !cfg.writeEnabled || readSettingsState(cfg).enabled === false) {
+    return { writes: 0, written: 0, coveredSeq: items[items.length - 1].seq, disabled: true };
+  }
   const pool = strictProjectPool(cfg, info.cwd);
   // 配额：项目记忆优先（各自按 mtime），剩余额度给全局；上限对齐原生 200 条。
   const byMtime = (a, b) => b.mtimeMs - a.mtimeMs;
@@ -5000,7 +5390,13 @@ function startPending(ctx, readCfg, agent, st) {
   if (!agent || agent.status !== "idle") return;
   const c = readCfg();
   if (!c.enabled || !c.writeEnabled || !c.autoExtract) {
+    // 关闭后不再抽取：把游标越过这段待抽内容，避免重开后补抽关闭期间/关闭前的积压。
+    const dropThrough = Number(st.pending.throughSeq) || 0;
     st.pending = null;
+    if (!c.enabled) {
+      st.cursorSeq = Math.max(st.cursorSeq, dropThrough, st.turnStartSeq || 0, ...st.items.map((x) => x.seq));
+      st.items = st.items.filter((x) => x.seq > st.cursorSeq);
+    }
     return;
   }
   // abort 连续重试没有意义（父 signal 可能永久处于 aborted）：最多 2 次，之后等新回合。
@@ -5027,6 +5423,7 @@ function startPending(ctx, readCfg, agent, st) {
   st.agent = agent;
   const ac = new AbortController();
   st.extractAbort = ac;
+  activeExtractionAborts.add(ac);
   let job;
   // 本轮已完成的窗口计数/写入累计放到 job 外面：abort/失败分支也要能如实展示
   // 「abort/失败之前已经写了 N 条」，而不是一律清零（复查 P3）。
@@ -5053,6 +5450,26 @@ function startPending(ctx, readCfg, agent, st) {
         let capped = "";
         for (;;) {
           const cc = readCfg();
+          // 开关可能在本轮抽取期间被关掉：不再发起下一窗，也不让当前窗落盘。
+          // 关闭后的未抽取内容直接越过（关闭期间的对话不该在重开后补抽）。
+          if (!cc.enabled || !cc.writeEnabled || !cc.autoExtract) {
+            capped = "disabled";
+            ac.abort();
+            st.cursorSeq = Math.max(st.cursorSeq, st.turnStartSeq || 0, ...st.items.map((x) => x.seq));
+            st.items = st.items.filter((x) => x.seq <= st.cursorSeq);
+            st.pending = null;
+            const disabledCursor = mergedCursorMap(cc, info.sessionId, st.cursorSeq, info.createdAt);
+            writeExtractState(cc, {
+              lastSkipReason: "disabled",
+              lastSkipAt: new Date().toISOString(),
+              lastCwd: info.cwd || "",
+              lastLimit: "",
+              ...backlogPatch(st, turn),
+              lastWrites: [],
+              ...(disabledCursor ? { cursorBySession: disabledCursor } : {}),
+            });
+            break;
+          }
           const win = extractWindowFor(st, turn, cc.autoExtractMaxMessages);
           if (!win.length) break;
           failThroughSeq = win[win.length - 1].seq;
@@ -5146,6 +5563,7 @@ function startPending(ctx, readCfg, agent, st) {
     st.pending ??= snapshot;
     st.extracting = false;
     st.extractAbort = null;
+    activeExtractionAborts.delete(ac);
     return;
   }
   job
@@ -5230,6 +5648,7 @@ function startPending(ctx, readCfg, agent, st) {
     )
     .finally(() => {
       st.extracting = false;
+      activeExtractionAborts.delete(ac);
       if (st.extractAbort === ac) st.extractAbort = null;
       if (!st.pending || st.agent?.status !== "idle") return;
       // 退避重试：abort/失败后不能在同一 idle 里紧循环（实测可饿死事件循环）。
@@ -5256,6 +5675,35 @@ function registerAutoExtract(ctx, readCfg) {
     try {
       const st = sessionLog(session);
       const type = String(event?.type || "");
+      // 总开关关闭期间：不缓冲对话，游标直接越过。这样重开后不会把关闭期间的
+      // 内容补抽成记忆；游标节流落盘，进程重启后 seed 也不会回填这段。
+      const cNow = readCfg();
+      if (!cNow.enabled) {
+        const seq = Number(event?.seq) || 0;
+        if (type === "turn/start") {
+          st.turn = Number(event.data?.turn) || st.turn;
+          st.turnStartSeq = seq || st.turnStartSeq;
+        }
+        if (seq > st.cursorSeq) st.cursorSeq = seq;
+        if (st.items.length) st.items = st.items.filter((x) => x.seq > st.cursorSeq);
+        st.pending = null;
+        if (seq > 0 && Date.now() - (st.offPersistedAt || 0) > 5000) {
+          st.offPersistedAt = Date.now();
+          const sid = session?.header?.id ?? session?.header?.sessionId;
+          const cursorMap = mergedCursorMap(cNow, sid, st.cursorSeq, session?.header?.createdAt);
+          if (cursorMap) {
+            writeExtractState(cNow, {
+              cursorBySession: cursorMap,
+              lastSkipReason: "disabled",
+              lastSkipAt: new Date().toISOString(),
+              lastCwd: session?.header?.cwd || "",
+              lastLimit: "",
+              lastWrites: [],
+            });
+          }
+        }
+        return;
+      }
       if (type === "turn/start") {
         st.turn = Number(event.data?.turn) || st.turn;
         st.turnStartSeq = Number(event.seq) || st.turnStartSeq;
@@ -5317,10 +5765,34 @@ function registerAutoExtract(ctx, readCfg) {
   ctx.on("agent/turn-stopping", (payload) => {
     try {
       const c = readCfg();
-      if (!c.enabled || !c.writeEnabled || !c.autoExtract) return;
       const agent = payload?.agent;
       const session = agent?.session;
-      if (!session || typeof agent.whenIdle !== "function" || typeof agent.runMaintenance !== "function") return;
+      if (!session) return;
+      // 关闭/只读/关抽取：不排抽取，并把游标越过本回合末尾（关闭期间的内容不补抽）。
+      if (!c.enabled || !c.writeEnabled || !c.autoExtract) {
+        const st = sessionLog(session);
+        const seq = Number(session.seq) || 0;
+        if (seq > st.cursorSeq) st.cursorSeq = seq;
+        if (st.items.length) st.items = st.items.filter((x) => x.seq > st.cursorSeq);
+        st.pending = null;
+        if (seq > 0 && Date.now() - (st.offPersistedAt || 0) > 5000) {
+          st.offPersistedAt = Date.now();
+          const sid = session.header?.id ?? session.header?.sessionId;
+          const cursorMap = mergedCursorMap(c, sid, st.cursorSeq, session.header?.createdAt);
+          if (cursorMap) {
+            writeExtractState(c, {
+              cursorBySession: cursorMap,
+              lastSkipReason: "disabled",
+              lastSkipAt: new Date().toISOString(),
+              lastCwd: session.header?.cwd || "",
+              lastLimit: "",
+              lastWrites: [],
+            });
+          }
+        }
+        return;
+      }
+      if (typeof agent.whenIdle !== "function" || typeof agent.runMaintenance !== "function") return;
       // 子代理不单独抽记忆，避免把委派过程写进项目记忆。
       if (session.header?.origin === "subagent" || (session.header?.delegationDepth || 0) > 0) return;
       // G2/P3：恢复的会话可能先发 turn-stopping 再发 live 事件——必须在这里创建 log，
@@ -6158,9 +6630,52 @@ function agentHasWriteTools(ctx, agent) {
 }
 
 export function apply(ctx, config) {
-  const readCfg = () => normCfg(config);
+  // 设置页开关：_settings.json 的 enabled 只用来「再关一层」，不能推翻 profile 的 enabled:false。
+  // 运行中每秒最多 stat 一次文件：desktop/headless/TUI 可能共用同一个 memoriesRoot，
+  // 只在 apply 时读一次会让另一个进程的开关永远不生效。
+  // 注意：config 必须在每次 readCfg 时重新 normCfg——DSH 热更/测试会原地改这个对象，
+  // 快照成 baseCfg 会让后续改动不可见（sandbox-grants 回归实测）。
+  const settingsPathNow = () => settingsStatePath(normCfg(config));
+  const toggle = readSettingsState(normCfg(config));
+  const stateSig = () => {
+    try {
+      const st = lstatSync(settingsPathNow());
+      return `${st.mtimeMs}:${st.size}`;
+    } catch {
+      return "";
+    }
+  };
+  let lastSig = stateSig();
+  let lastCheck = Date.now();
+  const refreshToggle = (force) => {
+    const now = Date.now();
+    if (!force && now - lastCheck < 1000) return;
+    lastCheck = now;
+    const sig = stateSig();
+    if (sig === lastSig) return;
+    const next = readSettingsState(normCfg(config));
+    toggle.enabled = next.enabled;
+    toggle.error = next.error;
+    lastSig = sig;
+  };
+  const readCfg = () => {
+    refreshToggle(false);
+    const c = normCfg(config);
+    c.configEnabled = c.enabled;
+    if (toggle.enabled === false) c.enabled = false;
+    return c;
+  };
+  // 开关变化后的即时副作用：撤/补 sandbox 授权、abort 在途抽取。hook 缺失时静默。
+  const afterToggle = (enabled) => {
+    try {
+      sandboxGrantRefreshHook?.(enabled);
+    } catch {
+      /* noop */
+    }
+    if (!enabled) abortActiveExtractions();
+  };
   // sessionLog 创建时要读持久化游标：这里记下本 profile 的状态文件路径。
-  stateFileHint = extractStatePath(readCfg());
+  stateFileHint = extractStatePath(normCfg(config));
 
   // ---------- 注入通道 ----------
   // ZCode 把 MEMORY.md 当 instruction file 注入 user 侧；DSH 的等价正规通道是
@@ -6486,4 +7001,6 @@ export function apply(ctx, config) {
   registerAutoRemember(ctx, readCfg);
   registerExternalStamping(ctx, readCfg);
   registerSubagentGuard(ctx, readCfg);
+  // 设置页：展示记忆 + 开关（依赖 webServer，缺失时静默降级）。
+  registerSettingsApi(ctx, readCfg, toggle, { refresh: refreshToggle, afterToggle });
 }

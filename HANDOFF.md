@@ -1076,3 +1076,61 @@ backlog 状态已统一（§26）；P3：fence 未清 itemStack、`- - -` 被当
 
 - 版本 `1.0.0`；`npm test` → 提交 → `git push origin main` → `git tag v1.0.0` → `git push origin v1.0.0` → `gh release create v1.0.0 --notes-file RELEASE-NOTES-v1.0.0.md`。
 - 发布后需重启 DSH 桌面（↻）加载新代码。
+
+## 28. 第十五轮：设置页（展示记忆 + 总开关，v1.1.0，2026-12-05）
+
+用户需求原话：「给 dsh-zcode-memory 做个设置页，不需要啥功能，只需要展示记忆和开关记忆功能就行」。
+
+#### 设计决定
+
+| 决定 | 理由 |
+|---|---|
+| 用 `settings.section` 槽位，`order: 83`（顾问 82 之后） | 与 dsh-advisors / dsh-dsh-memory-switch 同款；插件 client bundle 由 `package.json` 的 `dsh.client` + `exports["./client"]` 自动注册，无需改宿主 |
+| 开关状态写 `<memoriesRoot>/_settings.json`，不写 DSH_HOME | 与 `_extract-state.json` 同目录：偏好跟着这份记忆库走；ZCode 不认识 `_` 前缀文件，不会误读 |
+| 有效值 = `profile.enabled && (settings.enabled !== false)` | profile 的 `enabled:false` 是硬关闭，页面开关只能在「开」的基础上再关；避免页面把管理员配置悄悄推翻 |
+| `readCfg()` 每次叠加运行时开关（每秒最多 stat 一次文件） | 插件所有注入/工具/抽取都读 `readCfg()`，改一处即全链路生效；节流读盘兼顾多进程可见性与热路径开销 |
+| 清单列**所有工作区 + 全局**，不只当前 cwd | 设置页是全局页面，没有会话 cwd；与 `/memory export` 查看器同语义 |
+| body 截 1,600 字符、保留 `chars` 全长 | 一次 GET 不拖几 MB；页面需要时看长度提示 |
+
+#### 代码
+
+- host 半侧 `index.js`：
+  - `settingsStatePath/readSettingsState/writeSettingsState`（`_settings.json`，原子写）；
+  - `collectSettingsItems` / `settingsSnapshot`（工作区 + 全局、mtime 倒序、1,600 截断）；
+  - `hostIsLoopback` / `readJsonBody`；
+  - `registerSettingsApi`：`ctx.inject(['webServer'])` 注册 `/dsh-zcode-memory-api`；GET 快照，POST `{enabled:boolean}`；非本机 403、非布尔 400、其它方法 405；`webServer` 缺失时只 warn 不抛；
+  - `apply`：`toggle = readSettingsState(normCfg(config))`，`readCfg()` 叠加 `toggle.enabled === false`，并保留 `c.configEnabled` 供快照解释「为何打不开」。
+- client 半侧新增 `client.js`（手写 `__ModuleLoader__` bundle，零宿主 primitives）：开关卡片 + 记忆清单（搜索/刷新/点击展开正文），中英文字典，全部 `dsh-zmem-` 前缀、`--dsw-alias-*` token。
+- `package.json`：`version 1.1.0`；`exports["./client"]`；`files` 加 `client.js`；`dsh.client = { platform:"web", inject:["@deepseek-ai/dsh-client-ui-slots"] }`；`npm test` 加 `settings-api`。
+
+#### 测试
+
+- 新增 `tests/settings-api.mjs`（mock ctx 捕获 webServer 路由）：快照条数/标题/workspace 去哈希/全局 scope、body 截断与 `chars` 全长、非本机 403、POST 落盘 + 规则段/索引段立即变空、重新打开、非布尔 400 / PUT 405、重新 apply 从文件恢复、`profile enabled:false` 硬关闭时 POST 仍存偏好但有效值保持 false、缺 `webServer` 不抛。全过。
+- `npm test` **26 套**全绿（原 24 + settings-api + client-bundle）。
+- 2026-12-05 20:11 真实桌面验收（restart-button 助手重启，新 main 38360 / host 23296）：设置对话框出现「ZCode 记忆」页；开关显示「当前：已开启」，清单 `90 条 · 项目 90 / 全局 0`，搜索框与行内展开、刷新按钮均正常渲染；未出现保存/读取错误。
+- 合成鼠标点击在 150% DPI 下坐标不稳定（SetCursorPos 落点偏移），开关切换未做自动化点击验收；该路径由 `tests/settings-api.mjs` 覆盖（POST 落盘 + 规则/索引段立即变空 + 重新 apply 恢复）。
+
+#### 三路只读审查与整改（2026-12-05，v1.1.0 发布前）
+
+三个子代理分别审「宿主/接口/状态」「客户端/加载契约」「对抗性回归」，合并出 2 个 P0、3 个 P1、若干 P2。全部按下列方式修掉，`npm test` 升到 **27 套**：
+
+| 发现 | 修法 |
+|---|---|
+| **P0 关闭后写工具仍可写/删**（save/update/delete 只查 writeEnabled；list/status 完全不查） | 所有 `memory_*`（含 list/status/reindex）在 `enabled=false` 时拒绝；subagent/直写守卫也拒绝；补 `settings-api` 逐工具断言 |
+| **P0 接口可被远程/跨站调用**（只看 Host；空 Host/0.0.0.0 放行；任意网页可 text/plain 盲 POST） | `trustedRequest`：TCP 对端 loopback + Host 白名单 + Origin（dsh-app/loopback）+ `Sec-Fetch-Site`；POST 强制 `application/json`；错误码 403/415/400/413/405；补安全测试 |
+| **P1 在途抽取关闭后继续落盘** | 抽取循环每窗检查 enabled；POST 关闭 abort 所有活跃 controller；`runExtraction` / `applyExtraction` 写前直接读 `_settings.json` 兜底 |
+| **P1 关闭期对话重开后被补抽** | `session/event` 关闭时不缓冲、游标直接越过并按 5s 节流落盘；turn-stopping/startPending 同样推进游标，重启 seed 也回填不到关闭区间 |
+| **P1 多进程开关只在 apply 时读一次** | `readCfg` 每秒最多 stat 一次 `_settings.json`，变化重读；GET 强制刷新；多实例测试覆盖 |
+| **P2 开关不即时撤/补 sandbox 授权** | `registerSandboxGrants` 暴露 `sandboxGrantRefreshHook`，POST 后立即 dispose/grant；测试不等 agent/status |
+| **P2 子目录同名文件撞 React key、标题覆盖** | 条目返回 `rel`（相对 memory 目录），client key 用 `scope+workspaceId+rel`；嵌套条目显示 rel |
+| **P2 快照无上限/每次全量读正文** | 第一遍只 walk+stat，分页后才 parse 当前页（默认 200，可加载更多）；description/title/name/type 也截断；POST 只回开关状态不回列表。1,000 条实测 907ms/5.1MB → 144ms/472KB |
+| **P2 状态文件无大小上限/失败静默** | 读前 lstat，>64KB/symlink/非文件/坏 JSON 报 `stateError`，页面显示；读失败仍跟随 profile |
+| **P2/3 客户端竞态、无障碍、滚动** | 请求代际 + mounted 守卫（effect 重跑时重置为 true，StrictMode 下 cleanup 不会永久置 false）；正文移出 `role=button` 作为兄弟节点并 `aria-controls`；去掉列表 `overscroll-behavior:contain`；加载更多/搜索只覆盖已加载条目的提示 |
+| **P3 文档夸大** | README/HANDOFF/client 文案统一为「全部工具拒绝、关闭期不补抽、立即撤权」；profile 硬关闭改为「页面可打开、开关置灰」 |
+
+> 仍未做：真实桌面上的开关点击验收（合成点击在 150% DPI 下不稳定）；语义已由 `settings-api` + `settings-disable` 两套测试覆盖。
+
+#### 下一步（接手可做）
+
+1. 如需 UI 层再验开关：手动点一下开关，确认 `<memoriesRoot>/_settings.json` 出现 `enabled:false`，下一回合注入段消失；再点回来。
+2. 如需发布：`git commit` → `git push` → `tag v1.1.0` → release（流程见 §27）。

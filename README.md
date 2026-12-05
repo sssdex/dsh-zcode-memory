@@ -54,6 +54,29 @@
 
 更新/删除也接受**索引标题**（不必先 `memory_list` 找 slug）：`memory_update({name:"索引标题"})`、`memory_delete({name:"索引标题"})`；标题有歧义时只报候选、不动文件。
 
+## 设置页
+
+桌面版 **设置 → ZCode 记忆**（`settings.section` 槽位，order 83）。只做两件事：
+
+| 区域 | 行为 |
+|---|---|
+| 总开关 | 关闭后：停止索引/规则注入与后台自动抽取；所有 `memory_*` 工具和 `Write/Edit/apply_patch` 直写记忆一律拒绝；在途抽取被 abort，模型即使已返回也不会落盘；关闭期间产生的对话不缓冲，重开后不会补抽；sandbox 写授权**立即撤销**。记忆文件原样保留，重新打开即恢复（授权立即补回）。开关不重建插件、不需要重启 |
+| 记忆清单 | 列出 `memoriesRoot` 下**所有工作区 + 全局**的记忆（不只当前 cwd），按 mtime 倒序，默认返回最新 200 条并可「加载更多」；点一行展开正文，带搜索框与刷新。正文截到 1,600 字符、摘要 500、标题 300，`chars` 保留全文长度。页面展示范围大于模型可见范围（模型只看当前工作区 + 按配置开启的全局） |
+
+**状态与优先级**：开关写在 `<memoriesRoot>/_settings.json`（与 `_extract-state.json` 同目录）：
+
+```json
+{ "version": 1, "enabled": false }
+```
+
+- 文件不存在 / `enabled` 非布尔 → 跟随 profile 配置（默认开启）；
+- 文件损坏/超大/是 symlink/读失败 → 同样跟随 profile，但页面会显示 `状态文件异常（code）`，不静默当成「没有偏好」；
+- profile 配置里的 `enabled: false` 是**硬关闭**：页面仍可打开，但开关置灰、显示原因；在此之上只能再关，不能把它打开；
+- 有效值 = `profile.enabled && (settings.enabled !== false)`。多个进程共用 `memoriesRoot` 时，每进程最多 1 秒重读一次文件，桌面/headless/TUI 之间会收敛；GET 会强制刷新，切换后另一个进程的页面立即看到。
+- 读写走同源路由 `/dsh-zcode-memory-api`，由 host 半侧的 `webServer` 提供；`webServer` 缺失时静默降级，记忆功能本身不受影响。接口校验 TCP 对端、`Host`、`Origin`、`Sec-Fetch-Site`，POST 强制 `Content-Type: application/json`（跨站简单请求被挡在预检外）；非本机/跨站请求返回 403/415。
+
+> 页面代码改动仍需**重启 DSH** 才会加载（DSH 不热更插件）；仅切换开关不需要。
+
 ## 实测
 
 - 69 条记忆索引 6,813 字符全量注入（默认预算 25,000，对齐 ZCode）
@@ -97,7 +120,7 @@ dsh plugin --profile <profile> add D:/DeepSeek-Workspace/dsh-zcode-memory
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `enabled` | `true` | 总开关 |
+| `enabled` | `true` | 总开关（profile 配置）。设为 `false` 时设置页也无法打开；设置页的开关另存于 `<memoriesRoot>/_settings.json`，见「设置页」 |
 | `memoriesRoot` | `~/.zcode/cli/memories` | ZCode 记忆根目录 |
 | `injectProject` | `true` | 注入项目索引 |
 | `indexBudgetChars` | `25000` | 索引字符上限；默认值就是 ZCode 的 25,000，不配置时与原生逐字符一致；**0 = 不限制**。`native` 下是**每个 MEMORY.md 各自**的上限，`plugin` 下是**跨 scope 的总预算**，agent memory 的 `## MEMORY.md` 另算一份 |
