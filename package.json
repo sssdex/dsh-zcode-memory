@@ -1,6 +1,6 @@
 {
   "name": "dsh-zcode-memory",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "在 DeepSeek Harness 中读写 ZCode/WorkBuddy 的文件式长期记忆：MEMORY.md 索引常驻 + memory_recall 按需召回 + 回合结束后台自动抽取 + save/update/delete 原地写回。",
   "type": "module",
   "main": "index.js",
@@ -34,9 +34,9 @@
     }
   },
   "engines": {
-    "dsh": ">=0.2.1-rc.5"
+    "dsh": ">=0.2.2-rc.3"
   },
   "scripts": {
-    "test": "node tests/smoke.mjs && node tests/func.mjs && node tests/extract.mjs && node tests/extract-retry.mjs && node tests/abort-loop.mjs && node tests/append-race.mjs && node tests/native-tools.mjs"
+    "test": "node tests/smoke.mjs && node tests/func.mjs && node tests/extract.mjs && node tests/extract-retry.mjs && node tests/abort-loop.mjs && node tests/append-race.mjs && node tests/native-tools.mjs && node tests/native-tools-edge.mjs && node tests/save-append-edges.mjs && node tests/context-memo.mjs && node tests/sandbox-grants.mjs"
   }
 }

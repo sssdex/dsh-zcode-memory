@@ -1,0 +1,133 @@
+// N1 边界：memory_save 的 O_APPEND 追加与永久失败回滚。
+// 覆盖：末尾无换行、CRLF 保持、GBK/BOM 索引回滚、同名 rel 回 upsert 不重复、
+//       MEMORY.md 为 symlink 时拒绝写入且回滚正文（无 symlink 权限则 skip）。
+// 用法: node save-append-edges.mjs [index.js 路径]
+import { pathToFileURL } from "node:url";
+import {
+  mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, symlinkSync, unlinkSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const modUrl = process.argv[2] ? pathToFileURL(process.argv[2]).href : new URL("../index.js", import.meta.url).href;
+const mod = await import(modUrl);
+
+const root = mkdtempSync(join(tmpdir(), "zcm-append-"));
+const cwd = mkdtempSync(join(tmpdir(), "zcm-appendcwd-"));
+const reg = { sections: [], contexts: [], tools: [], commands: [], handlers: new Map() };
+const ctx = {
+  systemPrompt: { section: (o) => reg.sections.push(o), context: (o) => reg.contexts.push(o) },
+  tools: { register: (d) => reg.tools.push(d) },
+  commands: { register: (c) => reg.commands.push(c) },
+  on: (ev, fn) => { if (!reg.handlers.has(ev)) reg.handlers.set(ev, []); reg.handlers.get(ev).push(fn); },
+  llm: { stream: async function* () {} },
+};
+mod.apply(ctx, { memoriesRoot: root, enabled: true, promptStyle: "native" });
+
+const save = reg.tools.find((t) => t.name === "memory_save");
+const exec = { agent: { session: { id: "sess-append", header: { cwd, createdAt: "2026-12-05T10:00:00.000Z" } } } };
+const fails = [];
+const check = (cond, msg, extra) => {
+  if (!cond) fails.push(msg + (extra !== undefined ? ` :: ${JSON.stringify(extra).slice(0, 300)}` : ""));
+};
+
+const seed = await save.execute({ title: "Seed", description: "seed", body: "seed body", scope: "project" }, exec);
+check(seed.ok, "seed save", seed);
+function dirnameOf(p) {
+  const i = Math.max(String(p).lastIndexOf("/"), String(p).lastIndexOf("\\"));
+  return String(p).slice(0, i);
+}
+const projectDir = dirnameOf(seed.file);
+const mem = join(projectDir, "MEMORY.md");
+check(existsSync(projectDir), "project dir", projectDir);
+
+// 工具函数：重置索引为给定内容（直接覆盖，绕过插件）。
+function setIndex(content) {
+  writeFileSync(mem, content, { encoding: "utf8" });
+}
+function readIndex() {
+  return readFileSync(mem, "utf8");
+}
+
+// ---------- 1. 末尾无换行：追加行不能并进上一行 ----------
+{
+  setIndex("- [A](a.md) — a");
+  writeFileSync(join(projectDir, "a.md"), "---\nname: a\n---\n\nA\n");
+  const r = await save.execute({ title: "NoTrail", description: "d", body: "b", scope: "project" }, exec);
+  const lines = readIndex().split(/\r?\n/).filter((l) => l !== "");
+  check(r.ok, "no-trailing-newline save ok", r);
+  check(lines.length === 2 && lines[0].startsWith("- [A]") && lines[1].startsWith("- [NoTrail]"), "no-trailing-newline appended as own line", lines);
+}
+
+// ---------- 2. CRLF 索引：追加行沿用 CRLF ----------
+{
+  setIndex("- [A](a.md)\r\n");
+  const r = await save.execute({ title: "Crlf", description: "d", body: "b", scope: "project" }, exec);
+  const bytes = readFileSync(mem, "utf8");
+  const crlf = (bytes.match(/\r\n/g) || []).length;
+  const bareLf = (bytes.match(/(?<!\r)\n/g) || []).length;
+  check(r.ok, "crlf save ok", r);
+  check(crlf === 2 && bareLf === 0, "appended line keeps CRLF", { crlf, bareLf, text: JSON.stringify(bytes) });
+}
+
+// ---------- 3. GBK 索引：拒绝写入并回滚正文 ----------
+{
+  const gbk = Buffer.from([0x2d, 0x20, 0xb2, 0xe2, 0xca, 0xd4, 0x0a]); // "- 测试\n" (GBK)
+  writeFileSync(mem, gbk);
+  const r = await save.execute({ title: "GbkDenied", description: "d", body: "b", scope: "project" }, exec);
+  check(r.ok === false && /UTF-8/.test(r.message), "GBK index rejected", r);
+  check(readFileSync(mem).equals(gbk), "GBK index bytes untouched");
+  check(!existsSync(join(projectDir, "GbkDenied.md")), "body rolled back after permanent index failure");
+}
+
+// ---------- 4. BOM 索引：同上 ----------
+{
+  const withBom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("- [A](a.md)\n")]);
+  writeFileSync(mem, withBom);
+  const r = await save.execute({ title: "BomDenied", description: "d", body: "b", scope: "project" }, exec);
+  check(r.ok === false && /UTF-8/.test(r.message), "BOM index rejected", r);
+  check(readFileSync(mem).equals(withBom), "BOM index bytes untouched");
+  check(!existsSync(join(projectDir, "BomDenied.md")), "body rolled back on BOM index");
+}
+
+// ---------- 5. 索引已有同名 rel（正文不存在）：回退 upsert，不产生重复行 ----------
+{
+  setIndex("- [Dup](dup.md) — old hook\n");
+  const r = await save.execute({ title: "Dup", description: "fresh hook", body: "b", scope: "project" }, exec);
+  const lines = readIndex().split(/\r?\n/).filter((l) => l.trim());
+  check(r.ok, "upsert fallback save ok", r);
+  check(lines.filter((l) => l.includes("(dup.md)")).length === 1, "existing rel upserted without duplicate", lines);
+  check(lines[0].includes("fresh hook"), "upsert refreshes hook", lines);
+}
+
+// ---------- 6. MEMORY.md 为 symlink：拒绝写入并回滚正文 ----------
+{
+  const sentinel = join(root, "sentinel.txt");
+  writeFileSync(sentinel, "SENTINEL\n");
+  unlinkSync(mem);
+  let linked = false;
+  try {
+    symlinkSync(sentinel, mem, "file");
+    linked = true;
+  } catch {
+    // Windows 无开发者模式/管理员：无权限建 symlink，跳过这一项。
+  }
+  if (linked) {
+    const r = await save.execute({ title: "SymDenied", description: "d", body: "b", scope: "project" }, exec);
+    check(r.ok === false && /symlink/i.test(r.message), "symlink index rejected", r);
+    check(readFileSync(sentinel, "utf8") === "SENTINEL\n", "symlink target untouched");
+    check(!existsSync(join(projectDir, "SymDenied.md")), "body rolled back on symlink index");
+  } else {
+    writeFileSync(mem, "- [A](a.md)\n");
+    console.log("skip: symlink capability unavailable");
+  }
+}
+
+console.log(fails.length ? `FAIL ${fails.length}:\n - ` + fails.join("\n - ") : "ALL PASS");
+if (!fails.length) {
+  try {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  } catch {}
+}
+process.exit(fails.length ? 1 : 0);

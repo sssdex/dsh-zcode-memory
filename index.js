@@ -17,7 +17,7 @@
 
 import {
   readFileSync,
-  appendFileSync,
+  constants,
   readdirSync,
   lstatSync,
   existsSync,
@@ -72,6 +72,10 @@ const DEFAULTS = {
   autoExtract: true,
   autoExtractMaxMessages: 24,
   autoExtractMaxChars: 24000,
+  // 真 tool-calling 抽取里，工具结果回灌的累计预算（所有轮次共享）。
+  // autoExtractMaxChars 管清单+对话；工具结果另算，否则 5 轮 × 6 次 read × 2500 字符
+  // 会把请求撑到 60k（实测）。
+  autoExtractToolChars: 12000,
   autoExtractMinUserWords: 3,
   autoExtractTimeoutMs: 60000,
   // 抽取不必用主模型：填了 provider+model 就用这条便宜路由；留空则沿用会话当前模型。
@@ -216,6 +220,7 @@ function normCfg(config) {
   c.autoExtract = toBool(c.autoExtract, true);
   c.autoExtractMaxMessages = toPosInt(c.autoExtractMaxMessages, DEFAULTS.autoExtractMaxMessages);
   c.autoExtractMaxChars = toPosInt(c.autoExtractMaxChars, DEFAULTS.autoExtractMaxChars);
+  c.autoExtractToolChars = toPosInt(c.autoExtractToolChars, DEFAULTS.autoExtractToolChars);
   c.autoExtractMinUserWords =
     Number(c.autoExtractMinUserWords) === 0 ? 0 : toPosInt(c.autoExtractMinUserWords, DEFAULTS.autoExtractMinUserWords);
   c.autoExtractTimeoutMs = toPosInt(c.autoExtractTimeoutMs, DEFAULTS.autoExtractTimeoutMs);
@@ -246,15 +251,26 @@ function promptMemoKey(cfg, context) {
   const session = context?.agent?.session;
   if (!cfg.enabled || isSubagentSession(session)) return "";
   const cwd = session?.header?.cwd;
+  // agentPreset 必须进 key：agentMemoryName 留空时，段文本取决于每个会话的 preset；
+  // 两个同 cwd 会话在 200ms 内先后求值，否则会把 12KB 的 agent memory 段串给对方。
   const parts = [
     String(cwd || ""),
     expandHome(cfg.memoriesRoot),
+    String(session?.header?.agentPreset || ""),
     cfg.promptStyle,
     cfg.injectDate ? "d1" : "d0",
+    cfg.injectProject ? "p1" : "p0",
+    cfg.injectGlobal ? "g1" : "g0",
     cfg.writeEnabled ? "w1" : "w0",
     cfg.keepIndexLinks ? "l1" : "l0",
     cfg.indexBudgetChars,
     cfg.indexMaxLines,
+    cfg.fallbackCwd,
+    cfg.workspaceIdentity,
+    cfg.agentMemoryEnabled ? "am1" : "am0",
+    cfg.agentMemoryScope,
+    cfg.agentMemoryStorageRoot,
+    cfg.agentMemoryName,
   ];
   try {
     for (const { dir, scope } of scopes(cfg.memoriesRoot, cwd, cfg)) {
@@ -1147,7 +1163,7 @@ function appendIndexLineIfAbsent(mem, rel, line) {
   if (before == null) {
     throw new Error("MEMORY.md 不是 UTF-8 无 BOM 文本；为避免整文件重编码已拒绝改写，请先转码。");
   }
-  const present = new RegExp(`^[ \\t]*[-*][ \\t]*\\[.*?\\]\\(${indexRelRe(rel)}\\)`, "m").test(before);
+  const present = new RegExp(`^[ \\t]*[-*][ \\t]*\\[.*?\\]\\(${indexRelRe(rel)}\\)`, indexMatchFlags("m")).test(before);
   if (present) return false;
   // append 会跟随符号链接，拦在 atomicWrite 外面的同一条规矩这里也要守。
   try {
@@ -1159,7 +1175,23 @@ function appendIndexLineIfAbsent(mem, rel, line) {
   const eol = detectEol(before);
   // 末尾没有换行时先补一个，否则追加行会并进最后一条。
   const prefix = before.length && !before.endsWith("\n") ? eol : "";
-  appendFileSync(mem, `${prefix}${line}${eol}`, { flag: "a", encoding: "utf8" });
+  const buf = Buffer.from(`${prefix}${line}${eol}`, "utf8");
+  // 用 fd 而不是 appendFileSync：需要 fsync（崩溃后索引行别丢）和 O_NOFOLLOW
+  // （lstat 与 open 之间被换成 symlink 的 TOCTOU 窗口，POSIX 上由内核拒绝）。
+  // Windows 没有 O_NOFOLLOW（0），只能靠上面的 lstat；`a` 语义由 O_APPEND 提供。
+  const noFollow = constants.O_NOFOLLOW || 0;
+  const fd = openSync(
+    mem,
+    constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | noFollow,
+    0o666,
+  );
+  try {
+    let off = 0;
+    while (off < buf.length) off += writeSync(fd, buf, off, buf.length - off);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
   return true;
 }
 
@@ -1170,13 +1202,22 @@ function indexRelRe(rel) {
   return `(?:\\.{1}[\\\\/])?` + norm.split("/").map(escapeRe).join("[\\\\/]");
 }
 
+// Windows 是大小写不敏感 FS：Foo.md 与 foo.md 是同一个文件，索引匹配也要跟着忽略大小写，
+// 否则会同时留下两条指向同一文件的索引行（dedupeIndexLines 用 pathKey 小写，口径不统一）。
+function indexMatchFlags(flags) {
+  return WIN ? `${flags}i` : flags;
+}
+
 function upsertIndexLine(md, rel, line) {
   const src = String(md || "");
   const eol = detectEol(src);
   const text = src;
   // 允许行首缩进；g + 只保留第一条：重复行收敛成一行（不是每行都替换成同一行）。
   // [^\r\n]* 与 \r?\n：CRLF 索引不能把上一行的 \r 留在文件里。
-  const re = new RegExp(`^[ \\t]*[-*][ \\t]*\\[.*?\\]\\(${indexRelRe(rel)}\\)[^\\r\\n]*(?:\\r?\\n|$)`, "gm");
+  const re = new RegExp(
+    `^[ \\t]*[-*][ \\t]*\\[.*?\\]\\(${indexRelRe(rel)}\\)[^\\r\\n]*(?:\\r?\\n|$)`,
+    indexMatchFlags("gm"),
+  );
   let first = true;
   // 函数替换：line 里的 $& / $' 不能被当成替换模式。
   if (re.test(text)) {
@@ -1196,7 +1237,10 @@ function upsertIndexLine(md, rel, line) {
 
 function removeIndexLine(md, rel) {
   // g：同一条记忆的重复索引行要全部删掉，否则自愈永远修不干净；缩进行同样要删。
-  const re = new RegExp(`^[ \\t]*[-*][ \\t]*\\[.*?\\]\\(${indexRelRe(rel)}\\)[^\\r\\n]*\\r?\\n?`, "gm");
+  const re = new RegExp(
+    `^[ \\t]*[-*][ \\t]*\\[.*?\\]\\(${indexRelRe(rel)}\\)[^\\r\\n]*\\r?\\n?`,
+    indexMatchFlags("gm"),
+  );
   return String(md || "").replace(re, "");
 }
 
@@ -1654,16 +1698,37 @@ function registerSandboxGrants(ctx, readCfg) {
       return undefined;
     }
   };
-  const grants = new Map(); // session -> disposer
+  const grants = new Map(); // session -> { dir, dispose }
+  const disposeGrant = (session) => {
+    const g = grants.get(session);
+    if (!g) return;
+    grants.delete(session);
+    try {
+      g.dispose();
+    } catch {
+      /* noop */
+    }
+  };
   const grant = (session) => {
-    if (!session || grants.has(session)) return;
+    if (!session) return;
+    const c = readCfg();
+    // 关掉插件或 writeEnabled 时不该扩大沙箱边界：守卫此时不拦直写，grant 却仍然有效，
+    // 等于「纯只读」配置下模型可以 Write 记忆根。
+    if (!c.enabled || !c.writeEnabled) {
+      disposeGrant(session);
+      return;
+    }
+    const dir = resolve(expandHome(c.memoriesRoot));
+    const existing = grants.get(session);
+    // 运行时改 memoriesRoot（配置对象热更）：旧根撤权，按新根重授。
+    if (existing && existing.dir === dir) return;
+    disposeGrant(session);
     const policy = policyOf();
     if (!policy || typeof policy.registerWritableRoot !== "function") return;
-    const dir = resolve(expandHome(readCfg().memoriesRoot));
     try {
       // registerWritableRoot 拒绝不存在的目录/符号链接；记忆根是我们自己的目录，建出来。
       mkdirSync(dir, { recursive: true });
-      grants.set(session, policy.registerWritableRoot(session, dir));
+      grants.set(session, { dir, dispose: policy.registerWritableRoot(session, dir) });
       debugLog("sandbox grant", session?.header?.id || session?.id || "?", dir);
     } catch (e) {
       debugLog("sandbox grant skipped", String(e?.message || e));
@@ -1673,20 +1738,13 @@ function registerSandboxGrants(ctx, readCfg) {
   ctx.on("agent/created", ({ agent }) => {
     if (!isSubagentSession(agent?.session)) grant(agent?.session);
   });
-  // 服务晚于 agent/created 挂载时，状态切换会补上（grant 已存在时是空操作）。
+  // 服务晚于 agent/created 挂载时，状态切换会补上（grant 已存在且配置未变时是空操作）；
+  // 也用来在 enabled/writeEnabled 被热更关掉时撤权。
   ctx.on("agent/status", ({ agent }) => {
     if (!isSubagentSession(agent?.session)) grant(agent?.session);
   });
   ctx.on("agent/disposed", ({ agent }) => {
-    const session = agent?.session;
-    const dispose = grants.get(session);
-    if (!dispose) return;
-    grants.delete(session);
-    try {
-      dispose();
-    } catch {
-      /* noop */
-    }
+    disposeGrant(agent?.session);
   });
   // 插件重载/配置热更前已存在的会话：补一次。
   try {
@@ -1694,6 +1752,13 @@ function registerSandboxGrants(ctx, readCfg) {
     for (const agent of agents?.list?.() || []) if (!isSubagentSession(agent?.session)) grant(agent?.session);
   } catch {
     /* noop */
+  }
+  // 插件卸载/reload：撤销本插件持有的全部授权。grant 的 disposer 由 sandboxPolicy
+  // 自己的 fiber 持有，不会随这个 Map 丢掉；不显式撤销会在重载后留下仍可写的旧根。
+  if (typeof ctx.effect === "function") {
+    ctx.effect(() => () => {
+      for (const session of [...grants.keys()]) disposeGrant(session);
+    }, "zcode-memory: writable root grants");
   }
 }
 
@@ -1768,10 +1833,11 @@ function registerWriteTools(ctx, readCfg) {
               writeIndexGuarded(mem, (cur) => toEol(upsertIndexLine(cur, rel, line), detectEol(cur)));
             }
           } catch (e) {
-            // 只有「索引编码不可改写」才回滚正文（永久失败，留着就是无索引孤儿）。
+            // 永久性拒绝（索引编码不可改写 / MEMORY.md 是 symlink）才回滚正文：
+            // 这两种情况 reindex 也补不上行，留着就是永远无索引的孤儿。
             // 索引被瞬时占用（EBUSY/EACCES）时保留正文，下次 reindex 补行——
             // 删除用户刚保存的记忆比留一条无索引文件更糟。
-            if (/UTF-8/.test(String(e?.message || ""))) {
+            if (/UTF-8|symlink|ENOENT/i.test(String(e?.message || ""))) {
               try {
                 unlinkSync(file);
               } catch {
@@ -3666,6 +3732,10 @@ async function runMemoryAgent(ctx, cfg, selection, basePrompt, info) {
 // 这样索引同步、skip 原因、replace 二次确认、配额都只有一条路径。
 const NATIVE_EXTRACT_TOOLS = ["memory_list", "memory_recall", "memory_read"];
 
+// dsh < 0.2.2-rc.3 的 tools.execute 只收单个调用、返回单 result（没有 batch.results）。
+// 一旦探测到这种形状就永久退回 JSON 动作模式，避免每回合白打一轮工具请求。
+let nativeToolsUnsupported = false;
+
 function extractToolSchemas(ctx, agent) {
   try {
     const allow = new Set(NATIVE_EXTRACT_TOOLS);
@@ -3679,6 +3749,7 @@ function extractToolSchemas(ctx, agent) {
 
 // 工具结果回灌的预算：只保留文本块，单条最多 2500 字符，避免一次 read 把上下文撑爆。
 function clipToolResultContent(content, maxChars = 2500) {
+  if (!(maxChars > 0)) return [{ type: "text", text: "（工具结果预算已用尽，已省略正文）" }];
   const blocks = Array.isArray(content) ? content : [];
   const out = [];
   let budget = maxChars;
@@ -3701,7 +3772,7 @@ function clipToolResultContent(content, maxChars = 2500) {
 //   3. 最后一轮不再声明工具，强制模型交最终 JSON；
 //   4. 没有可用工具（toolSet 被裁剪 / 老版本）时返回 null，调用方退回 JSON 动作模式。
 async function runMemoryToolAgent(ctx, cfg, selection, basePrompt, info) {
-  if (!info?.agent || typeof ctx.tools?.execute !== "function") return null;
+  if (!info?.agent || typeof ctx.tools?.execute !== "function" || nativeToolsUnsupported) return null;
   const schemas = extractToolSchemas(ctx, info.agent);
   if (!schemas.length) return null;
   debugLog("extract native tools", schemas.map((s) => s.name).join(","));
@@ -3711,6 +3782,7 @@ async function runMemoryToolAgent(ctx, cfg, selection, basePrompt, info) {
   const model = selection.model;
   const messages = [{ role: "user", content: [{ type: "text", text: basePrompt }] }];
   const seen = new Set(); // name+arguments 去重
+  let toolCharsLeft = Math.max(0, cfg.autoExtractToolChars); // 工具结果累计预算（跨轮）
   let parseFailures = 0;
   for (let round = 1; round <= rounds; round++) {
     if (info.signal?.aborted) throw new Error("extract aborted");
@@ -3739,13 +3811,27 @@ async function runMemoryToolAgent(ctx, cfg, selection, basePrompt, info) {
       Math.min(cfg.autoExtractTimeoutMs, remaining),
       info.signal,
     );
-    const calls = Array.isArray(turn.calls) ? turn.calls.slice(0, 6) : [];
+    // 同一轮出现重复 callId（畸形流/网关重放）时必须改写成唯一 id：assistant 与 tool
+    // 两端要逐字一致，否则 DeepSeek 适配器报 duplicate tool call id，且按 callId 映射的
+    // 结果会互相覆盖。调用数量硬上限 32（防御异常流）；超过 6 的仍写回消息但标为跳过，
+    // 不能悄悄丢掉——否则模型看不到自己多要的那几个结果。
+    const rawCalls = Array.isArray(turn.calls) ? turn.calls.slice(0, 32) : [];
+    const usedIds = new Set();
+    const calls = rawCalls.map((c, i) => {
+      const base = String(c?.id ?? "");
+      let id = base || `call-${round}-${i}`;
+      if (usedIds.has(id)) id = `${id}~${round}-${i}`;
+      usedIds.add(id);
+      return id === c?.id ? c : { ...c, id };
+    });
     if (!calls.length) {
       try {
         return parseExtraction(turn.text, cfg.autoExtractMaxWrites, { strict: true });
       } catch (e) {
         // 输出不可解析 ≠ 无需保存：给一次纠正机会，仍失败就抛错让游标停住。
-        if (++parseFailures > 1) throw e;
+        // 最后一轮没有下一次请求，continue 只会让 for 结束并报成 "exhausted"，
+        // 所以末轮直接抛出解析错误（更准确，也不会白烧）。
+        if (lastRound || ++parseFailures > 1) throw e;
         messages.push(
           {
             role: "assistant",
@@ -3766,6 +3852,19 @@ async function runMemoryToolAgent(ctx, cfg, selection, basePrompt, info) {
         continue;
       }
     }
+    // 模型把最终 writes 和工具调用混在同一轮：文本里已有合法 writes 就直接采纳，
+    // 不要丢掉它再去执行工具（下一轮未必还能拿到同一结论）。
+    if (String(turn.text || "").trim()) {
+      try {
+        return parseExtraction(turn.text, cfg.autoExtractMaxWrites, { strict: true });
+      } catch {
+        /* 不是合法 writes，继续按工具调用处理 */
+      }
+    }
+    // 最后一轮不执行工具：执行了也没有下一轮把结果交回模型，属于白跑。
+    if (lastRound) {
+      throw new Error("memory tool agent: last round returned tool calls instead of final writes");
+    }
     // 本轮全部调用一次性写进同一条 assistant 消息，再按顺序回灌各自的 tool_result。
     messages.push({
       role: "assistant",
@@ -3778,7 +3877,12 @@ async function runMemoryToolAgent(ctx, cfg, selection, basePrompt, info) {
     });
     const fresh = [];
     const skipped = new Map(); // callId -> 未执行原因
-    for (const c of calls) {
+    for (let i = 0; i < calls.length; i++) {
+      const c = calls[i];
+      if (i >= 6) {
+        skipped.set(c.id, "单轮调用超过 6 个，本次跳过（请合并成更少的调用）");
+        continue;
+      }
       const key = `${c.name}:${String(c.arguments || "")}`;
       if (!NATIVE_EXTRACT_TOOLS.includes(c.name)) skipped.set(c.id, "工具不在白名单（只允许 memory_list/recall/read）");
       else if (seen.has(key)) skipped.set(c.id, "同参数重复调用，已跳过");
@@ -3791,7 +3895,14 @@ async function runMemoryToolAgent(ctx, cfg, selection, basePrompt, info) {
     if (fresh.length) {
       try {
         const batch = await ctx.tools.execute({ calls: fresh, signal: info.signal, agent: info.agent });
-        resultsById = new Map((batch?.results || []).map((r) => [r.callId, r.result]));
+        if (!Array.isArray(batch?.results)) {
+          // 旧版 dsh（< 0.2.2-rc.3）的单调用 execute：没有 batch 形状。
+          // 标记后本次退回 JSON 动作模式（调用方看到 null），后续回合不再尝试。
+          nativeToolsUnsupported = true;
+          debugLog("extract native tools unsupported (legacy single-call execute), fallback");
+          return null;
+        }
+        resultsById = new Map(batch.results.map((r) => [r.callId, r.result]));
       } catch (e) {
         // 执行层失败也要给每个调用回一条错误结果，不能留下悬挂的 tool_use。
         debugLog("extract tool execute failed", String(e?.message || e));
@@ -3800,13 +3911,22 @@ async function runMemoryToolAgent(ctx, cfg, selection, basePrompt, info) {
     }
     for (const c of calls) {
       const res = resultsById.get(c.id);
+      let content;
+      if (res) {
+        content = clipToolResultContent(res.content, Math.min(2500, toolCharsLeft));
+        // 累计预算：跨轮共享，避免 5 轮 × 6 次 read 把请求撑到 60k。
+        for (const b of content) toolCharsLeft -= b.type === "text" ? String(b.text || "").length : 0;
+        if (toolCharsLeft < 0) toolCharsLeft = 0;
+      } else {
+        content = [{ type: "text", text: skipped.get(c.id) || "工具没有返回结果" }];
+      }
       messages.push({
         role: "tool",
         id: randomUUID(),
         source: { kind: "tool", callId: c.id },
         toolCallId: c.id,
         isError: res ? res.isError : true,
-        content: res ? clipToolResultContent(res.content) : [{ type: "text", text: skipped.get(c.id) || "工具没有返回结果" }],
+        content,
       });
     }
     debugLog("extract tools", round, calls.map((c) => c.name).join(","), `fresh=${fresh.length}`);
@@ -4809,6 +4929,9 @@ export function apply(ctx, config) {
       // 子代理拿不到记忆：ZCode 原生同样不给 subagent 项目记忆，避免委派过程被当成本项目事实。
       if (isSubagentSession(context?.agent?.session)) return "";
       const cwd = context?.agent?.session?.header?.cwd;
+      // 无 cwd 不注入：项目目录无从确定，native 段会把 process.cwd() 当项目目录展示，
+      // 反而把模型引向错误的写入目标（NEXT-v0.10 N2 的验收要求）。
+      if (!cwd) return "";
       const dirs = scopes(c.memoriesRoot, cwd, c);
       // upgraded: persistent agent memory 是另一套子系统（ZCode # Persistent Agent Memory），
       // 与 MEMORY.md 索引并行注入；默认关，按 agent 开启。

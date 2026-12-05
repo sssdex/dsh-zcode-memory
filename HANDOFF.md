@@ -823,3 +823,48 @@ esources\glm\zcode.cjs` 的原生实现。
 - `memory_update/delete/抽取` 仍整文件重写索引：guard 把窗口压小，跨进程同时改写同一行时后写者可能覆盖（原生 ZCode 无锁，同样存在）。
 - 抽取路由不支持原生 tools 时需手动 `autoExtractNativeTools:false`；插件不会自动探测工具能力。
 - `registerWritableRoot` 的授权是 runtime-only：桌面版 resume/fork 走 `agent/created` 重注册；**只 reload 配置不重启进程不会重跑 apply**，行为同其他插件。
+
+---
+
+## 23. v0.10.0 → v0.10.1：三方独立审查与修复（2026-12-05）
+
+审查对象 `00ba1b6`，三个内置代理并行、各自在仓库外跑探针：
+
+| 代理 | 关注面 | 结论 |
+|---|---|---|
+| 逐条正确性 | 对着 NEXT/README 核对 N1–N5 | 12 条（4 条 P2，其余 P3）；N1/N2/N3/N5 主路径与 DSH API 事实全部核对通过 |
+| 对抗新风险 | 找本轮引入的新坑 | 10 条（1 条 P1、5 条 P2）；P1 是「批量 `tools.execute` 需要 dsh ≥0.2.2-rc.3，而 engines 声明更老」 |
+| 边界实测 | 仓库外构造 11 组实验 | 10 组 PASS，1 组 FAIL（同轮重复 callId 错配）；另静态推断 symlink 拒绝会遗留正文 |
+
+### 23.1 修掉的 12 项
+
+| 问题 | 级别 | 修法 |
+|---|---|---|
+| 同轮重复 `callId`：assistant 重复 tool_use、结果按 id 互相覆盖 | P2（实测 FAIL） | 按出现顺序改写唯一 id（`~round-i`），跳过的调用补 `isError` 结果 |
+| MEMORY.md 是 symlink 时索引被拒但正文遗留孤儿 | P2 | 永久失败（UTF-8/symlink/ENOENT）统一回滚正文 |
+| 授权不看 `enabled`/`writeEnabled`：关插件/只读配置下仍扩大沙箱 | P2 | grant 前检查开关，关闭即 dispose；`agent/status` 兼作撤权点 |
+| 运行时改 `memoriesRoot` 不重授：旧会话永远写旧根 | P2 | Map 存 `{dir, dispose}`，目录变化撤旧授新 |
+| 插件重载后旧 writable root 泄漏 | P2 | `ctx.effect` 注册卸载清理，撤销本插件持有的全部授权 |
+| memo key 缺 `agentPreset`：同 cwd 两个 preset 会话 200ms 内串 15KB agent memory 段 | P2（实测复现） | key 补 agentPreset 及所有影响文本的配置项；空 key 不缓存 |
+| 工具回灌不受预算：5 轮 × 6 read 可到 60k 字符 | P2（实测 60114） | 新增 `autoExtractToolChars`（默认 12000，跨轮累计，单条仍 ≤2500） |
+| 无 cwd 仍注入 2KB 并指向 `process.cwd()` | P3 | `text()` 在无 cwd 时返回空（NEXT N2 验收要求） |
+| 末轮解析失败 `continue` 结束循环、报成 “exhausted”；末轮仍执行工具 | P3 | 末轮直接抛解析错误；末轮不执行工具，先尝试文本里的 writes |
+| 单轮 >6 调用被静默丢弃（模型看不到自己多要的结果） | P3 | 保留全部调用并标「超过 6 个，本次跳过」，两端仍配对 |
+| 旧版 DSH 单调用 `execute`：每回合白打一轮工具请求 | P1 | 探测 `batch.results` 形状，命中一次即永久退回 JSON 动作模式；`engines.dsh` 提到 `>=0.2.2-rc.3` |
+| append 无 fsync、lstat 与 open 之间可被换 symlink | P3 | 改 fd 写入：`O_APPEND|O_CREAT|O_NOFOLLOW`（POSIX）+ fsync + 短写循环 |
+
+### 23.2 文档修正
+
+- README：context 快照是**追加**不是替换（旧快照留在历史，token 只增）；O_APPEND 只防追加型写者，整文件 `Write/Edit` 仍可能丢行（reindex 收敛）；写授权范围是整根；`injectDate` 升级注意；运行时 tools 失败不自动降级；轮数 2–8。
+- NEXT-v0.10.md：补状态行与口径校正（order 155、injectDate false、测试套数）。
+
+### 23.3 保留为已知边界
+
+- `memory_update/delete/抽取` 整文件重写索引的跨进程窗口（原生无锁，同样存在）。
+- 授权到整个 `memoriesRoot`（协议跨项目/global），不是最小权限到当前项目。
+- 路由接受 tools 但运行时持续失败时不自动降级（避免把瞬时故障误判为不支持），靠 `autoExtractNativeTools:false`。
+- runtime context 快照追加语义：索引每次变动都会再进一份完整快照（system 前缀缓存仍稳）。
+
+### 23.4 测试
+
+新增 `context-memo`（同 cwd 不同 preset 不串、跨 cwd、子代理）、`sandbox-grants`（一次注册/换根/关闭撤权/卸载清理/服务缺失）、`native-tools-edge`（重复 id/partial/抛错/无 block/abort/8→6/旧版回退）、`save-append-edges`（无换行/CRLF/GBK/BOM/symlink/同名 upsert）。`npm test` 十一套全过；`context-memo` 与 `sandbox-grants` 对 `00ba1b6` 均能复现失败（2 条 / 6 条断言），修复后全过。
