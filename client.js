@@ -53,10 +53,26 @@ window.__ModuleLoader__.load({
     const API = '/dsh-zcode-memory-api'
     const SECTION_ID = 'dsh-zcode-memory'
     const PAGE_SIZE = 200
+    const REPO_URL = 'https://github.com/sssdex/dsh-zcode-memory'
+    // GitHub mark（16×16 octicon），内联 SVG 是为了零依赖。
+    const GITHUB_MARK = 'M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z'
+
+    /** 页面右上角的仓库链接：Electron 里优先走宿主 openExternal，网页/浏览器交给 target=_blank。 */
+    const openRepoLink = (event) => {
+      try {
+        const native = typeof window === 'undefined' ? null : window.electronNative
+        if (native && typeof native.openExternal === 'function') {
+          event.preventDefault()
+          native.openExternal(REPO_URL)
+        }
+      } catch (e) { /* 宿主 bridge 不可用，保留默认 target=_blank */ }
+    }
 
     const zh = {
       'section.label': 'ZCode 记忆',
       'page.title': 'ZCode 记忆',
+      'page.repoTitle': '在 GitHub 上查看 dsh-zcode-memory',
+      'page.repoHint': '喜欢就点个 Star ⭐',
       'page.intro': '这里展示 ZCode / WorkBuddy 的文件式长期记忆：索引常驻上下文，正文按需读取，回合结束后自动抽取。下面的开关控制整套记忆功能。',
       'page.loading': '读取记忆…',
       'page.retry': '重试',
@@ -111,6 +127,8 @@ window.__ModuleLoader__.load({
     const en = {
       'section.label': 'ZCode Memory',
       'page.title': 'ZCode Memory',
+      'page.repoTitle': 'View dsh-zcode-memory on GitHub',
+      'page.repoHint': 'Star it on GitHub if you like it',
       'page.intro': 'File-based long-term memory shared with ZCode / WorkBuddy: the index stays in context, bodies are read on demand, and facts are extracted after a turn. The switch below controls the whole feature.',
       'page.loading': 'Reading memories…',
       'page.retry': 'Retry',
@@ -183,7 +201,13 @@ window.__ModuleLoader__.load({
 
     const CSS = `
 .dsh-zmem-page{display:flex;flex-direction:column;gap:20px;padding:4px 0 8px;color:var(--dsw-alias-label-primary);font-size:13px;line-height:20px}
+.dsh-zmem-pageHead{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .dsh-zmem-page h2{margin:0;font-size:16px;line-height:24px;font-weight:600}
+.dsh-zmem-repo{display:inline-flex;align-items:center;gap:6px;padding:2px 8px;border:1px solid transparent;border-radius:999px;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;text-decoration:none;transition:color .12s ease,border-color .12s ease,background .12s ease}
+.dsh-zmem-repo:hover{color:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-l1)}
+.dsh-zmem-repo:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
+.dsh-zmem-repoIcon{flex:none;width:16px;height:16px;fill:currentColor}
+.dsh-zmem-repoText{white-space:nowrap}
 .dsh-zmem-intro{margin:0;color:var(--dsw-alias-label-secondary);font-size:13px;line-height:20px;max-width:64ch}
 .dsh-zmem-card{display:flex;flex-direction:column;gap:12px;padding:14px 16px;border:1px solid var(--dsw-alias-settings-card-stroke,var(--dsw-alias-border-l2));border-radius:10px;background:var(--dsw-alias-settings-card-fill,var(--dsw-alias-bg-l1))}
 .dsh-zmem-cardHead{display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
@@ -448,7 +472,31 @@ window.__ModuleLoader__.load({
             : t('toggle.stateOff')
 
       return h('div', { className: 'dsh-zmem-page' }, [
-        h('h2', { key: 'title' }, t('page.title')),
+        h('div', { key: 'head', className: 'dsh-zmem-pageHead' }, [
+          h('h2', { key: 'title' }, t('page.title')),
+          h('a', {
+            key: 'repo',
+            className: 'dsh-zmem-repo',
+            href: REPO_URL,
+            target: '_blank',
+            rel: 'noopener noreferrer',
+            title: t('page.repoTitle'),
+            'aria-label': t('page.repoTitle'),
+            onClick: openRepoLink,
+          }, [
+            h('svg', {
+              key: 'icon',
+              className: 'dsh-zmem-repoIcon',
+              viewBox: '0 0 16 16',
+              width: 16,
+              height: 16,
+              fill: 'currentColor',
+              'aria-hidden': 'true',
+              focusable: 'false',
+            }, h('path', { key: 'mark', d: GITHUB_MARK })),
+            h('span', { key: 'hint', className: 'dsh-zmem-repoText' }, t('page.repoHint')),
+          ]),
+        ]),
         h('p', { key: 'intro', className: 'dsh-zmem-intro' }, t('page.intro')),
 
         // ---- 总开关 ----

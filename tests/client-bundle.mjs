@@ -230,6 +230,16 @@ if (captured) {
       try {
         const loadedTree = renderWith(view);
         ok(!!findClass(loadedTree, "dsh-zmem-switch"), "loaded view must render the switch");
+        // 页首 GitHub 仓库链接：图标 + 小字提示。
+        const repo = findClass(loadedTree, "dsh-zmem-repo");
+        ok(!!repo, "loaded view must render the GitHub repo link");
+        if (repo) {
+          eq(repo.props.href, "https://github.com/sssdex/dsh-zcode-memory", "repo link href");
+          eq(repo.props.target, "_blank", "repo link must open in a new window");
+          ok(/noopener/.test(String(repo.props.rel)), "repo link must set rel=noopener", repo.props.rel);
+          ok(!!findClass(repo, "dsh-zmem-repoIcon"), "repo link must render the GitHub icon");
+          ok(!!findClass(repo, "dsh-zmem-repoText"), "repo link must render the star hint text");
+        }
         const heads = findAllClass(loadedTree, "dsh-zmem-itemHead");
         eq(heads.length, 2, "loaded view must render both memory rows");
         const controls = heads.map((x) => x.props["aria-controls"]).filter(Boolean);
