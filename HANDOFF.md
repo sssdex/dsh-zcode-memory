@@ -1004,3 +1004,14 @@ sensitive-path  cc2824c-exit=1  （read/list 不再返回敏感段条目）
 - **P2-2 游标在回合中间误判 short-prose**：seed 跳过了 `seq <= cursor` 的 turn/start，用户消息记到 turn 0。修：turn/start 无条件应用。
 - **P3 一批**：嵌套子列表注释回到父项后被误删（列表内容列栈）；跳过回合推进的游标不落盘（补 `cursorBySession`）；abort 分支清零已写计数（保留累计）；turn-stopping 前无 live 事件时不 seed（`sessionLog()` 创建 log）；无 `firstLiveSeq` 时按游标恢复；plugin 索引补来源标注；`memory_recall` 描述改为精确哈希。
 - 测试：`extract-window` 改前缀语义并新增「300s 触顶→backlog」「500 条 10–12 窗覆盖」；`resume-recovery` 增 120 条 seed、回合中恢复、fork、跳过游标 4 个场景；`index-comments` 增嵌套子列表；`save-append-edges` 增撇号/行尾注释/重复键；`prompt-split` 增 plugin 规则跨建目录逐字符不变。
+
+#### 复查 2（对抗新风险）发现与处理状态（2026-12-05）
+
+发布前 P2：
+- **P2-1 字符型长回合仍会丢未抽取消息**（已修一部分）：`trimSessionLog` 的字符上限只放宽到 6×，600 条 2000 字符工具结果仍会在抽取前被丢。已把未抽取缓冲字符上限提到 12× prompt 预算，并把 transcript 的说明行改成「超缓冲会记 dropped」；`extract-window` 待补 2000 字符用例。
+- **P2-4 flow-map 转义双引号**（已修）：`{a: "x\", b: 2", c: 3}` 展开成非法 YAML。`splitFlowPairs` 现在在双引号内处理 `\` 转义；待补测试。
+- **P2-2 fallbackCwd 被精确目录遮住**（未修，见 HANDOFF-v0.12-resume.md §3）。
+- **P2-3 新项目 dirs 模式零授权、授权时机与文案不符**（未修，见交接文档 §3）。
+
+backlog 状态仍未统一（每窗成功写死 `backlogCount:0`；失败分支清零 writes；`/memory status` 命令不显示 backlog）——交接文档 §3 有逐条改法。
+P3：fence 未清 itemStack、`- - -` 被当列表、plugin 索引 head 未计入预算、`findDirByHash` 多命中、单引号双写 flow 跳过、失败分支毒丸 seq 取第一窗。
