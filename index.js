@@ -117,6 +117,14 @@ const DEFAULTS = {
   // 模型用 write/edit/apply_patch 直接写进记忆目录的 .md：执行成功后补
   // metadata.node_type 与 originSessionId（对齐 ZCode 的写入戳）。只补缺失字段。
   stampExternalWrites: true,
+  // G7：cwd 自己还没有记忆目录时，是否向上回溯复用祖先工作区的记忆。默认关（对齐原生：
+  // 只按 workspaceRoot 精确哈希）。开启后命中祖先目录时注入文本会标注来源。
+  // fallbackCwd 始终按精确哈希解析（它是显式配置的工作区，不再向上回溯）。
+  ancestorLookup: false,
+  // 沙箱写授权范围：dirs = 只授当前会话真正会用到的 memory 目录（默认，对齐原生 cCt 只放行
+  // 当前 memoryRoot）；root = 整个 memoriesRoot（v0.11 行为，方便模型直接编辑跨项目记忆）。
+  // 收窄模式不建空项目目录，避免早期建目录破坏 fallbackCwd 解析。
+  grantScope: "dirs",
 };
 
 const WIN = process.platform === "win32";
@@ -245,6 +253,8 @@ function normCfg(config) {
   c.agentMemoryName = typeof c.agentMemoryName === "string" ? c.agentMemoryName.trim() : "";
   c.agentMemoryStorageRoot = typeof c.agentMemoryStorageRoot === "string" ? c.agentMemoryStorageRoot.trim() : "";
   c.stampExternalWrites = toBool(c.stampExternalWrites, true);
+  c.ancestorLookup = toBool(c.ancestorLookup, false);
+  c.grantScope = String(c.grantScope || "").toLowerCase() === "root" ? "root" : "dirs";
   return c;
 }
 
@@ -274,6 +284,7 @@ function promptMemoBaseParts(cfg, context) {
     cfg.indexMaxLines,
     cfg.fallbackCwd,
     cfg.workspaceIdentity,
+    cfg.ancestorLookup === false ? "al0" : "al1",
     cfg.agentMemoryEnabled ? "am1" : "am0",
     cfg.agentMemoryScope,
     cfg.agentMemoryStorageRoot,
@@ -389,21 +400,29 @@ function findDirByHash(projectsRoot, hash) {
 
 // 从 cwd 向上找最近的、磁盘上存在的项目记忆目录。identity 只作用于当前 cwd 这一层：
 // 祖先目录不是同一个 workspace identity，仍按路径哈希找。
-function findProjectDir(base, cwd, identity) {
-  let cur = String(cwd).trim();
+// G7：返回命中来源（exact=当前 cwd 自己的目录；否则是祖先 anchor），注入时据此标注，
+// 避免把别的项目的记忆当成本项目事实。ancestorLookup=false 时只认精确哈希（对齐原生）。
+function findProjectDirInfo(base, cwd, identity, ancestorLookup = true) {
+  const origin = String(cwd || "").trim();
+  let cur = origin;
   let id = String(identity || "").trim();
   const seen = new Set();
   const projectsRoot = join(base, "projects");
   while (cur && !seen.has(cur)) {
     seen.add(cur);
     const dir = findDirByHash(projectsRoot, projectHash(cur, id));
-    if (dir) return dir;
+    if (dir) return { dir, anchor: cur, exact: cur === origin };
+    if (!ancestorLookup) return null;
     id = "";
     const parent = dirname(cur);
     if (!parent || parent === cur) break;
     cur = parent;
   }
   return null;
+}
+
+function findProjectDir(base, cwd, identity) {
+  return findProjectDirInfo(base, cwd, identity)?.dir || null;
 }
 
 function scopes(root, cwd, cfg) {
@@ -414,9 +433,14 @@ function scopes(root, cwd, cfg) {
     if (existsSync(g)) out.push({ scope: "global", dir: g });
   }
   if (cfg.injectProject) {
-    let p = cwd ? findProjectDir(base, cwd, cfg.workspaceIdentity) : null;
-    if (!p && cfg.fallbackCwd) p = findProjectDir(base, cfg.fallbackCwd);
-    if (p) out.push({ scope: "project", dir: p });
+    const lookup = cfg.ancestorLookup === true;
+    let info = cwd ? findProjectDirInfo(base, cwd, cfg.workspaceIdentity, lookup) : null;
+    if (!info && cfg.fallbackCwd) {
+      // fallbackCwd 是显式配置的回退工作区：只按精确哈希，不再向上回溯。
+      const fb = findProjectDirInfo(base, cfg.fallbackCwd, cfg.workspaceIdentity, false);
+      if (fb) info = { ...fb, exact: false, fallback: true };
+    }
+    if (info) out.push({ scope: "project", dir: info.dir, anchor: info.anchor, exact: info.exact, fallback: !!info.fallback });
   }
   return out;
 }
@@ -431,8 +455,9 @@ function scopesStrict(root, cwd, cfg) {
     if (existsSync(g)) out.push({ scope: "global", dir: g });
   }
   if (cfg.injectProject) {
-    const p = cwd ? findProjectDir(base, cwd, cfg.workspaceIdentity) : null;
-    if (p) out.push({ scope: "project", dir: p });
+    // 与写路径一致：回溯默认关；开启时才允许把祖先目录当可写项目根。
+    const p = cwd ? findProjectDirInfo(base, cwd, cfg.workspaceIdentity, cfg.ancestorLookup === true) : null;
+    if (p) out.push({ scope: "project", dir: p.dir, anchor: p.anchor, exact: p.exact });
   }
   return out;
 }
@@ -1456,7 +1481,8 @@ function resolveWriteDir(cfg, cwd, scope) {
 function projectWriteDirPath(cfg, cwd) {
   const base = expandHome(cfg.memoriesRoot);
   // 写入只用当前 cwd：fallbackCwd 仅用于读取，不能把记忆写进别的项目。
-  const hit = cwd ? findProjectDir(base, cwd, cfg.workspaceIdentity) : null;
+  // G7：回溯默认关——子目录会话不该把事实写进祖先项目；开启 ancestorLookup 时才复用祖先目录。
+  const hit = cwd ? findProjectDirInfo(base, cwd, cfg.workspaceIdentity, cfg.ancestorLookup === true)?.dir || null : null;
   if (hit) return hit;
   const anchor = cwd || process.cwd();
   const hash = projectHash(anchor, cfg.workspaceIdentity);
@@ -1813,7 +1839,16 @@ function registerSandboxGrants(ctx, readCfg) {
   // （app.asar 原文：derive workspaceRoot from the calling session's immutable cwd），
   // 所以这里与 agentMemoryRoot 一样用 session.header.cwd。
   const grantDirs = (c, session) => {
-    const dirs = [resolve(expandHome(c.memoriesRoot))];
+    const dirs = [];
+    if (c.grantScope === "dirs") {
+      // G7/收窄：只授本会话真正会用到的 memory 目录（对齐原生 cCt 只放行当前 memoryRoot）。
+      // 用 scopesStrict：项目只认当前 cwd，绝不把 fallback/祖先目录当写目标；不建空目录
+      // （先建目录会让 fallbackCwd 在下一轮失效）。目录还不存在时先不授，memory_save
+      // 建好后下一个 agent 事件按新 key 补授。
+      for (const { dir } of scopesStrict(c.memoriesRoot, session?.header?.cwd, c)) dirs.push(resolve(dir));
+    } else {
+      dirs.push(resolve(expandHome(c.memoriesRoot)));
+    }
     if (c.agentMemoryEnabled && c.agentMemoryScope) {
       const cwd = session?.header?.cwd;
       const preset = String(session?.header?.agentPreset || "");
@@ -2611,8 +2646,8 @@ function registerWriteTools(ctx, readCfg) {
       }
 
       const base = expandHome(c.memoriesRoot);
-      const hasCwdProject = !!(cwd && findProjectDir(base, cwd));
-      const hasFallbackProject = !!(c.fallbackCwd && findProjectDir(base, c.fallbackCwd));
+      const hasCwdProject = !!(cwd && findProjectDirInfo(base, cwd, c.workspaceIdentity, c.ancestorLookup === true));
+      const hasFallbackProject = !!(c.fallbackCwd && findProjectDirInfo(base, c.fallbackCwd, c.workspaceIdentity, false));
       const parts = [`${dirs.length} 个目录：+${added.length} 行 / -${missing.length} 行 / ${duplicates.length} 组疑似重复`];
       if (skipped.length) parts.push(`跳过 ${skipped.length} 个目录（非 UTF-8 索引，未改写）。`);
       if (dryRun) parts.push("dry-run，未改文件；确认后传 dryRun:false 写入。");
@@ -5099,7 +5134,8 @@ function buildNativeMemoryRules(c, cwd, hasWriteTools = true) {
 // G9：索引段（context）——只放 `Contents of <MEMORY.md>` 块，随记忆文件变化。
 function buildNativeMemoryIndex(c, dirs) {
   const parts = [];
-  for (const { dir, scope } of dirs) {
+  for (const entry of dirs) {
+    const { dir, scope } = entry;
     // 原生只有一个项目记忆根，没有 global 层。但 injectGlobal:true 时插件允许读写 global：
     // 再“只写不可见”就是黑洞（G6）。此时按配置直觉注入，并明确标注它来自 global scope。
     if (scope === "global" && c.injectGlobal) {
@@ -5113,7 +5149,15 @@ function buildNativeMemoryIndex(c, dirs) {
     if (scope !== "project") continue;
     const indexPath = join(dir, "MEMORY.md");
     const formatted = formatMemoryIndexNative(readText(indexPath), { keepLinks: c.keepIndexLinks });
-    if (formatted) parts.push(nativeIndexBlock(indexPath, formatted));
+    if (!formatted) continue;
+    // G7：祖先/fallback 命中的记忆必须标出来源——否则模型会把别的项目的记忆当本项目事实。
+    const label =
+      entry.fallback === true
+        ? `Project memory (fallback workspace ${entry.anchor}, configured via fallbackCwd):`
+        : entry.exact === false
+          ? `Project memory (ancestor workspace ${entry.anchor}; this session's cwd is a subdirectory):`
+          : "";
+    parts.push(label ? `${label}\n\n${nativeIndexBlock(indexPath, formatted)}` : nativeIndexBlock(indexPath, formatted));
   }
   // 目录存在但索引为空时原生不注入空块；引导保存仍由 Memory 段负责。
   return parts.join("\n\n");
@@ -5266,10 +5310,19 @@ const NATIVE_AGENT_MEMORY = [
 // G9：plugin 风格的规则段（system）——中文指引，不含索引与日期。
 function buildPluginMemoryRules(c, dirs) {
   const rootLabel = expandHome(c.memoriesRoot);
-  const dirByScope = new Map(dirs.map((d) => [d.scope, d.dir]));
+  const dirByScope = new Map(dirs.map((d) => [d.scope, d]));
   const dirLines = [];
-  if (dirByScope.has("project")) dirLines.push(`项目记忆目录：${dirByScope.get("project")}`);
-  if (dirByScope.has("global")) dirLines.push(`全局记忆目录：${dirByScope.get("global")}`);
+  const scopeHint = (d) =>
+    d.fallback === true
+      ? "（fallbackCwd 回退工作区）"
+      : d.exact === false
+        ? `（来自祖先工作区 ${d.anchor}）`
+        : "";
+  if (dirByScope.has("project")) {
+    const d = dirByScope.get("project");
+    dirLines.push(`项目记忆目录：${d.dir}${scopeHint(d)}`);
+  }
+  if (dirByScope.has("global")) dirLines.push(`全局记忆目录：${dirByScope.get("global").dir}`);
   const lines = [
     "[ZCode 记忆]",
     `真源是 ${rootLabel} 下的 Markdown 文件（与 ZCode 共用同一套文件协议；没有装 ZCode 也能独立使用）。` +

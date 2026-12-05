@@ -2,7 +2,7 @@
 // 插件卸载撤销全部授权、sandboxPolicy 缺失静默。
 // 用法: node sandbox-grants.mjs [index.js 路径]
 import { pathToFileURL } from "node:url";
-import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -42,7 +42,7 @@ const ctx = {
   },
   llm: { stream: async function* () {} },
 };
-const cfg = { memoriesRoot: root1, enabled: true, writeEnabled: true };
+const cfg = { memoriesRoot: root1, enabled: true, writeEnabled: true, grantScope: "root" };
 mod.apply(ctx, cfg);
 
 const emit = (ev, ...args) => { for (const fn of handlers.get(ev) || []) fn(...args); };
@@ -156,6 +156,7 @@ check(log[log.length - 1] === `dispose ${root2}`, "plugin unload disposes live g
     enabled: true,
     writeEnabled: true,
     promptStyle: "native",
+    grantScope: "root",
     agentMemoryEnabled: true,
     agentMemoryScope: "user",
     agentMemoryStorageRoot: userStore,
@@ -269,6 +270,7 @@ check(log[log.length - 1] === `dispose ${root2}`, "plugin unload disposes live g
   const cfg9 = {
     memoriesRoot: root1,
     enabled: true,
+    grantScope: "root",
     agentMemoryEnabled: true,
     agentMemoryScope: "user",
     agentMemoryStorageRoot: store,
@@ -323,6 +325,8 @@ check(log[log.length - 1] === `dispose ${root2}`, "plugin unload disposes live g
   mod.apply(ctx10, {
     memoriesRoot: root2,
     enabled: true,
+    promptStyle: "native",
+    grantScope: "root",
     agentMemoryEnabled: true,
     agentMemoryScope: "project",
   });
@@ -336,6 +340,89 @@ check(log[log.length - 1] === `dispose ${root2}`, "plugin unload disposes live g
   check(!existsSync(join(stdCwd, ".zcode", "agent-memory", "standard")), "standard preset must not create agent-memory dir");
   try {
     rmSync(stdCwd, { recursive: true, force: true });
+  } catch {
+    /* noop */
+  }
+}
+
+// 11. G7（v0.12）：默认收窄授权——只授实际 memory 目录，不授整个 memoriesRoot。
+{
+  const cwd11 = mkdtempSync(join(tmpdir(), "zcm-narrowcwd-"));
+  const log11 = [];
+  const policy11 = {
+    registerWritableRoot(_s, dir) {
+      log11.push(`grant ${dir}`);
+      return () => log11.push(`dispose ${dir}`);
+    },
+  };
+  const h11 = new Map();
+  const tools11 = [];
+  const ctx11 = {
+    systemPrompt: { section: () => {}, context: () => {} },
+    tools: { register: (d) => tools11.push(d) },
+    commands: { register: () => {} },
+    get: (name) => (name === "sandboxPolicy" ? policy11 : undefined),
+    effect: (fn) => fn(),
+    on: (ev, fn) => {
+      if (!h11.has(ev)) h11.set(ev, []);
+      h11.get(ev).push(fn);
+    },
+    llm: { stream: async function* () {} },
+  };
+  mod.apply(ctx11, { memoriesRoot: root1, enabled: true, writeEnabled: true });
+  const emit11 = (ev, ...args) => {
+    for (const fn of h11.get(ev) || []) fn(...args);
+  };
+  const session11 = {
+    header: { id: "sess-narrow", cwd: cwd11, createdAt: "2026-12-05T10:00:00.000Z" },
+    origin: "user",
+    delegationDepth: 0,
+  };
+  const save11 = tools11.find((t) => t.name === "memory_save");
+  const r11 = await save11.execute(
+    { title: "Narrow", description: "d", body: "b", scope: "project" },
+    { agent: { session: session11 } },
+  );
+  check(r11?.ok, "narrow seed save ok", r11);
+  const projectDir11 = String(r11.file).slice(0, Math.max(String(r11.file).lastIndexOf("/"), String(r11.file).lastIndexOf("\\")));
+  const agent11 = { session: session11, status: "idle", inbox: { nextTurn: [], nextStep: [] } };
+  emit11("agent/created", { agent: agent11, source: "fresh" });
+  check(log11.length === 1 && log11[0] === `grant ${projectDir11}`, "narrow default grants only the project memory dir", log11);
+  check(!log11.includes(`grant ${root1}`), "narrow default must not grant the whole memoriesRoot", log11);
+
+  // injectGlobal:true 时 global memory 目录也要授；仍然不授整根。
+  const gdir = join(root1, "global", "memory");
+  mkdirSync(gdir, { recursive: true });
+  writeFileSync(join(gdir, "MEMORY.md"), "- [G](g.md) — g\n");
+  const cwd12 = mkdtempSync(join(tmpdir(), "zcm-narrowcwd2-"));
+  const log12 = [];
+  const policy12 = {
+    registerWritableRoot(_s, dir) {
+      log12.push(`grant ${dir}`);
+      return () => log12.push(`dispose ${dir}`);
+    },
+  };
+  const h12 = new Map();
+  const ctx12 = {
+    systemPrompt: { section: () => {}, context: () => {} },
+    tools: { register: () => {} },
+    commands: { register: () => {} },
+    get: (name) => (name === "sandboxPolicy" ? policy12 : undefined),
+    effect: (fn) => fn(),
+    on: (ev, fn) => {
+      if (!h12.has(ev)) h12.set(ev, []);
+      h12.get(ev).push(fn);
+    },
+    llm: { stream: async function* () {} },
+  };
+  mod.apply(ctx12, { memoriesRoot: root1, enabled: true, writeEnabled: true, injectGlobal: true });
+  const session12 = { header: { id: "sess-narrow2", cwd: cwd12 }, origin: "user", delegationDepth: 0 };
+  for (const fn of h12.get("agent/created") || []) fn({ agent: { session: session12 }, source: "fresh" });
+  check(log12.includes(`grant ${gdir}`), "narrow + injectGlobal grants the global dir", log12);
+  check(!log12.includes(`grant ${root1}`), "narrow + injectGlobal still must not grant the root", log12);
+  try {
+    rmSync(cwd11, { recursive: true, force: true });
+    rmSync(cwd12, { recursive: true, force: true });
   } catch {
     /* noop */
   }
