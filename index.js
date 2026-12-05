@@ -249,7 +249,9 @@ function normalizeCwd(cwd) {
   if (WIN) {
     p = p.replace(/\//g, "\\").toLowerCase();
     if (/^[a-z]:\\+$/.test(p)) return p.replace(/\\+$/, "\\");
-    if (/^\\\\[^\\]+\\[^\\]+$/.test(p)) return p; // UNC 根 \\srv\share 保留原样
+    // UNC 根（\\srv\share / \\srv\share\）：win32.resolve 返回带尾反斜杠，原生直接哈希不去尾，
+    // 这里必须原样返回，否则 sha256 与原生不一致（旧正则没容忍尾 \，是死分支）。
+    if (/^\\\\[^\\]+\\[^\\]+\\*$/.test(p)) return p;
     return p.replace(/\\+$/, "");
   }
   p = p.replace(/\/+$/, "");
@@ -584,6 +586,20 @@ function parseMemory(text, file) {
       if (/^metadata:\s*$/.test(line)) {
         flush();
         inMeta = true;
+        continue;
+      }
+      // flow 写法：metadata: {type: user, originSessionId: x}（原生用真 YAML，能读；这里补上）
+      const flow = /^metadata:[ \t]*\{(.*)\}[ \t]*$/.exec(line);
+      if (flow) {
+        flush();
+        inMeta = false;
+        for (const part of flow[1].split(",")) {
+          const kv = /^[ \t]*([A-Za-z_][\w-]*)[ \t]*:[ \t]*(.*)$/.exec(part);
+          if (!kv) continue;
+          const v = unquote(kv[2].trim());
+          if (kv[1] === "type") meta.type = v;
+          else if (kv[1] === "originSessionId") meta.originSessionId = v;
+        }
         continue;
       }
       const nested = /^\s+([A-Za-z_][\w-]*):\s*(.*)$/.exec(line);
@@ -921,6 +937,37 @@ function renderMemory({ name, description, type, body, sessionId }) {
   return lines.join("\n") + String(body || "").trim() + "\n";
 }
 
+// flow map 的顶层逗号切分：尊重引号与 []/{} 嵌套。
+// 直接 split(",") 会把 `{type: user, tags: [a, b]}` 切成半截列表，产出非法 YAML。
+function splitFlowPairs(s) {
+  const out = [];
+  let depth = 0;
+  let quote = "";
+  let cur = "";
+  for (const ch of String(s || "")) {
+    if (quote) {
+      cur += ch;
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "[" || ch === "{") depth++;
+    else if (ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+    if (ch === "," && depth === 0) {
+      out.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) out.push(cur);
+  return out;
+}
+
 // 更新已有记忆：只替换明确给出的字段，保留原 frontmatter 的未知键（tags/created/自定义）、
 // 顺序与引号风格。原生只用 Write/Edit 改局部，从不整份重写；直接 renderMemory 会丢字段、
 // 还会把 name 改成文件名，导致 [[name]] 交叉链接失效。
@@ -930,53 +977,86 @@ function updateMemoryText(raw, { slug, description, type, body, sessionId }) {
   if (!m) return renderMemory({ name: slug, description, type, body, sessionId });
   const eol = m[0].includes("\r\n") ? "\r\n" : "\n";
   const lines = m[2].split(/\r?\n/);
-  let inMeta = false;
+
+  // 1) 定位 metadata 块；flow 写法先就地展开成块式，避免追加第二个 metadata 键。
   let metaStart = -1;
-  let hasNodeType = false;
-  let hasType = false;
-  let hasOrigin = false;
-  let hasName = false;
-  let hasDesc = false;
   for (let i = 0; i < lines.length; i++) {
-    const l = lines[i];
-    if (/^metadata:[ \t]*$/.test(l)) {
-      inMeta = true;
+    if (/^metadata:[ \t]*$/.test(lines[i])) {
       metaStart = i;
-      continue;
+      break;
     }
-    if (inMeta && l.trim() && !/^[ \t]/.test(l)) inMeta = false;
-    if (/^name:/.test(l)) {
-      hasName = true;
-      if (lines[i] !== undefined) {
-        /* name 与文件名不同是常见的；只有调用方显式要求改名时才动 */
+    const flow = /^metadata:[ \t]*\{(.*)\}[ \t]*$/.exec(lines[i]);
+    if (flow) {
+      const pairs = splitFlowPairs(flow[1])
+        .map((p) => p.trim())
+        .filter(Boolean)
+        .map((p) => `  ${p}`);
+      lines.splice(i, 1, "metadata:", ...pairs);
+      metaStart = i;
+      break;
+    }
+  }
+  // 块范围：从 metadata 行后第一条非缩进非空行为止。
+  let metaEnd = metaStart >= 0 ? metaStart + 1 : -1;
+  if (metaStart >= 0) {
+    while (metaEnd < lines.length && (/^[ \t]/.test(lines[metaEnd]) || lines[metaEnd].trim() === "")) metaEnd++;
+  }
+
+  // 2) 先处理 metadata 块（插入/替换），再动顶层行：插入会让下标整体平移，
+  //    必须在这一步算完，不能留到后面用旧的 metaStart。
+  if (metaStart >= 0) {
+    let hasNodeType = false;
+    let hasType = false;
+    let hasOrigin = false;
+    for (let i = metaStart + 1; i < metaEnd; i++) {
+      const l = lines[i];
+      if (/^[ \t]+node_type:/.test(l)) {
+        hasNodeType = true;
+        lines[i] = l.replace(/^([ \t]+)node_type:.*$/, "$1node_type: memory");
+      } else if (/^[ \t]+type:/.test(l)) {
+        hasType = true;
+        if (type !== undefined) lines[i] = l.replace(/^([ \t]+)type:.*$/, `$1type: ${yamlScalar(type)}`);
+      } else if (/^[ \t]+originSessionId:/.test(l)) {
+        hasOrigin = true;
       }
     }
-    if (/^description:/.test(l)) {
-      hasDesc = true;
-      if (description !== undefined) lines[i] = `description: ${yamlScalar(description)}`;
-    }
-    if (inMeta && /^[ \t]+node_type:/.test(l)) {
-      hasNodeType = true;
-      lines[i] = l.replace(/^([ \t]+)node_type:.*$/, "$1node_type: memory");
-    }
-    if (inMeta && /^[ \t]+type:/.test(l)) {
-      hasType = true;
-      if (type !== undefined) lines[i] = l.replace(/^([ \t]+)type:.*$/, `$1type: ${yamlScalar(type)}`);
-    }
-    if (inMeta && /^[ \t]+originSessionId:/.test(l)) hasOrigin = true;
-  }
-  if (!hasName) lines.unshift(`name: ${yamlScalar(slug)}`);
-  if (!hasDesc) lines.unshift(`description: ${yamlScalar(description)}`);
-  if (metaStart < 0) {
-    lines.push("metadata:", "  node_type: memory", `  type: ${yamlScalar(type || "project")}`);
-    if (sessionId) lines.push(`  originSessionId: ${yamlScalar(sessionId)}`);
-  } else {
     const add = [];
     if (!hasNodeType) add.push("  node_type: memory");
     if (!hasType) add.push(`  type: ${yamlScalar(type || "project")}`);
     if (!hasOrigin && sessionId) add.push(`  originSessionId: ${yamlScalar(sessionId)}`);
-    if (add.length) lines.splice(metaStart + 1, 0, ...add);
+    if (add.length) {
+      lines.splice(metaEnd, 0, ...add);
+      metaEnd += add.length;
+    }
+  } else {
+    lines.push("metadata:", "  node_type: memory", `  type: ${yamlScalar(type || "project")}`);
+    if (sessionId) lines.push(`  originSessionId: ${yamlScalar(sessionId)}`);
   }
+
+  // 3) 顶层 name/description（metadata 块内的行不参与）。
+  //    description 可能是块标量（> / |）或多行 plain：替换时必须吞掉后续缩进续行，
+  //    否则残留的续行会让整个 frontmatter 变成非法 YAML。
+  let hasName = false;
+  let hasDesc = false;
+  const edits = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (metaStart >= 0 && i >= metaStart && i < metaEnd) continue;
+    if (/^name:/.test(lines[i])) {
+      hasName = true;
+    } else if (/^description:/.test(lines[i])) {
+      hasDesc = true;
+      if (description !== undefined) {
+        let j = i + 1;
+        while (j < lines.length && (/^[ \t]/.test(lines[j]) || lines[j].trim() === "")) j++;
+        edits.push({ start: i, end: j, text: `description: ${yamlScalar(description)}` });
+      }
+    }
+  }
+  // 倒序替换，避免前面的 splice 让后面的下标错位。
+  edits.sort((a, b) => b.start - a.start);
+  for (const e of edits) lines.splice(e.start, e.end - e.start, e.text);
+  if (!hasName) lines.unshift(`name: ${yamlScalar(slug)}`);
+  if (!hasDesc) lines.unshift(`description: ${yamlScalar(description)}`);
   return `---${eol}${lines.join(eol)}${eol}---${eol}${eol}${String(body || "").trim()}${eol}`;
 }
 
@@ -1006,17 +1086,15 @@ function writeIndexGuarded(file, mutate) {
     atomicWrite(file, next);
     return;
   }
-  const last = existsSync(file) ? readUtf8Strict(file) : "";
-  if (last == null) {
-    throw new Error("MEMORY.md 不是 UTF-8 无 BOM 文本；为避免整文件重编码已拒绝改写，请先转码。");
-  }
-  atomicWrite(file, mutate(last));
+  // 3 次都冲突：宁可失败也不能无校验覆盖外部刚追加的行（旧版这里的兜底写会静默丢数据）。
+  throw new Error("MEMORY.md 正被外部频繁改写，已放弃本次索引写入；请重试。");
 }
 
 // 索引里的相对路径可能写成 a.md / .\a.md / sub\a.md / sub/a.md：匹配时统一容忍两种分隔符。
 function indexRelRe(rel) {
   const norm = String(rel).replace(/\\/g, "/").replace(/^\.\//, "");
-  return norm.split("/").map(escapeRe).join("[\\\\/]");
+  // 只容忍一个 ./ 或 .\ 前缀：不能宽到 ../ 或裸 /（那会把别的条目当同一条删掉）。
+  return `(?:\\.{1}[\\\\/])?` + norm.split("/").map(escapeRe).join("[\\\\/]");
 }
 
 function upsertIndexLine(md, rel, line) {
@@ -1083,17 +1161,26 @@ function atomicWrite(file, text) {
     if (e && !e.code) throw e;
   }
   const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  let fd = null;
   try {
     // wx：临时名被预置（或预置成链接）时直接失败，不跟随。
-    const fd = openSync(tmp, "wx");
-    try {
-      writeSync(fd, text);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
+    fd = openSync(tmp, "wx");
+    // 可能短写（ENOSPC/网络盘/信号）：循环直到写满，否则临时文件被截断后 rename 仍会成功。
+    const buf = Buffer.from(String(text), "utf8");
+    let off = 0;
+    while (off < buf.length) off += writeSync(fd, buf, off, buf.length - off);
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = null;
     renameSync(tmp, file);
   } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* noop */
+      }
+    }
     try {
       if (existsSync(tmp)) unlinkSync(tmp);
     } catch {
@@ -1201,6 +1288,10 @@ function fpcName(s) {
 function resolveWriteDir(cfg, cwd, scope) {
   const base = expandHome(cfg.memoriesRoot);
   if (scope === "global") {
+    // injectGlobal=false（默认）时读侧完全不含 global：再允许写入就是「写进去但永远读不到」的黑洞。
+    if (!cfg.injectGlobal) {
+      throw new Error("global scope 已关闭（injectGlobal=false）；请改用 project scope，或在配置里开启 injectGlobal。");
+    }
     const dir = join(base, "global", "memory");
     mkdirSync(dir, { recursive: true });
     return dir;
@@ -1273,11 +1364,17 @@ function findMemoryFile(dir, name) {
 function findMemoryFilesExact(dir, name, opts = {}) {
   const want = String(name || "").trim().toLowerCase().replace(/\.md$/, "");
   if (!want || want === "memory") return [];
-  const found = new Set();
+  // 按 pathKey 去重：大小写不敏感的文件系统上 direct(小写) 与 walk 到的大写是同一个文件，
+  // 用字符串 Set 会把它算成两条，导致 update/delete 误报"匹配到 2 条"。
+  const found = new Map();
+  const add = (f) => {
+    const k = pathKey(resolve(f));
+    if (!found.has(k)) found.set(k, f);
+  };
   const direct = join(dir, `${slugify(name)}.md`);
   if (existsSync(direct) && !isIndexPath(dir, direct)) {
     try {
-      if (!lstatSync(direct).isSymbolicLink()) found.add(direct);
+      if (!lstatSync(direct).isSymbolicLink()) add(direct);
     } catch {
       /* 继续走 walk */
     }
@@ -1289,15 +1386,15 @@ function findMemoryFilesExact(dir, name, opts = {}) {
     if (isIndexPath(dir, f)) continue;
     const slug = basename(f, ".md").toLowerCase();
     if (slug === want) {
-      found.add(f);
+      add(f);
       continue;
     }
     if (opts.slugOnly) continue;
     const rec = parseMemory(readText(f), f);
-    if (rec.name.toLowerCase() === want) found.add(f);
-    else if ((titles.get(slug) || "").toLowerCase() === want) found.add(f);
+    if (rec.name.toLowerCase() === want) add(f);
+    else if ((titles.get(slug) || "").toLowerCase() === want) add(f);
   }
-  return [...found];
+  return [...found.values()];
 }
 
 // 唯一命中才返回（Set 去重后 slug 与 name 指向同一文件只算一条）。
@@ -1535,10 +1632,15 @@ function registerWriteTools(ctx, readCfg) {
               toEol(upsertIndexLine(cur, `${name}.md`, indexLine({ title, slug: name, description })), detectEol(cur)),
             );
           } catch (e) {
-            try {
-              unlinkSync(file);
-            } catch {
-              /* noop */
+            // 只有「索引编码不可改写」才回滚正文（永久失败，留着就是无索引孤儿）。
+            // 索引被瞬时占用（EBUSY/EACCES）时保留正文，下次 reindex 补行——
+            // 删除用户刚保存的记忆比留一条无索引文件更糟。
+            if (/UTF-8/.test(String(e?.message || ""))) {
+              try {
+                unlinkSync(file);
+              } catch {
+                /* noop */
+              }
             }
             throw e;
           }
@@ -1560,6 +1662,7 @@ function registerWriteTools(ctx, readCfg) {
       ...common,
       properties: {
         name: { type: "string", description: "Memory slug, frontmatter name, or index title (partial title OK if unique)." },
+        rel: { type: "string", description: "Relative path inside the memory dir (e.g. sub/a.md); disambiguates duplicate names. Overrides name." },
         body: { type: "string", description: "New full body (omit to keep current)." },
         description: { type: "string", description: "New one-line hook (omit to keep current)." },
         title: { type: "string", description: "New index title (omit to keep current)." },
@@ -1571,8 +1674,7 @@ function registerWriteTools(ctx, readCfg) {
     output: {
       schema: { ...common, properties: { ok: { type: "boolean" }, message: { type: "string" }, file: { type: "string" } }, required: ["ok"] },
       render: (_a, v) => [{ type: "text", text: v?.message || "updated" }],
-    },
-    async execute(args, exec) {
+    },    async execute(args, exec) {
       const c = readCfg();
       if (!c.writeEnabled) return { ok: false, message: "writeEnabled=false" };
       if (isSubagentSession(exec?.agent?.session)) {
@@ -1585,15 +1687,27 @@ function registerWriteTools(ctx, readCfg) {
       try {
         const dir = resolveWriteDir(c, cwd, scope);
         // 多条同名（不同子目录同名文件/标题）时不要静默取第一条：改错/删错记忆不可恢复。
-        const exact = findMemoryFilesExact(dir, name);
-        if (exact.length > 1) {
-          const rels = exact.map((f) => f.slice(dir.length + 1).replace(/\\/g, "/"));
-          return {
-            ok: false,
-            message: `"${name}" 匹配到 ${exact.length} 条记忆：${rels.join("、")}；请用更精确的 name，或先用 memory_list 查看 rel。`,
-          };
+        // 传 rel 可以精确指定其中一条（同名条目从此不再"永远不可操作"）。
+        const relArg = String(args?.rel ?? "").trim().replace(/\\/g, "/").replace(/^\.\//, "");
+        let found = "";
+        if (relArg) {
+          if (relArg.split("/").includes("..")) return { ok: false, message: "rel 不能包含 ..（越出记忆目录）。" };
+          const cand = join(dir, relArg);
+          if (!existsSync(cand) || isIndexPath(dir, cand)) {
+            return { ok: false, message: `rel 指向的记忆不存在：${relArg}` };
+          }
+          found = cand;
+        } else {
+          const exact = findMemoryFilesExact(dir, name);
+          if (exact.length > 1) {
+            const rels = exact.map((f) => f.slice(dir.length + 1).replace(/\\/g, "/"));
+            return {
+              ok: false,
+              message: `"${name}" 匹配到 ${exact.length} 条记忆：${rels.join("、")}；请用 rel 参数指定其中一条（或更精确的 name）。`,
+            };
+          }
+          found = exact[0] || findMemoryFile(dir, name);
         }
-        const found = exact[0] || findMemoryFile(dir, name);
         if (!found) {
           const near = titleCandidates(dir, name);
           return { ok: false, message: `找不到记忆 "${name}"${near.length ? `；接近的：${near.join("、")}` : ""}` };
@@ -1664,6 +1778,7 @@ function registerWriteTools(ctx, readCfg) {
       ...common,
       properties: {
         name: { type: "string", description: "Memory slug, frontmatter name, or index title (partial title OK if unique)." },
+        rel: { type: "string", description: "Relative path inside the memory dir (e.g. sub/a.md); disambiguates duplicate names. Overrides name." },
         scope: { type: "string", description: "project (default) | global." },
       },
       required: ["name"],
@@ -1685,15 +1800,27 @@ function registerWriteTools(ctx, readCfg) {
       try {
         const dir = resolveWriteDir(c, cwd, scope);
         // 多条同名（不同子目录同名文件/标题）时不要静默取第一条：改错/删错记忆不可恢复。
-        const exact = findMemoryFilesExact(dir, name);
-        if (exact.length > 1) {
-          const rels = exact.map((f) => f.slice(dir.length + 1).replace(/\\/g, "/"));
-          return {
-            ok: false,
-            message: `"${name}" 匹配到 ${exact.length} 条记忆：${rels.join("、")}；请用更精确的 name，或先用 memory_list 查看 rel。`,
-          };
+        // 传 rel 可以精确指定其中一条（同名条目从此不再"永远不可操作"）。
+        const relArg = String(args?.rel ?? "").trim().replace(/\\/g, "/").replace(/^\.\//, "");
+        let found = "";
+        if (relArg) {
+          if (relArg.split("/").includes("..")) return { ok: false, message: "rel 不能包含 ..（越出记忆目录）。" };
+          const cand = join(dir, relArg);
+          if (!existsSync(cand) || isIndexPath(dir, cand)) {
+            return { ok: false, message: `rel 指向的记忆不存在：${relArg}` };
+          }
+          found = cand;
+        } else {
+          const exact = findMemoryFilesExact(dir, name);
+          if (exact.length > 1) {
+            const rels = exact.map((f) => f.slice(dir.length + 1).replace(/\\/g, "/"));
+            return {
+              ok: false,
+              message: `"${name}" 匹配到 ${exact.length} 条记忆：${rels.join("、")}；请用 rel 参数指定其中一条（或更精确的 name）。`,
+            };
+          }
+          found = exact[0] || findMemoryFile(dir, name);
         }
-        const found = exact[0] || findMemoryFile(dir, name);
         if (!found) {
           const near = titleCandidates(dir, name);
           return { ok: false, message: `找不到记忆 "${name}"${near.length ? `；接近的：${near.join("、")}` : ""}` };
@@ -2677,6 +2804,10 @@ function sessionLog(session) {
       extractFailures: 0,
       pending: null,
       extractAbort: null,
+      // 失败/abort 的退避与上限：防止同一 idle 内紧循环重试（会把事件循环饿死）。
+      abortRetries: 0,
+      nextRetryAt: 0,
+      retryTimer: null,
       agent: null,
       toolNames: new Map(),
       // 被裁剪掉的未抽取事件（游标之前的不算）：用于在 status 里解释"为什么漏抽"，
@@ -2865,6 +2996,11 @@ function parseExtraction(raw, maxWrites = 2, { strict = false } = {}) {
     if (strict) throw new Error("extraction output is not a JSON object");
     return [];
   }
+  if (!Array.isArray(parsed.writes)) {
+    // 合法 JSON 但没有 writes 数组（例如 {"tool":"list"} 或别的形状）：同样不是「无需保存」。
+    if (strict) throw new Error("extraction output has no writes array");
+    return [];
+  }
   const list = Array.isArray(parsed?.writes) ? parsed.writes : [];
   const types = new Set(["user", "feedback", "project", "reference"]);
   const out = [];
@@ -2893,6 +3029,11 @@ function parseExtraction(raw, maxWrites = 2, { strict = false } = {}) {
       type: types.has(String(w.type)) ? String(w.type) : "",
       body,
     });
+  }
+  // strict：模型确实给了 writes，但一条都没通过校验（未知 op / 缺 body / 缺摘要）——
+  // 这不是「无需保存」，是输出不可用，必须让游标停住而不是静默跳过这一轮。
+  if (strict && list.length > 0 && out.length === 0) {
+    throw new Error("extraction output had writes but none were valid");
   }
   return out;
 }
@@ -3345,7 +3486,8 @@ async function runMemoryAgent(ctx, cfg, selection, basePrompt, info) {
   // 全部轮次都解析不出任何 JSON：这不是「模型判断无需保存」，而是输出/协议故障。
   // 抛错让游标保留、走失败重试，而不是静默丢掉这一整段对话（原生只有 success 才推进）。
   if (!sawAnyStep) throw new Error("memory agent produced no parseable output");
-  return { writes: [] };
+  // 只调了工具、始终没给最终 writes：它从未做出「不保存」的决定，同样不能推进游标。
+  throw new Error("memory agent exhausted rounds without final writes");
 }
 
 // 抽取只写 cwd 项目：fallbackCwd 的项目记忆只读，不能进 manifest 冒充可更新目标，
@@ -3458,6 +3600,23 @@ function mergedCursorMap(cfg, sessionId, seq, createdAt) {
   return map;
 }
 
+// 按当前游标切一窗未抽取消息。turn-stopping 与 startPending 共用：
+// 失败/abort 重跑时必须重新切窗，否则会把上次已抽过的消息再送一遍。
+function extractWindowFor(st, turn, maxMessages) {
+  const windowAll = st.items
+    .filter((x) => x.seq > st.cursorSeq && x.turn <= turn)
+    .sort((a, b) => a.seq - b.seq);
+  // 窗口必须连续（游标是单个高水位，跳项就等于永久丢掉中间部分）。
+  // 若最新一条用户消息落在标准窗口外，就把窗口扩到包含它（最多 3×）；更远则留给下轮。
+  let take = maxMessages;
+  const lastUser = windowAll.filter((x) => x.role === "user").pop();
+  if (lastUser) {
+    const uIdx = windowAll.findIndex((x) => x.seq === lastUser.seq);
+    if (uIdx >= take && uIdx + 1 <= maxMessages * 3) take = uIdx + 1;
+  }
+  return windowAll.slice(0, take).map((x) => ({ ...x }));
+}
+
 // 在 agent 真正 idle 时启动一次抽取。必须同步调用 runMaintenance：
 // 这样 whenIdle() 会把它算作活动（headless 会等抽取完成再退出）。
 function startPending(ctx, readCfg, agent, st) {
@@ -3468,9 +3627,21 @@ function startPending(ctx, readCfg, agent, st) {
     st.pending = null;
     return;
   }
+  // abort 连续重试没有意义（父 signal 可能永久处于 aborted）：最多 2 次，之后等新回合。
+  if ((st.abortRetries || 0) >= 2) {
+    st.pending = null;
+    return;
+  }
   // 已有等下一条输入时不要启动 maintenance：runMaintenance 会把新输入 latch 在 inbox 里。
   if (agent.inbox?.nextTurn?.length || agent.inbox?.nextStep?.length) return;
-  const { items, selection, info, throughSeq } = st.pending;
+  // 重新切窗：可能上一次已经推进了游标（成功），此时区间为空，不必再跑。
+  const { turn, selection, info } = st.pending;
+  const items = extractWindowFor(st, turn, c.autoExtractMaxMessages);
+  if (!items.length) {
+    st.pending = null;
+    return;
+  }
+  const throughSeq = items[items.length - 1].seq;
   const snapshot = st.pending;
   st.pending = null;
   st.extracting = true;
@@ -3525,14 +3696,18 @@ function startPending(ctx, readCfg, agent, st) {
     .then(
       () => {
         st.extractFailures = 0;
+        st.abortRetries = 0;
+        st.nextRetryAt = 0;
         debugLog("extract ok", { seq: agent.session?.seq });
       },
       (e) => {
         if (ac.signal.aborted) {
           // 用户抢跑/会话取消：不是毒丸，保留游标等下轮。
-          // 同时还原快照（若期间没有更新的快照）：finally 会在 idle 时重跑，不丢排队机会。
-          st.pending ??= snapshot;
-          debugLog("extract aborted");
+          // 同时还原快照（若期间没有更新的快照）：延迟后重跑，不丢排队机会。
+          // 但必须有上限：父 signal 永久 aborted 时无上限重试会变成紧循环（实测饿死事件循环）。
+          st.abortRetries = (st.abortRetries || 0) + 1;
+          if (st.abortRetries < 2) st.pending ??= snapshot;
+          debugLog("extract aborted", { retries: st.abortRetries });
           writeExtractState(readCfg(), {
             lastRunAt: new Date().toISOString(),
             lastOutcome: "aborted",
@@ -3551,24 +3726,22 @@ function startPending(ctx, readCfg, agent, st) {
         }
         st.extractFailures = (st.extractFailures || 0) + 1;
         debugLog("extract failed", `#${st.extractFailures}`, String(e?.message || e));
-        // 未到毒丸阈值时保留快照：下一次 idle 直接重试同一区间，而不是等新回合才带上。
-        if (st.extractFailures < 3) st.pending ??= snapshot;
+        // 未到毒丸阈值时保留快照：延迟后重试同一区间，而不是等新回合才带上。
+        // 必须有退避：否则瞬时故障会在几毫秒内连打 3 次直接写毒丸、整段记忆被永久跳过。
+        if (st.extractFailures < 3) {
+          st.pending ??= snapshot;
+          st.nextRetryAt = Date.now() + Math.min(30000, 5000 * 2 ** (st.extractFailures - 1));
+        }
         // 连续失败到上限即丢弃这段：先把毒丸区间写进状态，才能解释「某段为什么被永久跳过」。
         const poison = st.extractFailures >= 3;
         if (poison) {
-          // 毒丸区间内仍在缓冲里的未抽取事件，既不会进后续窗口也不会被 trim 记账：
-          // 推进游标前先按 M10 口径计入 dropped，避免这批事实无声消失。
-          for (const x of st.items) {
-            if (x.seq > st.cursorSeq && x.seq <= throughSeq) {
-              st.droppedUnextracted = (st.droppedUnextracted || 0) + 1;
-              if (x.seq > (st.droppedThroughSeq || 0)) st.droppedThroughSeq = x.seq;
-            }
-          }
-          st.cursorSeq = Math.max(st.cursorSeq, throughSeq);
+          // 只暂停自动重试，绝不推进游标/丢弃区间：15 秒内持续故障（429/限流/断网）
+          // 很常见，把它当成「这段记忆永久跳过」代价太大。下一回合的 turn-stopping
+          // 会重新切窗再试（失败计数归零），记忆最多延迟，不会丢。
           st.extractFailures = 0;
         }
-        // 毒丸区间推进游标时一并把游标写盘（undefined 不能写进去，否则会擦掉整个 map）。
-        const poisonCursor = poison ? mergedCursorMap(readCfg(), info.sessionId, st.cursorSeq, info.createdAt) : null;
+        // 不再写游标：毒丸只是暂停，不是丢弃。
+        const poisonCursor = null;
         writeExtractState(readCfg(), {
           lastRunAt: new Date().toISOString(),
           lastOutcome: "failed",
@@ -3594,8 +3767,19 @@ function startPending(ctx, readCfg, agent, st) {
     .finally(() => {
       st.extracting = false;
       if (st.extractAbort === ac) st.extractAbort = null;
-      // 抽取期间用户又发了一轮：若已回到 idle，立刻补跑最新快照。
-      if (st.pending && st.agent?.status === "idle") startPending(ctx, readCfg, st.agent, st);
+      if (!st.pending || st.agent?.status !== "idle") return;
+      // 退避重试：abort/失败后不能在同一 idle 里紧循环（实测可饿死事件循环）。
+      const wait = Math.max(0, (st.nextRetryAt || 0) - Date.now());
+      if (wait <= 0) {
+        startPending(ctx, readCfg, st.agent, st);
+        return;
+      }
+      if (st.retryTimer) return;
+      st.retryTimer = setTimeout(() => {
+        st.retryTimer = null;
+        if (st.pending && st.agent?.status === "idle") startPending(ctx, readCfg, st.agent, st);
+      }, wait);
+      st.retryTimer.unref?.();
     });
 }
 
@@ -3724,20 +3908,10 @@ function registerAutoExtract(ctx, readCfg) {
         return;
       }
 
-      // 从最早的未抽取消息开始取一窗：积压超过窗口时先抽旧的，游标只推进到实际送进模型的最后一条，
-      // 剩余部分下轮继续，避免 slice(-N) 把旧积压永久跳过。
-      const windowAll = st.items
-        .filter((x) => x.seq > st.cursorSeq && x.turn <= turn)
-        .sort((a, b) => a.seq - b.seq);
-      // 窗口必须连续（游标是单个高水位，跳项就等于永久丢掉中间部分）。
-      // 若最新一条用户消息落在标准窗口外，就把窗口扩到包含它（最多 3×）；更远则留给下轮。
-      let take = c.autoExtractMaxMessages;
-      const lastUser = windowAll.filter((x) => x.role === "user").pop();
-      if (lastUser) {
-        const uIdx = windowAll.findIndex((x) => x.seq === lastUser.seq);
-        if (uIdx >= take && uIdx + 1 <= c.autoExtractMaxMessages * 3) take = uIdx + 1;
-      }
-      const items = windowAll.slice(0, take).map((x) => ({ ...x }));
+      // 从最早的未抽取消息开始取一窗：积压超过窗口时先抽旧的，游标只推进到实际送进模型的最后一条。
+      // 窗口不在这里固化：pending 只记 turn，startPending 时按当时的 cursorSeq 重新切，
+      // 否则「抽取中完成的新回合」重跑时会把已经抽过的消息再送一遍。
+      const items = extractWindowFor(st, turn, c.autoExtractMaxMessages);
       if (!items.length) {
         if (!olderBacklog) st.cursorSeq = Math.max(st.cursorSeq, turnLastSeq);
         return;
@@ -3752,7 +3926,10 @@ function registerAutoExtract(ctx, readCfg) {
       // 只记录待抽取快照；真正启动在 agent 进入 idle 的同步事件里。
       // 若在 turn-stopping 里 whenIdle().then(...)，headless 的 whenIdle 会先 resolve 并退出，
       // maintenance 还没启动就被终止（2026-12-05 实测 finish=aborted，正文为空）。
-      st.pending = { items, selection, info, throughSeq };
+      st.pending = { turn, selection, info, throughSeq };
+      // 新回合到达：清掉上一段的退避/abort 计数，允许立即重试。
+      st.abortRetries = 0;
+      st.nextRetryAt = 0;
       if (agent.status === "idle") startPending(ctx, readCfg, agent, st);
     } catch {
       /* 调度失败不能影响回合关闭 */
@@ -4243,7 +4420,8 @@ export function apply(ctx, config) {
     interpolate: false,
     text: () => {
       const c = readCfg();
-      if (!c.enabled || !c.injectDate) return "";
+      // plugin 风格的中文提示里已经自带「今天是 …（周X）」，不要再注入第二份日期。
+      if (!c.enabled || !c.injectDate || c.promptStyle === "plugin") return "";
       return `Today's date is ${localDate(Date.now())}.`;
     },
   });

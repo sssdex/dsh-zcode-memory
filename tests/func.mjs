@@ -160,6 +160,57 @@ check(
   r,
 );
 
+// ---- 16. 缺 name + flow metadata：update 后必须仍是合法 YAML（单个 metadata 键） ----
+const broken = join(pdir, "broken.md");
+writeFileSync(broken, "---\ndescription: foo\nmetadata: {type: user}\n---\n\n旧正文\n", "utf8");
+r = await tool("memory_update").execute({ name: "broken", body: "新正文", type: "feedback" }, exec);
+check(r?.ok, "update broken-file ok", r);
+const bt = readFileSync(broken, "utf8");
+check((bt.match(/^metadata:/gm) || []).length === 1, "single metadata key", bt);
+check(/^name:/m.test(bt), "missing name backfilled", bt);
+check(!/^name:[^\n]*\n[ \t]+originSessionId/m.test(bt), "no orphan indented key after name", bt);
+check(/type:\s*"?feedback"?/.test(bt), "type updated from flow to block", bt);
+
+// ---- 17. 索引里的 ./x.md 与 .\x.md 要匹配同一行（不产生重复） ----
+writeFileSync(join(pdir, "dot.md"), '---\nname: "dot"\ndescription: d\n---\n\nx\n', "utf8");
+writeFileSync(join(pdir, "MEMORY.md"), "- [dot](./dot.md) — d\n", "utf8");
+r = await tool("memory_update").execute({ name: "dot", description: "d2" }, exec);
+check(r?.ok, "update with ./ index ok", r);
+const di = readFileSync(join(pdir, "MEMORY.md"), "utf8");
+check((di.match(/dot\.md\)/g) || []).length === 1, "no duplicate index line for ./", di);
+
+// ---- 18. injectGlobal=false 时 global 写入必须被拒绝（不是写进黑洞） ----
+r = await tool("memory_save").execute({ title: "全局被拒", description: "x", body: "b", scope: "global" }, exec);
+check(r && r.ok === false, "global write rejected when injectGlobal=false", r);
+
+// ---- 19. flow metadata 含列表：展开后 YAML 仍合法、列表不被逗号切坏 ----
+const flowList = join(pdir, "flow-list.md");
+writeFileSync(
+  flowList,
+  "---\nname: flow-list\ndescription: d\nmetadata: {type: user, tags: [a, b]}\n---\n\nbody\n",
+  "utf8",
+);
+r = await tool("memory_update").execute({ name: "flow-list", body: "new body" }, exec);
+check(r?.ok, "update flow-list ok", r);
+const fl = readFileSync(flowList, "utf8");
+check((fl.match(/^metadata:/gm) || []).length === 1, "single metadata after flow list", fl);
+check(/tags: \[a, b\]/.test(fl), "nested list preserved", fl);
+check(!/tags: \[a\n/.test(fl), "list not split on comma", fl);
+
+// ---- 20. 多行 description（块标量）替换后不留续行 ----
+const multi = join(pdir, "multi-desc.md");
+writeFileSync(
+  multi,
+  "---\nname: multi-desc\ndescription: >\n  old line one\n  old line two\nmetadata:\n  node_type: memory\n  type: project\n---\n\nbody\n",
+  "utf8",
+);
+r = await tool("memory_update").execute({ name: "multi-desc", description: "new desc", body: "body2" }, exec);
+check(r?.ok, "update multi-desc ok", r);
+const md2 = readFileSync(multi, "utf8");
+check(/description: "?new desc"?/.test(md2), "desc replaced", md2);
+check(!md2.includes("old line one"), "block scalar continuation removed", md2);
+check((md2.match(/^metadata:/gm) || []).length === 1, "single metadata in multi-desc", md2);
+
 console.log(fails.length ? `FAIL ${fails.length}:\n - ` + fails.join("\n - ") : "ALL PASS");
 console.error("root=" + root);
 try { if (!fails.length) { rmSync(root, { recursive: true, force: true }); rmSync(cwd, { recursive: true, force: true }); } } catch {}

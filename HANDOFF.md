@@ -726,7 +726,7 @@ esources\glm\zcode.cjs` 的原生实现。
 | 抽取中完成的回合被 `if (st.extracting) return` 丢弃（P1） | turn-stopping 不再因 extracting 早退，新快照覆盖 pending，本次 run 结束后续跑 |
 | 输出不可解析被当成「无需保存」并推进游标（P2，按 P1 处理） | `parseExtraction(..., {strict:true})` 非 agent 分支抛错；agent 5 轮全无合法 step 也抛错 |
 | 默认注入 global（原生无 global 层） | `injectGlobal` 默认 false；native 渲染只取 project scope |
-| `_archive` 留在 memory/ 内，ZCode 抽取会把已删记忆当活记忆 | 归档目录改到 `<project>/_archive`（与 memory/ 平级）；旧位置读取兼容 |
+| `_archive` 留在 memory/ 内，ZCode 抽取会把已删记忆当活记忆 | 归档目录改到 `<project>/_archive`（与 memory/ 平级）。旧位置 `memory/_archive` 不再读取（归档本就没有恢复功能，存量文件留在磁盘但不计入） |
 | `normalizeCwd` 不 resolve（`.`/`..`/相对/UNC 与原生哈希不一致） | 先 `resolve()` 再小写/反斜杠；UNC 根保留 |
 | `atomicWrite` 跟随 symlink、无 fsync | 目标 symlink 直接拒绝；临时文件 `wx`；写后 `fsyncSync` |
 | UTF-16 记忆被按 GBK 解成乱码注入 | `readText` 识别 UTF-16 BOM / 首字节 0x00 / 含 NUL → 返回空（当不可读），GBK 回退保留 |
@@ -750,3 +750,32 @@ esources\glm\zcode.cjs` 的原生实现。
 ### 21.3 测试
 
 新增仓库内 `tests/`（四个 mock-ctx 脚本，`npm test`）：`smoke` 注册、`func` 读写与边界、`extract` 抽取全链路、`extract-retry` 失败自动重跑。本轮修复全部有对应用例。
+
+
+### 21.4 v0.9.1：复核轮（三代理）修掉的 9 个问题
+
+对 v0.9.0 做独立复核（逐条正确性 / 对抗新风险 / 边界实测），确认修好 8 项、部分 6 项，并修掉：
+
+| 问题 | 级别 | 修法 |
+|---|---|---|
+| `updateMemoryText` 缺 `name`/`description` 时 `metaStart` 下标失效，写出非法 YAML（`originSessionId` 挂到顶层） | P1 | 重写：先算 metadata 块范围并完成插入，再处理顶层行；flow `metadata: {type: user}` 就地展开成块式，避免重复键 |
+| abort 路径无重试上限 + finally 立即重跑，实测可紧循环饿死事件循环 | P1 | `abortRetries` 上限 2；失败/abort 用 `nextRetryAt` 退避（5s→10s→20s）；finally 只在到期后 `setTimeout` 重跑（unref） |
+| `injectGlobal=false` 时 `scope:"global"` 仍可写，但读侧永远看不到 | P1 | `resolveWriteDir` 直接拒绝并提示 |
+| 索引里 `./x.md` / `.\x.md` 匹配不上，update 产生重复索引行 | P1 | `indexRelRe` 加可选前缀段 |
+| `writeIndexGuarded` 3 次冲突后的第 4 次写无校验 | P2 | 改为抛错（save 回滚、update/delete 提示重试） |
+| pending 存了按旧游标切好的 items，重跑会把已抽回合再送一遍 | P2 | `extractWindowFor` 共用，`startPending` 按当前 `cursorSeq` 重新切窗 |
+| 合法 JSON 但 writes 全废 / agent 只调工具不给最终 writes 仍按 empty 推进游标 | P2 | strict 下抛错；agent 轮数耗尽无最终 writes 也抛错 |
+| UNC 根分支是死代码，哈希与原生不一致 | P2 | 正则容忍尾反斜杠并原样返回 |
+| `promptStyle=plugin` 时日期注入两次 | P3 | current-date section 在 plugin 风格返回空 |
+| update/delete 同名条目永远不可操作 | P3 | 新增 `rel` 参数精确指定 |
+| `_archive` 旧位置兼容说明与实际不符 | P3 | 文档改为"不再读取" |
+| 多行/块标量 `description`（`>` / `|`）替换后残留续行，frontmatter 变非法 YAML | P2 | `updateMemoryText` 收集 edits，替换时吞掉后续缩进续行（倒序 splice） |
+| 未提交修复的 flow 展开按 `split(",")` 硬切，`tags: [a, b]` 被切成半截 | P2 | `splitFlowPairs`：尊重引号与 `[]/{}` 嵌套的顶层逗号切分 |
+| 未提交修复的 `indexRelRe` 前缀 `\.{0,2}` 过宽，`../x.md`、`/x.md` 被误当同一条删掉 | P2 | 收窄为只允许一个 `./` 或 `.\` |
+| 毒丸在 15s 内 3 连败后推进游标、永久丢弃区间 | P2 | 毒丸只暂停自动重试，**不推进游标、不记 dropped**；下一回合重新切窗再试 |
+| 大小写不敏感 FS 上 `Foo.md` 被 `direct + walk` 算成两条，update/delete 误报歧义 | P3 | `findMemoryFilesExact` 用 `pathKey(resolve())` 去重 |
+| `atomicWrite` 的 `writeSync` 不检查短写，临时文件被截断后 rename 仍成功 | P3 | 循环写满再 `fsync`；`fd` 显式关闭后才 rename |
+| `memory_save` 索引瞬时被占用（EBUSY/EACCES）时删掉刚写的正文 | P3 | 只有编码不可改写才回滚正文；瞬时错误保留正文，下次 reindex 补行 |
+
+
+新增测试：`tests/func.mjs` 追加 flow 列表 / 多行 description 两组，`tests/abort-loop.mjs`（预置 aborted signal 断言事件循环存活、重试 ≤2 次）、func 增加缺 name/flow metadata、`./x.md` 索引、global 拒绝三组。`npm test` 五套全过。
