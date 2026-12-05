@@ -120,7 +120,7 @@ dsh plugin --profile <profile> add D:/DeepSeek-Workspace/dsh-zcode-memory
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `enabled` | `true` | 总开关（profile 配置）。设为 `false` 时设置页也无法打开；设置页的开关另存于 `<memoriesRoot>/_settings.json`，见「设置页」 |
+| `enabled` | `true` | 总开关（profile 配置）。设为 `false` 时设置页可打开但开关置灰、显示原因；设置页的开关另存于 `<memoriesRoot>/_settings.json`，见「设置页」 |
 | `memoriesRoot` | `~/.zcode/cli/memories` | ZCode 记忆根目录 |
 | `injectProject` | `true` | 注入项目索引 |
 | `indexBudgetChars` | `25000` | 索引字符上限；默认值就是 ZCode 的 25,000，不配置时与原生逐字符一致；**0 = 不限制**。`native` 下是**每个 MEMORY.md 各自**的上限，`plugin` 下是**跨 scope 的总预算**，agent memory 的 `## MEMORY.md` 另算一份 |

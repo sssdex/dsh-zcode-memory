@@ -1134,3 +1134,14 @@ backlog 状态已统一（§26）；P3：fence 未清 itemStack、`- - -` 被当
 
 1. 如需 UI 层再验开关：手动点一下开关，确认 `<memoriesRoot>/_settings.json` 出现 `enabled:false`，下一回合注入段消失；再点回来。
 2. 如需发布：`git commit` → `git push` → `tag v1.1.0` → release（流程见 §27）。
+
+## 29. v1.1.1：复审补丁（2026-12-05）
+
+v1.1.0 发布后第二路（客户端/契约）复审发现两个 P2：
+
+1. **分页空条目**：`readSettingsPage` 会跳过无正文/摘要的文件，但 `counts.total` 计入它们；客户端用 `items.length` 翻页 → 重复条目，整页为空时「加载更多」死循环。修法：不再跳过空文件；快照返回 `page.nextOffset = offset + limit`，客户端按它翻页。
+2. **toggle 与在途 GET 竞态**：`load('more')` 的整体 `{...body}` 合并会覆盖 `enabled`，而 `toggle` 不参与 `reqRef` 代际 → 慢到的 GET 能把开关显示改回旧值。修法：toggle 递增 `reqRef` 并在响应时校验；追加页只合并 `items/counts/page`；pending 时禁用刷新/加载更多。
+
+同批收掉的 P3：本地跨端口 Origin（现在要求 host+port 与 Host 一致，`dsh-app:` 除外）、JSON `null` body 400、fs 错误码归一为 `write_failed`、`stateError` 本地化、折叠行悬空 `aria-controls`、正文 `<pre>` 键盘焦点、`startPending` 关闭分支落盘游标、README 旧措辞。
+
+`npm test` 仍 **27 套全绿**，新增空正文分页 / 跨端口 Origin / null body / 目录状态文件 / aria 目标 / 动态字典键断言。发布流程同 §27：commit → push main → tag v1.1.1 → push tag → `gh release create`（直连仍会 reset，走 2080 代理）。

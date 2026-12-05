@@ -116,6 +116,15 @@ if (captured) {
         ok(dicts.zh && dicts.zh[key] !== undefined, `zh missing locale key: ${key}`);
         ok(dicts.en && dicts.en[key] !== undefined, `en missing locale key: ${key}`);
       }
+      // 动态拼的 err.* / state.* 也要完整——静态正则抓不到它们。
+      for (const code of ["forbidden", "unsupported_media_type", "bad_request", "too_large", "method_not_allowed", "read_failed", "write_failed"]) {
+        ok(dicts.zh && dicts.zh["err." + code] !== undefined, `zh missing err.${code}`);
+        ok(dicts.en && dicts.en["err." + code] !== undefined, `en missing err.${code}`);
+      }
+      for (const code of ["symlink", "not-file", "too-large", "invalid", "read"]) {
+        ok(dicts.zh && dicts.zh["state." + code] !== undefined, `zh missing state.${code}`);
+        ok(dicts.en && dicts.en["state." + code] !== undefined, `en missing state.${code}`);
+      }
     }
 
     const reg = registrations.find((r) => r.opts && r.opts.name === "settings.section");
@@ -225,7 +234,11 @@ if (captured) {
         eq(heads.length, 2, "loaded view must render both memory rows");
         const controls = heads.map((x) => x.props["aria-controls"]).filter(Boolean);
         eq(new Set(controls).size, controls.length, "body ids must be unique across same-basename rows");
+        eq(controls.length, 1, "only the expanded row may point at a body");
+        ok(!heads[1].props["aria-controls"], "collapsed rows must not have a dangling aria-controls");
         ok(!heads.some((x) => findClass(x, "dsh-zmem-body")), "body must be a sibling, not inside role=button");
+        const wrap = findClass(loadedTree, "dsh-zmem-bodyWrap");
+        ok(wrap && wrap.props.id === controls[0], "aria-controls must point at the rendered body", wrap && wrap.props.id);
         ok(!!findClass(loadedTree, "dsh-zmem-body"), "expanded row must render the body");
         const moreTree = renderWith({ ...view, page: { ...view.page, hasMore: true } });
         ok(!!findClass(moreTree, "dsh-zmem-moreBtn"), "hasMore must render the load-more button");

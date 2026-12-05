@@ -174,6 +174,11 @@ function call(reg, method, body, opts = {}) {
   // 桌面自定义协议来源允许（真实页面走 dsh-app://）。
   const appOrigin = await call(reg, "POST", { enabled: true }, { headers: { origin: "dsh-app://app" } });
   eq(appOrigin.status, 200, "dsh-app origin should be allowed");
+  // 同源要 host+port 都对上：本机其他端口的页面不能盲 POST。
+  const crossPort = await call(reg, "POST", { enabled: false }, { headers: { origin: "http://127.0.0.1:9999" } });
+  eq(crossPort.status, 403, "loopback origin on another port must be rejected");
+  const samePort = await call(reg, "POST", { enabled: true }, { headers: { origin: "http://127.0.0.1:3210" } });
+  eq(samePort.status, 200, "same host+port origin should be allowed");
 
   // 关闭：落盘 + 立即生效（规则段/索引段为空、工具拒绝）
   const post = await call(reg, "POST", { enabled: false });
@@ -224,6 +229,9 @@ function call(reg, method, body, opts = {}) {
   // 参数校验
   const bad = await call(reg, "POST", { enabled: "yes" });
   eq(bad.status, 400, "non-boolean must be 400");
+  const nullBody = await call(reg, "POST", "null");
+  eq(nullBody.status, 400, "null JSON body must be 400");
+  eq(nullBody.body.code, "bad_request", "null body code");
   const badJson = await call(reg, "POST", "{not json");
   eq(badJson.status, 400, "invalid JSON must be 400");
   eq(badJson.body.code, "bad_request", "invalid JSON code");
@@ -284,6 +292,8 @@ function call(reg, method, body, opts = {}) {
   writeFileSync(join(ws, "n1.md"), "---\nname: n1\ndescription: 一\n---\n一\n", "utf8");
   writeFileSync(join(ws, "n2.md"), "---\nname: n2\ndescription: 二\n---\n二\n", "utf8");
   writeFileSync(join(ws, "n3.md"), "---\nname: n3\ndescription: 三\n---\n三\n", "utf8");
+  // 只有 frontmatter、没有正文/摘要的文件：必须仍然占一个分页位，不能被跳过。
+  writeFileSync(join(ws, "empty.md"), "---\nname: empty\n---\n", "utf8");
   // description 上限：20,000 字不能原样返回。
   writeFileSync(join(ws, "big.md"), `---\nname: big\ndescription: ${"描".repeat(20000)}\n---\n正文\n`, "utf8");
 
@@ -296,11 +306,17 @@ function call(reg, method, body, opts = {}) {
   eq(page1.body.page.offset, 0, "page offset");
   eq(page1.body.items.length, 2, "page size");
   eq(page1.body.page.hasMore, true, "page hasMore");
-  eq(page1.body.counts.total, 6, "total counts all files");
+  eq(page1.body.counts.total, 7, "total counts all files (including empty body)");
   const ids1 = page1.body.items.map((x) => x.rel);
-  const page2 = await call(reg2, "GET", undefined, { url: "/dsh-zcode-memory-api?offset=2&limit=2" });
+  eq(page1.body.page.nextOffset, 2, "nextOffset is offset+limit");
+  const page2 = await call(reg2, "GET", undefined, { url: `/dsh-zcode-memory-api?offset=${page1.body.page.nextOffset}&limit=2` });
   const ids2 = page2.body.items.map((x) => x.rel);
   ok(ids1.every((x) => !ids2.includes(x)), "pages must not overlap", [ids1, ids2]);
+  // 空正文文件在页内时，翻页也不能重复/停滞。
+  const seen = [...ids1, ...ids2];
+  eq(new Set(seen).size, 4, "two pages must yield four distinct rows");
+  const emptyItem = allEmpty(await call(reg2, "GET", undefined, { url: "/dsh-zcode-memory-api?offset=0&limit=500" }));
+  ok(emptyItem && emptyItem.body === "", "empty-body file should be listed with an empty body", emptyItem);
 
   const all = await call(reg2, "GET", undefined, { url: "/dsh-zcode-memory-api?offset=0&limit=500" });
   const topics = all.body.items.filter((x) => x.slug === "topic");
@@ -337,6 +353,24 @@ function call(reg, method, body, opts = {}) {
   eq(bAfter.body.stateEnabled, false, "B stateEnabled follows file");
 
   try { rmSync(root2, { recursive: true, force: true }); } catch {}
+}
+
+function allEmpty(all) {
+  return (all.body.items || []).find((x) => x.slug === "empty");
+}
+
+// 状态文件被目录占用：POST 必须是 write_failed，而不是把 EPERM/路径透给前端。
+{
+  const dirRoot = mkdtempSync(join(tmpdir(), "zcm-settings-dir-"));
+  mkdirSync(join(dirRoot, "_settings.json"), { recursive: true });
+  const { ctx: ctxDir, reg: regDir } = makeCtx();
+  mod.apply(ctxDir, { memoriesRoot: dirRoot, enabled: true });
+  const getDir = await call(regDir, "GET");
+  eq(getDir.body.stateError, "not-file", "directory state file must be reported");
+  const postDir = await call(regDir, "POST", { enabled: true });
+  eq(postDir.status, 500, "write to directory state file must fail");
+  eq(postDir.body.code, "write_failed", "fs errors must normalize to write_failed", postDir.body);
+  try { rmSync(dirRoot, { recursive: true, force: true }); } catch {}
 }
 
 console.log(fails.length ? `FAIL ${fails.length}:\n - ` + fails.join("\n - ") : "ALL PASS");

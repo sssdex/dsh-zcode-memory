@@ -2249,7 +2249,8 @@ function readSettingsPage(entries, offset, limit) {
   const items = [];
   for (const e of entries.slice(offset, offset + limit)) {
     const rec = parseMemory(readText(e.full), e.full);
-    if (!rec.body && !rec.description) continue;
+    // 不跳过「只有 frontmatter / 空正文」的文件：跳过会让 counts 与 items 不同源，
+    // 客户端按 items.length 翻页时就会重复条目、甚至“加载更多”原地打转。
     const rel = e.full.slice(e.dir.length + 1).replace(/\\/g, "/");
     const slug = basename(e.full, ".md");
     const body = String(rec.body || "");
@@ -2300,7 +2301,14 @@ function settingsSnapshot(cfg, toggle, page) {
     stateError: toggle.error || "",
     memoriesRoot: expandHome(cfg.memoriesRoot),
     counts: { total: scan.total, project: scan.project, global: scan.global },
-    page: { offset, limit: page.limit, returned: items.length, hasMore: offset + page.limit < scan.total },
+    page: {
+      offset,
+      limit: page.limit,
+      returned: items.length,
+      hasMore: offset + page.limit < scan.total,
+      // 显式给下一页起点：客户端不要用 items.length（历史版本在跳过空条目时会重复/死循环）。
+      nextOffset: Math.min(offset + page.limit, scan.total),
+    },
     items,
   };
 }
@@ -2349,8 +2357,18 @@ function trustedRequest(req) {
     let ok = false;
     try {
       const u = new URL(origin);
-      // 桌面端页面走自定义协议；Web 端走 loopback http(s)。
-      ok = u.protocol === "dsh-app:" || ((u.protocol === "http:" || u.protocol === "https:") && isLoopbackHostName(u.hostname));
+      if (u.protocol === "dsh-app:") {
+        ok = true;
+      } else if (u.protocol === "http:" || u.protocol === "https:") {
+        // 同源必须 host + port 都对上；只比对 hostname 会让本机其他端口的网页
+        // （或恶意本地页面）也能盲 POST。
+        const hostName = String(host).replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
+        const hostPort = (/^\[[^\]]+\]:(\d+)$/.exec(host) || /^[^:]+:(\d+)$/.exec(host) || [])[1] || "";
+        const originPort = u.port || (u.protocol === "https:" ? "443" : "80");
+        ok = isLoopbackHostName(u.hostname)
+          && (hostName === "" || (u.hostname.replace(/^\[|\]$/g, "").toLowerCase() === hostName.toLowerCase()))
+          && (hostPort === "" ? originPort === (u.protocol === "https:" ? "443" : "80") : hostPort === originPort);
+      }
     } catch {
       ok = false;
     }
@@ -2387,6 +2405,16 @@ async function readJsonBody(req, limitBytes = 64 * 1024) {
 }
 
 const SETTINGS_ROUTE = "/dsh-zcode-memory-api";
+// 只透传自己的 HTTP 错误码；Node 的 EPERM/EACCES 等不应直接进客户端（会带绝对路径）。
+const HTTP_ERROR_CODES = new Set([
+  "forbidden",
+  "bad_request",
+  "too_large",
+  "unsupported_media_type",
+  "method_not_allowed",
+  "read_failed",
+  "write_failed",
+]);
 
 // 设置页的同源接口：GET 读快照（分页），POST { enabled } 写开关。
 // webServer 缺失时静默降级——记忆功能不依赖这条路由存活。
@@ -2402,6 +2430,9 @@ function registerSettingsApi(ctx, readCfg, toggle, hooks = {}) {
         path: SETTINGS_ROUTE,
         handler(req, res) {
           const respond = (status, value) => {
+            // 客户端关闭页面后，异步 POST 仍可能走到这里；已断开的响应不能再写，
+            // 否则 writeHead/end 会抛，异步 catch 再 respond 一次形成未捕获拒绝。
+            if (res.writableEnded || res.destroyed) return;
             res.writeHead(status, {
               "Content-Type": "application/json; charset=utf-8",
               "Cache-Control": "no-store",
@@ -2436,6 +2467,10 @@ function registerSettingsApi(ctx, readCfg, toggle, hooks = {}) {
             void (async () => {
               try {
                 const body = await readJsonBody(req);
+                if (!body || typeof body !== "object" || Array.isArray(body)) {
+                  respond(400, { ok: false, code: "bad_request", error: "请求体必须是 JSON 对象" });
+                  return;
+                }
                 if (typeof body.enabled !== "boolean") {
                   respond(400, { ok: false, code: "bad_request", error: "需要 { enabled: boolean }" });
                   return;
@@ -2450,17 +2485,19 @@ function registerSettingsApi(ctx, readCfg, toggle, hooks = {}) {
                 respond(200, settingsLightSnapshot(readCfg(), toggle));
               } catch (error) {
                 const status = Number(error?.status) >= 400 ? Number(error.status) : 500;
-                const code = error?.code || "write_failed";
+                const code = error?.code && HTTP_ERROR_CODES.has(error.code) ? error.code : "write_failed";
                 respond(status, { ok: false, code, error: error && error.message ? error.message : String(error) });
               }
             })();
             return;
           }
-          res.writeHead(405, {
-            Allow: "GET, POST",
-            "Content-Type": "application/json; charset=utf-8",
-          });
-          res.end(JSON.stringify({ ok: false, code: "method_not_allowed", error: "method not allowed" }));
+          if (!res.writableEnded && !res.destroyed) {
+            res.writeHead(405, {
+              Allow: "GET, POST",
+              "Content-Type": "application/json; charset=utf-8",
+            });
+            res.end(JSON.stringify({ ok: false, code: "method_not_allowed", error: "method not allowed" }));
+          }
         },
       }), "zcode-memory: settings route");
     });
@@ -5396,6 +5433,25 @@ function startPending(ctx, readCfg, agent, st) {
     if (!c.enabled) {
       st.cursorSeq = Math.max(st.cursorSeq, dropThrough, st.turnStartSeq || 0, ...st.items.map((x) => x.seq));
       st.items = st.items.filter((x) => x.seq > st.cursorSeq);
+      // 游标必须落盘：只在内存推进的话，关闭后进程重启，恢复会话的 seed 仍可能
+      // 从旧游标把关闭前/关闭期的消息补抽出来。
+      const session = agent.session;
+      const cursorMap = mergedCursorMap(
+        c,
+        session?.header?.id ?? session?.header?.sessionId,
+        st.cursorSeq,
+        session?.header?.createdAt,
+      );
+      if (cursorMap) {
+        writeExtractState(c, {
+          cursorBySession: cursorMap,
+          lastSkipReason: "disabled",
+          lastSkipAt: new Date().toISOString(),
+          lastCwd: session?.header?.cwd || "",
+          lastLimit: "",
+          lastWrites: [],
+        });
+      }
     }
     return;
   }

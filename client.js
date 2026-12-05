@@ -73,7 +73,7 @@ window.__ModuleLoader__.load({
       'toggle.preferenceOnBlocked': '偏好：开；但 profile 配置把记忆功能硬关闭了，改回 profile 后生效。',
 
       'list.title': '记忆清单',
-      'list.hint': '这里列出所有工作区和全局的记忆，按更新时间倒序；模型注入只覆盖当前工作区（以及按配置开启的全局），所以页面条数可能多于模型可见条数。点一行展开正文。',
+      'list.hint': '这里列出所有工作区和全局的记忆，按更新时间倒序；模型注入只覆盖当前工作区（以及按配置开启的全局），所以页面条数可能多于模型可见条数。默认显示最新 200 条，可「加载更多」；点一行展开正文。',
       'list.refresh': '刷新',
       'list.search': '搜索已加载条目的标题、摘要、正文…',
       'list.count': '{total} 条 · 项目 {project} / 全局 {global}',
@@ -86,6 +86,11 @@ window.__ModuleLoader__.load({
       'list.pageNote': '已显示最新 {shown} / 共 {total} 条',
       'list.searchNote': '搜索只覆盖已加载的 {shown} 条；更多条目请先“加载更多”。',
       'list.status': '状态文件异常（{code}），当前按 profile 配置运行。',
+      'state.symlink': '符号链接',
+      'state.not-file': '不是普通文件',
+      'state.too-large': '超过 64KB',
+      'state.invalid': 'JSON 无效',
+      'state.read': '不可读',
 
       'err.forbidden': '只接受本机同源请求',
       'err.unsupported_media_type': '请求类型不受支持',
@@ -122,7 +127,7 @@ window.__ModuleLoader__.load({
       'toggle.preferenceOnBlocked': 'Preference: on; the profile config hard-disables memory. It takes effect once the profile is restored.',
 
       'list.title': 'Memories',
-      'list.hint': 'Lists workspace and global memories across all workspaces, newest first. Model injection only covers the current workspace (and global when enabled), so this page can show more than the model sees. Click a row to read the body.',
+      'list.hint': 'Lists workspace and global memories across all workspaces, newest first. Model injection only covers the current workspace (and global when enabled), so this page can show more than the model sees. The newest 200 load first; use “Load more” for older ones. Click a row to read the body.',
       'list.refresh': 'Refresh',
       'list.search': 'Search loaded titles, summaries, bodies…',
       'list.count': '{total} memories · {project} project / {global} global',
@@ -135,6 +140,11 @@ window.__ModuleLoader__.load({
       'list.pageNote': 'Showing the newest {shown} of {total}',
       'list.searchNote': 'Search covers only the loaded {shown} memories; use “Load more” for older ones.',
       'list.status': 'Settings state file is unreadable ({code}); running from the profile config.',
+      'state.symlink': 'symlink',
+      'state.not-file': 'not a regular file',
+      'state.too-large': 'larger than 64KB',
+      'state.invalid': 'invalid JSON',
+      'state.read': 'unreadable',
 
       'err.forbidden': 'Only local same-origin requests are accepted',
       'err.unsupported_media_type': 'Unsupported request content type',
@@ -155,6 +165,9 @@ window.__ModuleLoader__.load({
 
     const format = (template, values) => String(template).replace(/\{(\w+)\}/g,
       (whole, key) => (values && Object.prototype.hasOwnProperty.call(values, key) ? String(values[key]) : whole))
+
+    const STATE_CODES = new Set(['symlink', 'not-file', 'too-large', 'invalid', 'read'])
+    const stateText = (code, t) => (STATE_CODES.has(code) ? t('state.' + code) : String(code))
 
     const ERROR_CODES = new Set([
       'forbidden', 'unsupported_media_type', 'bad_request', 'too_large',
@@ -199,7 +212,7 @@ window.__ModuleLoader__.load({
 .dsh-zmem-item:has(.dsh-zmem-itemHead:hover){background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.10))}
 .dsh-zmem-item:has(.dsh-zmem-itemHead:focus-visible){outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-1px}
 .dsh-zmem-itemHead{display:flex;flex-direction:column;gap:4px;padding:9px 10px;border-radius:8px;cursor:pointer}
-.dsh-zmem-itemHead:focus-visible{outline:none}
+.dsh-zmem-itemHead:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-1px}
 .dsh-zmem-itemTop{display:flex;align-items:baseline;gap:8px;min-width:0}
 .dsh-zmem-itemTitle{font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dsh-zmem-badge{flex:none;padding:0 6px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary);font-size:10px;line-height:16px;font-weight:400}
@@ -209,6 +222,7 @@ window.__ModuleLoader__.load({
 .dsh-zmem-rel{color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));font-size:11px;line-height:16px}
 .dsh-zmem-bodyWrap{display:flex;flex-direction:column;gap:4px;padding:0 10px 10px}
 .dsh-zmem-body{margin:0;padding:10px 12px;border-radius:8px;background:var(--dsw-alias-bg-l2,var(--dsw-alias-bg-l1));color:var(--dsw-alias-label-primary);font:12px/1.6 "Cascadia Code",Consolas,monospace;white-space:pre-wrap;word-break:break-word;max-height:280px;overflow:auto}
+.dsh-zmem-body:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}
 .dsh-zmem-trunc{margin:0;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));font-size:11px}
 .dsh-zmem-empty{padding:18px 10px;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));font-size:12px}
 .dsh-zmem-root{margin:0;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));font-size:11px;overflow-wrap:anywhere}
@@ -285,7 +299,8 @@ window.__ModuleLoader__.load({
           tabIndex: 0,
           className: 'dsh-zmem-itemHead',
           'aria-expanded': open ? 'true' : 'false',
-          'aria-controls': bodyId,
+          // 折叠时不渲染正文节点，aria-controls 只能在展开时指向真实存在的 id。
+          'aria-controls': open ? bodyId : undefined,
           title: it.name ? `${it.title} (${it.name})` : it.title,
           onClick: onToggle,
           onKeyDown: (event) => {
@@ -311,7 +326,7 @@ window.__ModuleLoader__.load({
         ]),
         open
           ? h('div', { key: 'body', id: bodyId, className: 'dsh-zmem-bodyWrap' }, [
-              h('pre', { key: 'pre', className: 'dsh-zmem-body' }, it.body || ''),
+              h('pre', { key: 'pre', className: 'dsh-zmem-body', tabIndex: 0 }, it.body || ''),
               it.truncated
                 ? h('div', { key: 'tr', className: 'dsh-zmem-trunc' }, t('list.truncated', { chars: it.chars }))
                 : null,
@@ -347,11 +362,20 @@ window.__ModuleLoader__.load({
           setFailure('')
           setSaved(false)
         }
-        const offset = more && viewRef.current ? viewRef.current.items.length : 0
+        const offset = more && viewRef.current
+          ? (Number(viewRef.current.page?.nextOffset) || viewRef.current.items.length)
+          : 0
         fetchState(offset, PAGE_SIZE).then((body) => {
           if (!mounted.current || id !== reqRef.current) return
           setView((prev) => (more && prev
-            ? { ...body, items: [...prev.items, ...body.items] }
+            // 追加页只合并列表字段：开关状态以最后一次 GET/POST 为准，
+            // 不让慢到的分页响应把 enabled/stateError 改回旧值。
+            ? {
+                ...prev,
+                counts: body.counts,
+                page: body.page,
+                items: [...prev.items, ...body.items],
+              }
             : body))
           setFailure('')
         }, (error) => {
@@ -366,17 +390,19 @@ window.__ModuleLoader__.load({
 
       const toggle = () => {
         if (pending || view === null || view.configEnabled === false) return
+        // 开关也占用同一个请求代际：在途的刷新/加载更多返回后不能再覆盖开关状态。
+        const id = (reqRef.current += 1)
         const next = view.enabled !== true
         setPending(true)
         setSaved(false)
         setFailure('')
         // 不做乐观更新：接口在本地，等真实有效值回填；被 profile 硬关闭时也能如实显示。
         postState({ enabled: next }).then((body) => {
-          if (!mounted.current) return
+          if (!mounted.current || id !== reqRef.current) return
           setView((prev) => (prev ? { ...prev, ...body } : prev))
           setSaved(true)
         }, (error) => {
-          if (!mounted.current) return
+          if (!mounted.current || id !== reqRef.current) return
           setFailure(t('page.saveFailed', { message: errorText(error, t) }))
         }).finally(() => {
           if (mounted.current) setPending(false)
@@ -430,7 +456,7 @@ window.__ModuleLoader__.load({
                 : null,
               view.stateError
                 ? h('p', { key: 'stateError', className: 'dsh-zmem-cardHint dsh-zmem-error' },
-                    t('list.status', { code: view.stateError }))
+                    t('list.status', { code: stateText(view.stateError, t) }))
                 : null,
             ]),
             h('button', {
@@ -499,7 +525,7 @@ window.__ModuleLoader__.load({
                   key: 'moreBtn',
                   type: 'button',
                   className: 'dsh-zmem-moreBtn',
-                  disabled: loadingMore,
+                  disabled: loadingMore || pending,
                   onClick: () => load('more'),
                 }, loadingMore ? t('list.loadingMore') : t('list.loadMore'))
               : null,
