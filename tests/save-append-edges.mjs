@@ -123,6 +123,42 @@ function readIndex() {
   }
 }
 
+// ---------- 7. G5：flow-map frontmatter 补戳（单行标量支持；嵌套/多行仍跳过） ----------
+{
+  const sess = { header: { id: "sess-append", cwd, createdAt: "2026-12-05T10:00:00.000Z" } };
+  // 多个插件钩子都挂在 tools/post-execute（autoRemember 在补戳之前注册），逐个跑。
+  const handlers = reg.handlers.get("tools/post-execute") || [];
+  check(handlers.length > 0, "post-execute hook missing");
+  const runStamp = async (file) => {
+    const exec = { name: "write", arguments: { file_path: file }, agent: { session: sess } };
+    for (const h of handlers) await h(exec, { isError: false }, async () => ({ kind: "accept" }));
+    return readFileSync(file, "utf8");
+  };
+
+  const flow = join(projectDir, "flowmap.md");
+  writeFileSync(flow, "---\nname: flowmap\ndescription: d\nmetadata: {type: user}\n---\n\nbody\n");
+  const out = await runStamp(flow);
+  check(/node_type:\s*memory/.test(out), "flow-map should be stamped with node_type", out.slice(0, 300));
+  check(/originSessionId:\s*"?sess-append"?/.test(out), "flow-map should be stamped with originSessionId", out.slice(0, 300));
+  check(/type:\s*user/.test(out), "flow-map existing key must be preserved", out.slice(0, 300));
+  check(/^metadata:\s*$/m.test(out), "flow map should be expanded to a block map", out.slice(0, 300));
+
+  const nested = join(projectDir, "nestedflow.md");
+  const nestedSrc = "---\nname: nested\ndescription: d\nmetadata: {type: user, tags: [a, b]}\n---\n\nbody\n";
+  writeFileSync(nested, nestedSrc);
+  check((await runStamp(nested)) === nestedSrc, "nested flow-map must be left untouched");
+
+  const multiline = join(projectDir, "multiflow.md");
+  const multiSrc = "---\nname: multi\ndescription: d\nmetadata: {type: user,\n  tags: x}\n---\n\nbody\n";
+  writeFileSync(multiline, multiSrc);
+  check((await runStamp(multiline)) === multiSrc, "multi-line flow-map must be left untouched");
+
+  const already = join(projectDir, "alreadystamped.md");
+  const alreadySrc = "---\nname: done\ndescription: d\nmetadata:\n  node_type: memory\n  type: user\n  originSessionId: \"sess-append\"\n---\n\nbody\n";
+  writeFileSync(already, alreadySrc);
+  check((await runStamp(already)) === alreadySrc, "already-stamped file must not be rewritten");
+}
+
 console.log(fails.length ? `FAIL ${fails.length}:\n - ` + fails.join("\n - ") : "ALL PASS");
 if (!fails.length) {
   try {

@@ -2956,9 +2956,27 @@ function stampFrontmatter(text, sessionId) {
     if (sessionId) head.push(`  originSessionId: ${yamlScalar(sessionId)}`);
     changed = true;
   } else {
-    const rest = head[metaIdx].replace(/^metadata[ \t]*:/, "").trim();
+    let rest = head[metaIdx].replace(/^metadata[ \t]*:/, "").trim();
     // flow 映射 / 行内标量 / block scalar 指示符：不猜结构。
-    if (rest && !rest.startsWith("#")) return null;
+    if (rest && !rest.startsWith("#")) {
+      // G5：窄支持「单行 flow map + 值全是标量」——展开成块式后继续补戳。
+      // 嵌套（[]/{}）、空值、YAML 指示符（| > & * !）、注释、多行 flow 仍整文件跳过。
+      const flow = /^\{([\s\S]*)\}$/.exec(rest);
+      if (!flow) return null;
+      const pairs = splitFlowPairs(flow[1])
+        .map((p) => p.trim())
+        .filter(Boolean);
+      if (!pairs.length) return null;
+      const rePair = /^([A-Za-z_][\w.-]*)[ \t]*:(?=[ \t]|$)/;
+      for (const p of pairs) {
+        const m = rePair.exec(p);
+        if (!m) return null;
+        const v = p.slice(m[0].length).trim();
+        if (!v || /^[[{|>&*!]/.test(v)) return null;
+      }
+      head.splice(metaIdx, 1, "metadata:", ...pairs.map((p) => `  ${p}`));
+      rest = "";
+    }
     // metadata 块的范围：直到下一个非空、非注释、非缩进行（列 0 注释算块内，不结束块）。
     let end = head.length;
     for (let i = metaIdx + 1; i < head.length; i++) {
