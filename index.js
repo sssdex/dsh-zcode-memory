@@ -2731,13 +2731,12 @@ const MEMORY_TOOL_WRITE = new Set(["memory_save", "memory_update", "memory_delet
 // 插件在本地执行工具并把结果回灌，最多 autoExtractAgentRounds 轮。
 const EXTRACT_TOOLS_LEGACY = [
   "## 工具（多轮）",
-  "生成最终结果前可以先逐个调用工具查看记忆库（每轮只输出一个 JSON）：",
+  "生成最终结果前可逐个调用工具查看记忆库（每轮只输出一个 JSON）：",
   '- {"tool":"list"}：列出项目记忆（标题、slug、摘要）',
   '- {"tool":"search","query":"关键词"}：按关键词检索项目记忆正文',
   '- {"tool":"read","target":"slug 或标题"}：读取一条记忆的完整正文',
-  '- {"tool":"forget","target":"slug 或标题"}：确认要归档的记忆（本工具只确认目标，不执行归档）',
-  "信息足够后输出最终结果；工具调用与最终结果不要混在同一个 JSON 里；没有工具可调时直接给最终结果。",
-  "forget 工具只确认目标；确认过要忘掉的那条，必须把 {\"op\":\"forget\",\"target\":...} 放进最终 writes，否则不会生效。",
+  '- {"tool":"forget","target":"slug 或标题"}：确认要归档的记忆（只确认目标，不执行归档）',
+  "信息足够后输出最终结果，不要与工具调用混在同一个 JSON；确认要忘掉的条目必须把 {\"op\":\"forget\",\"target\":...} 放进最终 writes，否则不生效。",
 ].join("\n");
 
 // 真 tool-calling 版本（N5）：工具由请求的 tools 声明，模型可在一轮里并行调用多个；
@@ -2748,16 +2747,26 @@ const EXTRACT_TOOLS_NATIVE = [
   "先查索引确认是否已有条目覆盖同一事实，再决定 create/update；只有确实需要正文细节时才读。",
 ].join("\n");
 
+// G3 对齐 zcode.cjs `_di`（约 13795769）的首段角色句：抽取器不是助手而是「记忆抽取子代理」，
+// 缺这句时模型更倾向判空（v0.11 实测空写入率偏高）。原生带「~N messages」；窗口条数能拿到
+// 就填，拿不到（工具代理外的兜底构造）用不带数字的同义句。
+function extractRoleLine(messageCount) {
+  const n = Number(messageCount) || 0;
+  const subject = n > 0 ? `the most recent ~${n} messages above` : "the messages above";
+  return `You are now acting as the memory extraction subagent. Analyze ${subject} and use them to update your persistent memory systems.`;
+}
+
 // 一次构造、按实际路径选择（native tool-calling / legacy 多轮 / 单次 JSON）。
 // mode 必须由调用方按「真正要走的路径」传入：native 工具不可用而回退 legacy 时，
 // 不能继续用 EXTRACT_TOOLS_NATIVE（模型会以为可以并行调用真工具，却拿不到协议说明）。
-function buildExtractSystem(cfg, mode) {
+function buildExtractSystem(cfg, mode, messageCount) {
   const m = mode === "native" || mode === "legacy" || mode === "none"
     ? mode
     : cfg.autoExtractToolAgent
       ? (cfg.autoExtractNativeTools ? "native" : "legacy")
       : "none";
-  const parts = [EXTRACT_MEMORY_RULES, "", NATIVE_MEMORY_NOTES];
+  // 角色句在最前（原生顺序），规则/Notes/协议随后，JSON 契约仍在末尾。
+  const parts = [extractRoleLine(messageCount), "", EXTRACT_MEMORY_RULES, "", NATIVE_MEMORY_NOTES];
   if (m === "native") parts.push("", EXTRACT_TOOLS_NATIVE);
   else if (m === "legacy") parts.push("", EXTRACT_TOOLS_LEGACY);
   parts.push("", EXTRACT_JSON_RULES);
@@ -4227,9 +4236,9 @@ async function runExtraction(ctx, cfg, selection, items, info) {
   // v0.11：system 从 1.5KB 中文摘要变成复用 Memory 规则 + Notes，长度必须实测；
   // 再留 200 字符余量（tool 请求里的 schema 走 tools 字段，但保守起见一起算）。
   // 预算按「可能走的最长 system」算：开工具代理时 native 可能失败回退 legacy。
-  const sysNative = buildExtractSystem(cfg, "native");
-  const sysLegacy = buildExtractSystem(cfg, "legacy");
-  const sysNone = buildExtractSystem(cfg, "none");
+  const sysNative = buildExtractSystem(cfg, "native", items.length);
+  const sysLegacy = buildExtractSystem(cfg, "legacy", items.length);
+  const sysNone = buildExtractSystem(cfg, "none", items.length);
   const systemLen =
     Math.max(cfg.autoExtractToolAgent ? sysNative.length : 0, cfg.autoExtractToolAgent ? sysLegacy.length : 0, sysNone.length) +
     200;

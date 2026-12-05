@@ -106,6 +106,13 @@ for (const [label, overrides] of cases) {
   check(!/write to it directly with the Write tool/i.test(system), `${label}: leaked direct-write instructions`);
   check(!/do not run mkdir/i.test(system), `${label}: leaked mkdir instruction`);
   check(!/You have a persistent file-based memory/i.test(system), `${label}: leaked plugin memory header`);
+  // G3（v0.12）：原生 `_di` 的角色句在最前，带窗口条数——缺它时模型更容易判空。
+  check(
+    system.startsWith("You are now acting as the memory extraction subagent."),
+    `${label}: role sentence must lead the system prompt`,
+    system.slice(0, 120),
+  );
+  check(system.includes("~2 messages above"), `${label}: role sentence should carry the window size`, system.slice(0, 260));
   // 角色/探索边界：不能把原生「Read/Grep/Bash 工具」段带进来。
   check(!/Available tools: Read, Grep, Glob/i.test(system), `${label}: leaked native tool inventory`);
   if (label === "native-tools") check(Array.isArray(tools) && tools.length > 0, "native path should declare tools");
