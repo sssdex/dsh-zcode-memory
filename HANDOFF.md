@@ -1010,8 +1010,37 @@ sensitive-path  cc2824c-exit=1  （read/list 不再返回敏感段条目）
 发布前 P2：
 - **P2-1 字符型长回合仍会丢未抽取消息**（已修一部分）：`trimSessionLog` 的字符上限只放宽到 6×，600 条 2000 字符工具结果仍会在抽取前被丢。已把未抽取缓冲字符上限提到 12× prompt 预算，并把 transcript 的说明行改成「超缓冲会记 dropped」；`extract-window` 待补 2000 字符用例。
 - **P2-4 flow-map 转义双引号**（已修）：`{a: "x\", b: 2", c: 3}` 展开成非法 YAML。`splitFlowPairs` 现在在双引号内处理 `\` 转义；待补测试。
-- **P2-2 fallbackCwd 被精确目录遮住**（未修，见 HANDOFF-v0.12-resume.md §3）。
-- **P2-3 新项目 dirs 模式零授权、授权时机与文案不符**（未修，见交接文档 §3）。
+- **P2-2 fallbackCwd 被精确目录遮住**（已在 §26 修复）。
+- **P2-3 新项目 dirs 模式零授权、授权时机与文案不符**（已在 §26 修复）。
 
-backlog 状态仍未统一（每窗成功写死 `backlogCount:0`；失败分支清零 writes；`/memory status` 命令不显示 backlog）——交接文档 §3 有逐条改法。
-P3：fence 未清 itemStack、`- - -` 被当列表、plugin 索引 head 未计入预算、`findDirByHash` 多命中、单引号双写 flow 跳过、失败分支毒丸 seq 取第一窗。
+backlog 状态已统一（§26）；P3：fence 未清 itemStack、`- - -` 被当列表、plugin 索引 head 未计入预算、`findDirByHash` 多命中、单引号双写 flow 跳过、`promptChannel:"system"` 时日期进 system。
+
+## 26. 第十三轮：发布前 P2-2/P2-3 + backlog 状态统一（v0.12.0 正式发布，2026-12-05）
+
+发布提交 `f02e737`；tag/release `v0.12.0`（§25 的提交此前都只在本地，远端 main 原为 `16fb03b`）。
+
+#### 修复
+
+| 项 | 改动 |
+|---|---|
+| backlog 统一 | 新增 `backlogPatch(st, turn)`：每窗成功、最终 backlog、abort、失败、跳过（direct-write/interval/空窗）都按当前游标重算 `backlogCount`/`backlogThroughSeq`，不再硬编码 0 或留脏计数 |
+| 失败/abort 如实 | 失败分支改 `writes: runWrites / written: runWritten / lastWrites: runWriteInfo`（与 abort 一致）；触顶只写 `lastLimit: capped`，`lastSkipReason` 清空（不再借用） |
+| 毒丸区间 | 新增 `failThroughSeq`（失败窗末条）；多窗 job 后段失败不再指向已抽过的第一窗 |
+| 死代码 | 删 `runPasses`、`poisonCursor` |
+| `/memory status` | 显示「续抽触顶（原因）」与「还有 N 条积压待续抽」；目录行标注 fallback 只读 |
+| P2-2 fallback | `scopes()` 把 fallbackCwd 解析出的目录作为**只读次级 project scope 常驻**（与精确目录同路径时去重）；`collect()` 去重键加目录；plugin 目录行列出两个项目目录；写入仍只认 cwd |
+| P2-3 授权时机 | 模块级 `sandboxGrantHook`（`registerSandboxGrants` 内设置、卸载时清空）；`memory_save/update/delete` 成功后 `notifySandboxGrant()` 立即补授；native/plugin 沙箱提示改为「save 会立即授权；仍被拒就继续用 save」 |
+
+#### 测试与实测
+
+- `npm test` **二十套**全过；新增 `tests/backlog-state.mjs`（失败/abort 保留已写计数与剩余积压、毒丸指向失败窗、跳过清脏计数、两种 status 显示 backlog/lastLimit）。
+- 扩展 `ancestor-lookup`（fallback + save 后父记忆仍可见）、`sandbox-grants`（fresh 目录 save 后立即 grant、仍不授整根）、`extract-window`（触顶写 `lastLimit`、不写 `lastSkipReason`）。
+- 每套新断言对基线 `16fb03b` 自证 FAIL（`node tests/xxx.mjs "$TEMP/index-v0110.mjs"`）；HEAD 上也先复现 FAIL 再改。
+- 真实 headless 三次（隔离 memoriesRoot）：规则/索引分通道；`memory_save` 后 `sandbox grant` 立即出现，**同一回合内后续 Write 成功**（P2-3 端到端）；自动抽取 `extract native tools` → `writes: 2` → `extract applied` → `extract ok`，状态文件 `lastLimit:"", backlogCount:0`、`lastWrites` 正常。
+- 文档：README（fallback 语义、save 后立即授权、二十套测试）、RELEASE-NOTES（续抽上限更正为 12 窗/300s）同步。
+
+#### 发布
+
+- `git push origin main` 直连成功（未走 API 中转）；`git tag v0.12.0 f02e737… && git push origin v0.12.0`；`gh release create v0.12.0 --notes-file RELEASE-NOTES-v0.12.0.md`。
+- 远端 main = `f02e73769ace5c18bd8aeff410306bd151d8e8de`，release：https://github.com/sssdex/dsh-zcode-memory/releases/tag/v0.12.0
+- 发布后需重启 DSH 桌面（↻）加载新代码。
