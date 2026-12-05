@@ -53,12 +53,20 @@ const DEFAULTS = {
   injectDate: false,
   injectProject: true,
   indexBudgetChars: 25000,
-  // ZCode 的 MEMORY.md 索引上限：超过 200 行只加载前 200 行，并警告把细节移到独立文件。
+  // ZCode 的 MEMORY.md 索引上限（条目数）。默认 indexTruncateOrder=newest：超限时按各记忆
+  // 文件 mtime 保留最新，不再「只加载前 200 行」（那会让最新条目永远掉出注入）。
   indexMaxLines: 200,
+  // 索引超限时保留哪一段：newest = 按记忆文件 mtime 从新到旧保留（默认；索引是追加写的，
+  // 「保留前 N 行」会让最新存的记忆永远掉出注入）；native = 保留前 N 行（zcode.cjs 的行为，
+  // 与原生逐字符对齐，但会丢掉最新追加的条目）。
+  indexTruncateOrder: "newest",
   recallTopK: 3,
-  recallBodyChars: 4000,
-  recallTotalChars: 10000,
-  minScore: 3,
+  recallBodyChars: 2500,
+  recallTotalChars: 6000,
+  // 召回门槛：默认按**相对匹配率**判定（字段分 / 命中 token 的理论上限），不再用绝对分。
+  // minScore 保留为可选的绝对分下限（0 = 不启用），给需要硬过滤的场景用。
+  minMatchRatio: 0.5,
+  minScore: 0,
   // 当前 cwd 找不到项目记忆时，退回这个路径再找一次（DSH 主 workspace 与 ZCode 项目不同名时用）。
   // 解析只按精确哈希；找到后作为**只读次级 project scope** 常驻注入（本会话建出自己的
   // 项目目录后也不消失），写入永远只认 cwd。
@@ -80,15 +88,17 @@ const DEFAULTS = {
   // 真 tool-calling 抽取里，工具结果回灌的累计预算（所有轮次共享）。
   // autoExtractMaxChars 管清单+对话；工具结果另算，否则 5 轮 × 6 次 read × 2500 字符
   // 会把请求撑到 60k（实测）。
-  autoExtractToolChars: 12000,
+  autoExtractToolChars: 6000,
   autoExtractMinUserWords: 3,
   autoExtractTimeoutMs: 60000,
   // 抽取不必用主模型：填了 provider+model 就用这条便宜路由；留空则沿用会话当前模型。
   autoExtractProvider: "",
   autoExtractModel: "",
   // 0 = 每个合格回合都抽（对齐 ZCode）；>0 则两次抽取之间至少间隔这么多毫秒，
-  // 间隔期内的消息留到下一次一起抽，避免长会话里每轮都烧 token。
-  autoExtractMinIntervalMs: 0,
+  // 间隔期内的消息留到下一次一起抽（游标不动，不丢消息）。
+  // 默认 5 分钟：原生是每回合都抽，但后台抽取在长会话里是笔持续支出；把「可存事实」
+  // 攒到一个间隔里一次抽，token 明显下降。设 0 可回到原生行为。
+  autoExtractMinIntervalMs: 300000,
   // 索引是否保留 `[标题](slug.md)` 链接。原生保留链接；插件早期默认去掉省约 23% 索引
   // token。promptStyle=native 时默认保留（逐字符对齐），仍可用本项显式关掉。
   keepIndexLinks: true,
@@ -168,12 +178,25 @@ const SYNONYMS = {
   手机: ["安卓", "android", "adb", "usb"],
   安卓: ["android", "adb", "usb"],
   断: ["掉线", "超时", "timeout", "disconnect"],
-  掉线: ["断", "超时", "timeout", "fastboot"],
-  卡: ["卡顿", "慢", "lag", "性能"],
-  卡顿: ["卡", "慢", "lag"],
+  // 双字键：单字键在「判断/断网」这类复合词里会误扩，双字键只在该词真的出现时扩展。
+  断网: ["掉线", "超时", "timeout", "disconnect"],
+  // 单字键只在独立成词时扩展，所以「变慢/很卡/太慢」这些口语里单字被夹在汉字中间
+  // 时扩不出来 —— 用双字键把它们补回来（v0.12 靠 includes 全命中，别在这里退化）。
+  变慢: ["卡顿", "慢", "lag", "slow"],
+  很慢: ["卡顿", "lag", "slow"],
+  太慢: ["卡顿", "lag", "slow"],
+  有点慢: ["卡顿", "lag"],
+  很卡: ["卡顿", "lag"],
+  太卡: ["卡顿", "lag"],
+  有点卡: ["卡顿", "lag"],
+  // 单字作为**扩展值**也会被子串匹配放大（「断」会命中「判断/诊断」）——不放单字值。
+  掉线: ["超时", "timeout", "fastboot"],
+  // 「卡」只作单字键（独立成词时扩展），不放单字扩展值：会命中「卡片/卡贴」。
+  卡: ["卡顿", "lag", "性能"],
+  卡顿: ["lag"],
   网络: ["代理", "proxy", "连不上"],
   代理: ["proxy", "网络", "2080"],
-  慢: ["卡", "卡顿", "lag"],
+  慢: ["卡顿", "lag"],
   报错: ["错误", "error", "失败"],
   失败: ["报错", "error", "fail"],
   中文: ["chinese", "语言", "language"],
@@ -192,7 +215,7 @@ const SYNONYMS = {
   乱码: ["方块", "编码", "ascii"],
   托管: ["github", "git", "托管站"],
   代码托管: ["github", "git"],
-  滚动: ["卡顿", "卡", "lag", "掉帧"],
+  滚动: ["卡顿", "lag", "掉帧"],
   squares: ["方块", "乱码", "ascii", "方框"],
   laptop: ["笔记本", "笔电", "电脑"],
 };
@@ -213,20 +236,26 @@ function normCfg(config) {
   c.injectGlobal = toBool(c.injectGlobal, false);
   c.injectDate = toBool(c.injectDate, false);
   c.injectProject = toBool(c.injectProject, true);
-  // 只有显式数字 0 表示「不限制」；null / "" / 非数字回退默认，
+  // 只有显式 0 / "0" 表示「不限制」；null / "" / 非数字回退默认，
   // 避免 YAML 写 `indexBudgetChars:` 空值把整份索引灌进 system prompt。
-  c.indexBudgetChars =
-    c.indexBudgetChars === 0
-      ? 0
-      : Number.isFinite(Number(c.indexBudgetChars)) && Number(c.indexBudgetChars) > 0
-        ? Math.floor(Number(c.indexBudgetChars))
-        : DEFAULTS.indexBudgetChars;
+  const zeroish = (v) => v === 0 || v === "0";
+  c.indexBudgetChars = zeroish(c.indexBudgetChars)
+    ? 0
+    : Number.isFinite(Number(c.indexBudgetChars)) && Number(c.indexBudgetChars) > 0
+      ? Math.floor(Number(c.indexBudgetChars))
+      : DEFAULTS.indexBudgetChars;
   c.recallTopK = toPosInt(c.recallTopK, DEFAULTS.recallTopK);
-  // 0 = 不按行数截断（与 indexBudgetChars 的 0 语义一致）；null/非数字回退默认。
-  c.indexMaxLines = Number(c.indexMaxLines) === 0 ? 0 : toPosInt(c.indexMaxLines, DEFAULTS.indexMaxLines);
+  // 0 = 不按行数截断（与 indexBudgetChars 的 0 语义一致）；""/非数字回退默认
+  // （`indexMaxLines:` 空值曾经等价于「不限」，会把整份索引灌进 prompt）。
+  c.indexMaxLines = zeroish(c.indexMaxLines) ? 0 : toPosInt(c.indexMaxLines, DEFAULTS.indexMaxLines);
+  c.indexTruncateOrder = String(c.indexTruncateOrder || "").trim().toLowerCase() === "native" ? "native" : "newest";
   c.recallBodyChars = toPosInt(c.recallBodyChars, DEFAULTS.recallBodyChars);
   c.recallTotalChars = toPosInt(c.recallTotalChars, DEFAULTS.recallTotalChars);
   c.minScore = Number.isFinite(Number(c.minScore)) ? Number(c.minScore) : DEFAULTS.minScore;
+  // 相对匹配率：0 关闭（只看绝对分），>1 允许（多字段命中时 ratio 会超过 1）。
+  c.minMatchRatio = Number.isFinite(Number(c.minMatchRatio))
+    ? Math.min(3, Math.max(0, Number(c.minMatchRatio)))
+    : DEFAULTS.minMatchRatio;
   if (typeof c.fallbackCwd !== "string") c.fallbackCwd = DEFAULTS.fallbackCwd;
   c.writeEnabled = toBool(c.writeEnabled, true);
   c.autoRemember = toBool(c.autoRemember, false);
@@ -287,6 +316,10 @@ function promptMemoBaseParts(cfg, context) {
     cfg.keepIndexLinks ? "l1" : "l0",
     cfg.indexBudgetChars,
     cfg.indexMaxLines,
+    // 截断策略会改变注入文本（newest 时依赖各记忆文件 mtime，但索引段 key 只 stat
+    // MEMORY.md，不 stat 被链接文件）。缓存 TTL 只有 200ms，所以直写某个记忆文件后
+    // 最坏情况是沿用 200ms 内的旧选行；追加写 MEMORY.md 会立刻刷新 key。
+    cfg.indexTruncateOrder,
     cfg.fallbackCwd,
     cfg.workspaceIdentity,
     cfg.ancestorLookup === false ? "al0" : "al1",
@@ -587,44 +620,234 @@ function previewOmittedLineNative(line) {
   return `${cut.length > NATIVE_INDEX_PREVIEW_CHARS / 2 ? cut : head.trimEnd()}…`;
 }
 
+// 索引行里的链接目标（`- [Title](slug.md)`）。拿不到目标的（标题/空行/外部链接）
+// 返回 null：这类结构行在超限裁剪时一律保留。
+const INDEX_LINK_TARGET = /^\s*(?:[-*+]|\d+[.)])\s+\[[^\]]*\]\(\s*<?([^)>]+?)>?\s*(?:"[^"]*"|'[^']*')?\s*\)/;
+
+// 链接目标的候选绝对路径：处理 `#fragment`/`?query`、URL 编码、`<angle>`、以及文件名里
+// 带括号的 `[x](a(b).md)`（惰性捕获会停在第一个 `)`，依次尝试更长的捕获）。
+// 外部链接（http:/mailto:/锚点）返回空 → 按结构行处理。
+function indexLinkCandidates(line, dir) {
+  const s = String(line || "");
+  const m = INDEX_LINK_TARGET.exec(s);
+  if (!m) return [];
+  const out = [];
+  const push = (raw) => {
+    const rel = String(raw || "").trim().replace(/^</, "").replace(/>$/, "");
+    if (!rel) return;
+    // 先原文，再去 fragment/query（文件名本身真有 # 时原文优先）。
+    for (const cand of [rel, rel.replace(/[#?].*$/, "")]) {
+      let dec = cand;
+      if (!dec) continue;
+      try {
+        dec = decodeURIComponent(cand);
+      } catch {
+        /* 非法转义保持原样 */
+      }
+      if (!dec || dec.startsWith("#")) continue;
+      if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(dec)) continue;
+      const abs = isAbsolute(dec) ? dec : join(dir, dec);
+      if (!out.includes(abs)) out.push(abs);
+    }
+  };
+  push(m[1]);
+  const open = s.indexOf("](", m.index);
+  if (open >= 0) {
+    for (let i = open + 2; i < s.length; i++) if (s[i] === ")" && i > open + 2) push(s.slice(open + 2, i));
+  }
+  return out;
+}
+
+// 解析到「能 stat 到的那个候选」；都 stat 不到就返回第一个（悬空 → 调用方按最旧处理）。
+function indexLinkPath(line, dir) {
+  const cands = indexLinkCandidates(line, dir);
+  if (!cands.length) return null;
+  if (cands.length === 1) return cands[0]; // 常见情况不额外 stat
+  for (const p of cands) {
+    try {
+      if (statSync(p, { throwIfNoEntry: false })) return p;
+    } catch {
+      /* 试下一个 */
+    }
+  }
+  return cands[0];
+}
+
+// 超限时选保留行：结构行全留，链接行按对应文件 mtime 从新到旧填满配额，
+// 保留集合再按原行号升序应用 → 输出顺序不变（diff 友好，不重排手写顺序）。
+// maxLines 只限制**链接行**（结构行不占配额）；maxLines=0 表示不限行数、只按 mtime 排序
+// （只超字符预算时用，让字符裁剪也能先丢最旧的）。返回 null 表示「无需选行」。
+function pickNewestIndexLines(lines, maxLines, dir) {
+  const unlimited = !(maxLines > 0);
+  const fixed = [];
+  const cands = [];
+  for (let i = 0; i < lines.length; i++) {
+    const p = indexLinkPath(lines[i], dir);
+    if (!p) {
+      fixed.push(i);
+      continue;
+    }
+    let mtime = -Infinity;
+    try {
+      const st = statSync(p, { throwIfNoEntry: false });
+      if (st) mtime = st.mtimeMs;
+    } catch {
+      /* 悬空/不可读：按最旧 */
+    }
+    cands.push({ i, mtime });
+  }
+  // 链接行没超配额就不必选行（结构行不占配额，可能就是「行数超了但条目没超」）。
+  if (!unlimited && cands.length <= maxLines) return null;
+  // 同 mtime 时行号大的优先：索引是追加写的，后出现的条目更新。
+  cands.sort((a, b) => b.mtime - a.mtime || b.i - a.i);
+  // 只有**链接行**计入 maxLines：标题/空行/说明行是想让人读的结构，不该把记忆条目挤出
+  // 配额（松散列表格式「每条后一个空行」是常见写法，按总行数算会把条目砍到个位数）。
+  const kept = new Set(fixed);
+  const room = unlimited ? cands.length : maxLines;
+  for (let k = 0; k < cands.length && k < room; k++) kept.add(cands[k].i);
+  return { kept, byAge: cands };
+}
+
+// 按字符预算裁索引（newest 模式，plugin 风格用）：按 mtime 从最旧丢整条，保留行顺序不变。
+// 返回 null = 丢不动了（没有可裁的链接行 / 单行本身超预算），调用方退回 clipLinesSmart。
+function clipOldestLinesToBudget(text, budget, dir) {
+  const lines = String(text || "").split("\n");
+  const picked = pickNewestIndexLines(lines, 0, dir);
+  if (!picked) return null;
+  let kept = [...picked.kept].sort((a, b) => a - b);
+  const keptSet = new Set(kept);
+  let u = kept.map((i) => lines[i]).join("\n");
+  const victims = picked.byAge.filter((c) => keptSet.has(c.i));
+  while (u.length > budget && kept.length > 1 && victims.length) {
+    keptSet.delete(victims.pop().i);
+    kept = kept.filter((i) => keptSet.has(i));
+    u = kept.map((i) => lines[i]).join("\n");
+  }
+  return u.length <= budget && u !== text ? u : null;
+}
+
 // zcode.cjs formatMemoryIndexContent（裁剪 + WARNING）。空索引返回空串（原生不注入空块）。
-function formatMemoryIndexBody(text) {
+// 参数默认值就是原生值（200 行 / 25,000 字符），所以不配置时输出与原生逐字符一致。
+// order="newest" 且给了 dir 时按记忆文件 mtime 选保留哪 maxLines 行——索引是追加写的，
+// 原生「保留前 N 行」会让最新存的条目永远掉出注入。
+function formatMemoryIndexBody(
+  text,
+  {
+    dir = "",
+    order = "native",
+    maxLines = NATIVE_INDEX_MAX_LINES,
+    maxChars = NATIVE_INDEX_MAX_CHARS,
+    // keepIndexLinks=false 时预览行也要去掉链接语法（基线预览是裸标题）。
+    stripLinks = false,
+  } = {},
+) {
   const t = String(text || "").trim();
   if (!t) return "";
   const lines = t.split("\n");
   const totalLines = lines.length;
   const totalChars = t.length;
-  const overLines = totalLines > NATIVE_INDEX_MAX_LINES;
-  const overChars = totalChars > NATIVE_INDEX_MAX_CHARS;
+  const lineLimit = Number(maxLines) > 0 ? Math.floor(Number(maxLines)) : 0;
+  const charLimit = Number(maxChars) > 0 ? Math.floor(Number(maxChars)) : 0;
+  // newest 模式的「行数」按条目（链接行）算：标题/空行不占配额。native 顺序保持原生
+  // 的总行数口径（逐字符对齐）。
+  const linkLines =
+    order === "newest" && dir ? lines.reduce((n, l) => n + (INDEX_LINK_TARGET.test(l) ? 1 : 0), 0) : totalLines;
+  const overLines = lineLimit > 0 && linkLines > lineLimit;
+  const overChars = charLimit > 0 && totalChars > charLimit;
   if (!overLines && !overChars) return t;
-  let u = overLines ? lines.slice(0, NATIVE_INDEX_MAX_LINES).join("\n") : t;
-  if (u.length > NATIVE_INDEX_MAX_CHARS) {
-    const k = u.lastIndexOf("\n", NATIVE_INDEX_MAX_CHARS);
-    u = u.slice(0, k > 0 ? k : NATIVE_INDEX_MAX_CHARS);
+  // 只超字符预算时也要走 mtime 选行（maxLines=0 = 不限行数）：否则字符裁剪会按
+  // 前缀硬切，最新条目在 char-only 路径上照样消失。
+  const picked =
+    order === "newest" && dir && (overLines || overChars)
+      ? pickNewestIndexLines(lines, overLines ? lineLimit : 0, dir)
+      : null;
+  let kept = picked
+    ? [...picked.kept].sort((a, b) => a - b)
+    : Array.from({ length: lineLimit > 0 ? Math.min(lineLimit, totalLines) : totalLines }, (_, i) => i);
+  const keptSet = new Set(kept);
+  let u = kept.map((i) => lines[i]).join("\n");
+  let midLineCut = false;
+  if (charLimit > 0 && u.length > charLimit) {
+    if (picked) {
+      // 字符超限：先按 mtime 从最旧丢**整条**（byAge 降序 → 从尾部 pop），至少留 1 行。
+      const victims = picked.byAge.filter((c) => keptSet.has(c.i));
+      while (u.length > charLimit && kept.length > 1 && victims.length) {
+        keptSet.delete(victims.pop().i);
+        kept = kept.filter((i) => keptSet.has(i));
+        u = kept.map((i) => lines[i]).join("\n");
+      }
+    }
+    if (u.length > charLimit) {
+      // 剩下的都是结构行 / 单行本身超预算：与原生一样按字符数在行边界硬切。
+      const k = u.lastIndexOf("\n", charLimit);
+      u = u.slice(0, k > 0 ? k : charLimit);
+      midLineCut = k <= 0;
+    }
   }
+  // 什么都裁不掉（索引全是手写的标题/空行/非链接行）→ 整段保留。
+  // 硬裁只会撕掉用户内容，而打一条「裁掉 0 行」的 WARNING 是假信息。
+  if (u === t) return t;
+  // kept 与实际注入对齐：字符硬切后可能少几行、也可能只剩一行的一部分。
+  if (u !== kept.map((i) => lines[i]).join("\n")) {
+    kept = midLineCut ? kept.slice(0, 1) : kept.slice(0, u.length ? u.split("\n").length : 0);
+  }
+  const finalSet = new Set(kept);
+  const previewOf = (raw) => {
+    const line = String(raw || "").trim();
+    return previewOmittedLineNative(stripLinks ? stripMdLinks(line) : line);
+  };
+  let keptLines;
+  let firstDropped = 0;
+  let preview = "";
+  if (picked && !midLineCut) {
+    keptLines = kept.length;
+    for (let i = 0; i < totalLines; i++) {
+      if (!finalSet.has(i)) {
+        firstDropped = i + 1;
+        break;
+      }
+    }
+    preview = previewOf(lines[firstDropped - 1]);
+  } else if (picked) {
+    // 单行本身超过字符预算：沿用原生「line 1 被字符截断」的说法（此时只剩一行）。
+    keptLines = 0;
+  } else {
+    // 与基线同式：u 是完整行前缀时才能报「从第 K 行起被裁掉」，否则是首行字符截断。
+    keptLines = t.startsWith(u) && t[u.length] === "\n" ? u.split("\n").length : 0;
+    firstDropped = keptLines + 1;
+    preview = previewOf(t.slice(u.length + 1).split("\n", 1)[0]);
+  }
+  let keptLinks = 0;
+  if (order === "newest" && dir) for (const i of kept) if (INDEX_LINK_TARGET.test(lines[i])) keptLinks++;
+  const unitTotal = order === "newest" && dir ? linkLines : totalLines;
+  const unitKept = order === "newest" && dir ? keptLinks : keptLines;
   const why =
     overChars && !overLines
-      ? `${formatBytesNative(totalChars)} (limit: ${formatBytesNative(NATIVE_INDEX_MAX_CHARS)}) — index entries are too long`
+      ? `${formatBytesNative(totalChars)} (limit: ${formatBytesNative(charLimit)}) — index entries are too long`
       : overLines && !overChars
-        ? `${totalLines} lines (limit: ${NATIVE_INDEX_MAX_LINES})`
-        : `${totalLines} lines and ${formatBytesNative(totalChars)}`;
-  const keptLines = t[u.length] === "\n" ? u.split("\n").length : 0;
-  const nextLine = t.slice(u.length + 1).split("\n", 1)[0].trim();
-  const preview = previewOmittedLineNative(nextLine);
+        ? `${unitTotal} lines (limit: ${lineLimit})`
+        : `${unitTotal} lines and ${formatBytesNative(totalChars)}`;
   const cut =
     keptLines === 0
       ? `everything after the first ${u.length} characters of line 1 was cut off`
-      : `${totalLines - keptLines} of ${totalLines} lines were cut off, starting at line ${keptLines + 1}` +
+      : `${unitTotal - unitKept} of ${unitTotal} lines were cut off, starting at line ${firstDropped}` +
         (preview ? ` ("${preview}")` : "");
   return `${u}\n\n> WARNING: MEMORY.md is ${why}. Only part of it was loaded: ${cut}. Keep index entries to one line under ~200 chars; move detail into topic files.`;
 }
 
 // 完整原生索引：去 frontmatter、去顶层注释、（可选）去链接，再裁剪。
-function formatMemoryIndexNative(content, { keepLinks = true } = {}) {
+// newest 模式要按文件名 stat，去链接会把目标一起删掉 → 那种组合先裁剪再去链接。
+function formatMemoryIndexNative(
+  content,
+  { keepLinks = true, dir = "", order = "native", maxLines, maxChars } = {},
+) {
   let t = String(content || "").replace(/^---\s*\n[\s\S]*?---\s*\n?/u, "");
   t = stripTopLevelHtmlComments(t);
+  if (!keepLinks && order === "newest" && dir) {
+    return stripMdLinks(formatMemoryIndexBody(t, { dir, order, maxLines, maxChars, stripLinks: true }));
+  }
   if (!keepLinks) t = stripMdLinks(t);
-  return formatMemoryIndexBody(t);
+  return formatMemoryIndexBody(t, { dir, order, maxLines, maxChars, stripLinks: !keepLinks });
 }
 
 // 按行截断：保留首尾，中间标注省略，避免把一条切成半行。
@@ -865,83 +1088,149 @@ function collect(root, cwd, cfg, scopeFilter) {
   return out;
 }
 
+// 单字同义词键（断/卡/慢）只在「这个字独立出现」时扩展：
+// 「判断一下」里的「断」、「卡顿」里的「卡」都不该扩出 timeout/掉线（实测假阳性）。
+// 独立 = 前后都不是汉字（标点/空格/串首尾都算）。
+function standaloneCharHit(q, ch) {
+  return new RegExp(`(?:^|[^\\u4e00-\\u9fff])${ch}(?:[^\\u4e00-\\u9fff]|$)`).test(String(q));
+}
+
 // 英文按词、中文用 Intl.Segmenter 分词 + 2-gram 兜底；同义词做低权重扩展。
-// 返回 [{ t, w }]，w 为权重（原词 1，2-gram 0.45，同义词 0.6）。
+// 返回 [{ t, w, o }]，w 为权重（原词 1，2-gram 0.45，同义词 0.4），o=1 表示原词。
+// 截断时原词优先：宁可丢扩展词，也不丢用户真正输入的词（旧版按插入序截 256，
+// 长查询里扩展词会把原词挤出预算）。
+const TOKEN_CAP = 512;
 function tokenize(q) {
-  const out = new Map();
-  const add = (t, w) => {
+  const orig = new Map();
+  const syn = new Map();
+  const add = (map, t, w) => {
     if (!t) return;
     const k = String(t).toLowerCase().trim();
     if (!k) return;
-    out.set(k, Math.max(out.get(k) || 0, w));
+    map.set(k, Math.max(map.get(k) || 0, w));
   };
   const lower = String(q || "").toLowerCase();
-  for (const w of lower.match(/[a-z0-9_./:#@-]{2,}/g) || []) if (!STOP.has(w)) add(w, 1);
+  for (const w of lower.match(/[a-z0-9_./:#@-]{2,}/g) || []) if (!STOP.has(w)) add(orig, w, 1);
   const cjkRuns = String(q).match(/[\u4e00-\u9fff]+/g) || [];
   for (const run of cjkRuns) {
     if (SEG) {
       for (const { segment, isWordLike } of SEG.segment(run)) {
-        if (isWordLike && segment.length >= 2) add(segment, 1);
+        if (isWordLike && segment.length >= 2) add(orig, segment, 1);
       }
     } else {
-      add(run, 1);
+      add(orig, run, 1);
     }
     // 2-gram 兜底：Segmenter 切不出的专有名词 / 新词。
-    for (let i = 0; i + 2 <= run.length; i++) add(run.slice(i, i + 2), 0.45);
+    for (let i = 0; i + 2 <= run.length; i++) add(orig, run.slice(i, i + 2), 0.45);
   }
-  // 同义词扩展：用包含匹配（单字键如「卡」「断」也要能扩），
-  // 代价是「判断」会因含「断」扩出 timeout——属已知噪声，靠输出 score 让模型判断。
   for (const [base, syns] of Object.entries(SYNONYMS)) {
-    if (String(q).includes(base)) for (const s of syns) add(s, 0.6);
+    const hit = base.length === 1 ? standaloneCharHit(q, base) : String(q).includes(base);
+    // 扩展词权重 0.4：够用来召回语义变体，但几个扩展词叠起来也不能压过原词本身
+    // （实测 0.6 会让「掉线+timeout+fastboot」把「断网」精确标题挤出 top-3）。
+    if (hit) for (const s of syns) add(syn, s, 0.4);
   }
-  return [...out.entries()].slice(0, 256).map(([t, w]) => ({ t, w }));
+  const out = [...orig.entries()].map(([t, w]) => ({ t, w, o: 1 }));
+  const rest = [...syn.entries()].filter(([t]) => !orig.has(t)).sort((a, b) => b[1] - a[1]);
+  for (const [t, w] of rest) {
+    if (out.length >= TOKEN_CAP) break;
+    out.push({ t, w, o: 0 });
+  }
+  return out.slice(0, TOKEN_CAP);
 }
 
-function scoreOf(rec, tokens) {
-  const title = (rec.title || "").toLowerCase();
-  const n = rec.name.toLowerCase();
-  const d = rec.description.toLowerCase();
-  const b = rec.body.toLowerCase();
-  let s = 0;
-  let hits = 0;
-  for (const { t, w } of tokens) {
-    if (!t) continue;
-    let hit = false;
-    if (title.includes(t)) {
-      s += 4 * w;
-      hit = true;
-    }
-    if (n.includes(t)) {
-      s += 5 * w;
-      hit = true;
-    }
-    if (d.includes(t)) {
-      s += 3 * w;
-      hit = true;
-    }
-    const c = b.split(t).length - 1;
-    if (c) {
-      // 命中一次给 3 分（单词查询也能过阈值），额外出现每次 +1，封顶 +5。
-      s += (3 + Math.min(c - 1, 2)) * w;
-      hit = true;
-    }
-    if (hit) hits++;
+// 关键词出现次数（不用 split，避免为长正文每个 token 分配数组）。
+function countOcc(hay, needle) {
+  let c = 0;
+  let i = 0;
+  while ((i = hay.indexOf(needle, i)) !== -1) {
+    c++;
+    i += needle.length;
   }
-  return { s, hits };
+  return c;
 }
 
-function pick(query, items, topK, minScore) {
+// 打分（v0.13）：
+//   - 门槛用**相对匹配率** ratio = 字段分 / (5 × 命中 token 的权重和)。字段权重或分词
+//     权重再怎么调，ratio 的含义都不变——绝对分阈值（旧 minScore=3）本质上无法维护：
+//     「2 字词只命中标题」= 4×0.45 = 1.8 < 3 直接必漏，英文命中正文 = 3.00 刚好卡线。
+//   - 排序分额外乘 IDF（唯一词最多 2×）、body 长度归一、温和时效加成，只影响名次。
+function pick(query, items, topK, opts = {}) {
+  const minScore = Number(opts.minScore) || 0;
+  const minRatio = Number.isFinite(Number(opts.minRatio)) ? Number(opts.minRatio) : 0.5;
   const tokens = tokenize(query);
   if (!tokens.length) return [];
-  // 长查询才要求至少两个 token 命中；短查询（如 screencap/path）单词命中即可。
-  // 更严的 2-token 门槛实测会误杀「电脑变卡」这类口语，假阳性改由输出 score 让模型判断。
-  const needHits = tokens.length >= 6 ? 2 : 1;
-  return items
-    .map((it) => {
-      const { s, hits } = scoreOf(it, tokens);
-      return { it, s, hits };
+  const N = items.length;
+  const docs = items.map((it) => ({
+    it,
+    t: (it.title || "").toLowerCase(),
+    n: String(it.name || "").toLowerCase(),
+    d: String(it.description || "").toLowerCase(),
+    b: String(it.body || "").toLowerCase(),
+    len: String(it.body || "").length,
+  }));
+  const avgLen = Math.max(200, docs.reduce((a, d) => a + d.len, 0) / Math.max(1, docs.length));
+  // df：含该 token 的记忆条数。collect() 已经把整个候选集读进内存，顺手就能算。
+  const df = new Map();
+  for (const { t } of tokens) {
+    let c = 0;
+    for (const d of docs) if (d.t.includes(t) || d.n.includes(t) || d.d.includes(t) || d.b.includes(t)) c++;
+    df.set(t, c);
+  }
+  const idfOf = (t) => {
+    const c = df.get(t) || 0;
+    if (c <= 0) return 1;
+    // 唯一词最多 2×（不压过字段权重差 4 vs 5，但足以压过「同一词刷 8 次」的加成）。
+    return Math.min(2, 1 + Math.log(N / c) / Math.log(Math.max(N, 2)));
+  };
+  const now = Date.now();
+  // 长查询才要求至少两个 token 命中；短查询单词命中即可（更严的门槛实测会误杀口语）。
+  // 只数**原词**：同义词扩展会把 token 数推过 6，若一起数，「断网」这种两字查询会被
+  // 抬到 2-hit 门槛，而真正含「断网」的记忆只命中 1 个原词 → 被一刀切掉。
+  const needHits = tokens.filter((x) => x.o).length >= 6 ? 2 : 1;
+  return docs
+    .map((d) => {
+      let s = 0; // 排序分
+      let fieldScore = 0; // 门槛分：只含字段权重
+      let base = 0; // 命中 token 的理论上限（都按 name 权重算）
+      let hits = 0;
+      let origHit = false;
+      for (const { t, w, o } of tokens) {
+        const bodyCount = countOcc(d.b, t);
+        const titleHit = d.t.includes(t);
+        const nameHit = d.n.includes(t);
+        const descHit = d.d.includes(t);
+        if (!titleHit && !nameHit && !descHit && !bodyCount) continue;
+        hits++;
+        const idf = idfOf(t);
+        let field = 0;
+        if (titleHit) field += 4 * w;
+        if (nameHit) field += 5 * w;
+        if (descHit) field += 3 * w;
+        // 正文命中固定 3 分，**不给重复次数加分**：刷 8 次的噪声条目正是要压掉的目标。
+        // 只有「仅正文命中」才按长度归一（长正文里的同一个词信息量更低）；标题/描述
+        // 已经点明主题时，正文多长都不该影响它的地位。
+        let scored = field;
+        if (bodyCount) {
+          const lenFactor = Math.min(1.2, Math.max(0.7, Math.sqrt(avgLen / Math.max(1, d.len))));
+          scored += 3 * w * (field > 0 ? 1 : lenFactor);
+          field += 3 * w;
+        }
+        s += scored * idf;
+        fieldScore += field;
+        base += 5 * w;
+        if (o) origHit = true;
+      }
+      if (!hits) return { it: d.it, s: 0, hits: 0, ratio: 0 };
+      // 只靠同义词扩展命中的条目（用户没写这个词）在**排序**上打折：
+      // 扩展词只该补召回，不该把真正含该词的记忆挤下去（实测「断网」的精确标题会被
+      // 「掉线/timeout/fastboot」的扩展命中挤到第 4）。门槛分不打折，召回数量不变。
+      if (!origHit) s *= 0.6;
+      // 时效：半年内最多 +15%，两年以上接近 1。只在同分附近起决定作用，不做硬过期。
+      const ageDays = Math.max(0, (now - (Number(d.it.mtimeMs) || now)) / 86400000);
+      s *= 1 + 0.15 * Math.exp(-ageDays / 180);
+      return { it: d.it, s, hits, ratio: base > 0 ? fieldScore / base : 0 };
     })
-    .filter((x) => x.s >= minScore && x.hits >= needHits)
+    .filter((x) => x.hits >= needHits && x.ratio >= minRatio && (minScore <= 0 || x.s >= minScore))
     .sort((a, b) => b.s - a.s || String(b.it.updated).localeCompare(String(a.it.updated)))
     .slice(0, topK)
     .map((x) => ({ it: x.it, tokens, score: x.s }));
@@ -967,6 +1256,22 @@ function clipBody(s, n, tokens) {
     if (hits > best) {
       best = hits;
       start = c;
+    }
+  }
+  // 命中在开头（start=0）而正文超预算：单窗只能给前缀，而结论常写在结尾 → 改成
+  // 头 + 尾两段（总长仍受 n 约束，中段标注省略）。命中在别处时单窗已经包含命中词，
+  // 保持原行为（避免把命中本身切掉）。
+  if (start === 0 && s.length > n) {
+    const half = Math.max(40, Math.floor((n - 24) / 2));
+    let head = s.slice(0, half);
+    const hnl = head.lastIndexOf("\n");
+    if (hnl >= half / 2) head = head.slice(0, hnl);
+    let tailStart = s.length - half;
+    const tnl = s.indexOf("\n", tailStart);
+    if (tnl >= 0 && tnl - tailStart <= half / 2) tailStart = tnl + 1;
+    if (tailStart > head.length) {
+      const omitted = tailStart - head.length;
+      return { body: `${head}\n…（略去中段 ${omitted} 字符）…\n${s.slice(tailStart)}`, truncated: true };
     }
   }
   const prefix = start > 0 ? "…（前略）\n" : "";
@@ -1066,6 +1371,26 @@ function slugify(s) {
 function yamlScalar(v) {
   const s = String(v ?? "").replace(/[\u0000-\u001f]+/g, " ").trim();
   return JSON.stringify(s);
+}
+
+// 一条记忆正文的上限。抽取路径一直在 6000 字符处截断，但工具直写（memory_save/update）
+// 原先没有上限：一条巨型正文会把索引行/上下文撑坏，也让 recall 的窗口失去意义。
+const MEMORY_BODY_MAX_CHARS = 6000;
+// replace 精修时给模型看的旧正文窗口（比新正文上限宽：要能看见整段旧事实再决定是否替换）。
+const REPLACE_BODY_MAX_CHARS = 12000;
+
+// 超长正文按前缀截断（不静默丢尾部：调用方要把 truncated 提示给模型）。
+// 6000 是 UTF-16 单元数；截断点若落在代理对中间，回退一个单元避免写出孤立代理。
+function capMemoryBody(body) {
+  const s = String(body ?? "");
+  if (s.length <= MEMORY_BODY_MAX_CHARS) return { body: s, truncated: false };
+  return { body: dropTrailingHighSurrogate(s.slice(0, MEMORY_BODY_MAX_CHARS)), truncated: true };
+}
+
+function bodyCapNote(truncated) {
+  return truncated
+    ? `（正文超过 ${MEMORY_BODY_MAX_CHARS} 字符，已截断保留前 ${MEMORY_BODY_MAX_CHARS} 字符；细节请拆到独立记忆）`
+    : "";
 }
 
 function renderMemory({ name, description, type, body, sessionId }) {
@@ -2046,7 +2371,8 @@ function registerWriteTools(ctx, readCfg) {
       const scope = String(args?.scope ?? "project").toLowerCase() === "global" ? "global" : "project";
       const title = String(args?.title ?? "").trim();
       const description = String(args?.description ?? "").trim();
-      const body = String(args?.body ?? "").trim();
+      const capped = capMemoryBody(String(args?.body ?? "").trim());
+      const body = capped.body;
       if (!title || !body) return { ok: false, message: "title 和 body 不能为空" };
       const name = slugify(args?.name || title);
       if (name === "memory") return { ok: false, message: "name 不能为 memory（与 MEMORY.md 冲突）" };
@@ -2103,7 +2429,7 @@ function registerWriteTools(ctx, readCfg) {
         });
         // 目录已建好：立即补授沙箱写权限（grantScope=dirs 时这是「save 后即可直写」的关键）。
         notifySandboxGrant(exec?.agent?.session);
-        return { ok: true, message: `已保存 ${name}.md 并更新索引`, file };
+        return { ok: true, message: `已保存 ${name}.md 并更新索引${bodyCapNote(capped.truncated)}`, file };
       } catch (e) {
         return { ok: false, message: String(e?.message || e) };
       }
@@ -2184,6 +2510,7 @@ function registerWriteTools(ctx, readCfg) {
         const file = assertInside(expandHome(c.memoriesRoot), found);
         const rel = found.slice(dir.length + 1).replace(/\\/g, "/");
         const slug = basename(file, ".md");
+        let bodyTruncated = false;
         await withLock(dir, async () => {
           // 零依赖无法输出 GBK：整文件 readText(GBK)→atomicWrite(UTF-8) 会静默重编码。
           // 写前守门，失败就拒绝改写（数据完整性优先于「这次更新成功」）。
@@ -2200,7 +2527,11 @@ function registerWriteTools(ctx, readCfg) {
           if (args?.type !== undefined && !["user", "feedback", "project", "reference"].includes(String(args.type))) {
             throw new Error(`非法 type: ${args.type}（可选 user|feedback|project|reference）`);
           }
-          const body = args?.body !== undefined ? String(args.body) : rec.body;
+          // 只在显式传 body 时截断：只改 description/type 时不能借机削掉既有正文。
+          const cappedBody =
+            args?.body !== undefined ? capMemoryBody(String(args.body)) : { body: rec.body, truncated: false };
+          const body = cappedBody.body;
+          bodyTruncated = cappedBody.truncated;
           const description = args?.description !== undefined ? String(args.description) : rec.description;
           const type = args?.type !== undefined ? String(args.type) : rec.type || "project";
           const titles = indexTitles(rawIndex);
@@ -2231,7 +2562,7 @@ function registerWriteTools(ctx, readCfg) {
           }
         });
         notifySandboxGrant(exec?.agent?.session);
-        return { ok: true, message: `已更新 ${slug}.md`, file };
+        return { ok: true, message: `已更新 ${slug}.md${bodyCapNote(bodyTruncated)}`, file };
       } catch (e) {
         return { ok: false, message: String(e?.message || e) };
       }
@@ -3384,6 +3715,9 @@ function sessionLog(session) {
       // G2：恢复的会话 seed 事件不会重放 session/event，缓冲要自己从持久化日志补一次。
       seeded: false,
       lastExtractAt: 0,
+      // 抽取「启动」时间（无论成功/失败/abort）：间隔门用它兜底，避免被 abort 的抽取
+      // 让间隔永远失效。lastExtractAt 仍只在成功时更新（成本口径）。
+      lastAttemptAt: 0,
       extractFailures: 0,
       pending: null,
       extractAbort: null,
@@ -3438,12 +3772,19 @@ function trimSessionLog(st, maxMessages, maxChars) {
     break;
   }
   let total = st.items.reduce((n, x) => n + x.text.length, 0);
+  const backlogChars = () => st.items.reduce((n, x) => n + (x.seq > st.cursorSeq ? x.text.length : 0), 0);
   while (total > maxChars && st.items.length > 1) {
+    // 先清已抽取的（游标之前）：它们永不再用。
     let i = st.items.findIndex((x) => x.role === "tool" && x.seq <= st.cursorSeq);
     if (i < 0) i = st.items.findIndex((x) => x.role === "assistant" && x.seq <= st.cursorSeq);
-    if (i < 0) i = st.items.findIndex((x) => x.role === "tool" && x.turn < st.turn);
-    if (i < 0) i = st.items.findIndex((x) => x.role === "assistant" && x.turn < st.turn);
-    if (i < 0) i = st.items.findIndex((x) => x.role === "user" && x.turn < st.turn);
+    // 未抽取积压允许占到 maxChars × 3（与 12 窗的条数上限对齐）：默认 5 分钟间隔合并时，
+    // 几个回合的对话很容易超过 1× 预算；若在这里就开始裁「待抽内容」，间隔到期后游标会
+    // 直接越过被删掉的消息 → 永久漏抽（审查实测 P0）。只有积压本身超额度才丢最旧的。
+    if (i < 0 && backlogChars() > maxChars * EXTRACT_BACKLOG_CHARS_FACTOR) {
+      i = st.items.findIndex(
+        (x) => x.seq > st.cursorSeq && x.turn < st.turn && (x.role === "tool" || x.role === "assistant" || x.role === "user"),
+      );
+    }
     if (i < 0) {
       const cur = st.items.filter((x) => x.turn === st.turn).reduce((n, x) => n + x.text.length, 0);
       if (cur <= maxChars * EXTRACT_CURRENT_TURN_CHARS_FACTOR) break;
@@ -3455,6 +3796,18 @@ function trimSessionLog(st, maxMessages, maxChars) {
     total -= x.text.length;
     dropped(x);
   }
+}
+
+// 未抽取积压的规模（条数 / 字符数）：间隔跳过与续抽上限都要用它判断。
+function backlogStats(st) {
+  let count = 0;
+  let chars = 0;
+  for (const x of st.items) {
+    if (x.seq <= st.cursorSeq) continue;
+    count += 1;
+    chars += x.text.length;
+  }
+  return { count, chars };
 }
 
 // ===================== G2：重启/恢复后的未抽取区间 =====================
@@ -3589,6 +3942,8 @@ const EXTRACT_CONTINUATION_DEADLINE_MS = 300000;
 // 字符上限同理（每窗 prompt 预算 × 12），否则 2000 字符的工具结果仍会在抽取前被成批丢弃。
 const EXTRACT_CURRENT_TURN_FACTOR = 12;
 const EXTRACT_CURRENT_TURN_CHARS_FACTOR = 12;
+// 未抽取积压允许占用的字符额度（× autoExtractMaxChars）：间隔合并期间不裁待抽内容。
+const EXTRACT_BACKLOG_CHARS_FACTOR = 3;
 // 超长单条（通常是助手长文本；工具结果入缓冲时已被截到 2000）保留头 + 尾：
 // 命令退出码、`Error:`、总结行都在尾部，只留头会把结论切掉。
 function capTranscriptLine(line, cap = TRANSCRIPT_LINE_CAP) {
@@ -3772,7 +4127,7 @@ function parseExtraction(raw, maxWrites = 2, { strict = false } = {}) {
     const target = String(w.target || "").trim().slice(0, 200);
     const title = (String(w.title || "").replace(/[\r\n]+/g, " ").trim() || target).slice(0, 120);
     const description = String(w.description || "").replace(/\s+/g, " ").trim().slice(0, 400);
-    const body = String(w.body || "").trim().slice(0, 6000);
+    const body = capMemoryBody(String(w.body || "").trim()).body;
     // update/replace 缺 description 时沿用旧记忆的摘要（不能因此把一条纠正整条丢掉）；
     // create 没摘要就没法进索引，直接丢弃。forget 只需要 target，不要求 body。
     if (!title) continue;
@@ -4107,7 +4462,8 @@ async function rewriteReplacement(ctx, cfg, selection, oldBody, rec, transcript,
     return null;
   }
   // 旧正文上限 12000，替换结果同样放宽到 12000，避免长记忆被截尾。
-  const body = String(j?.body || "").trim().slice(0, 12000);
+  // replace 的旧正文窗口 12000；同样要防半个代理对。
+  const body = dropTrailingHighSurrogate(String(j?.body || "").trim().slice(0, REPLACE_BODY_MAX_CHARS));
   if (!body) return null;
   const types = new Set(["user", "feedback", "project", "reference"]);
   return {
@@ -4173,7 +4529,7 @@ function extractToolList(cfg, cwd) {
 
 function extractToolSearch(cfg, cwd, query) {
   if (!query) return "需要 query。";
-  const hits = pick(query, strictProjectPool(cfg, cwd).filter((it) => it.scope === "project"), 5, 0);
+  const hits = pick(query, strictProjectPool(cfg, cwd).filter((it) => it.scope === "project"), 5, { minScore: 0, minRatio: 0 });
   if (!hits.length) return "没有匹配的记忆。";
   return hits
     .map(
@@ -4652,6 +5008,8 @@ function startPending(ctx, readCfg, agent, st) {
     st.pending = null;
     return;
   }
+  // 失败退避期内不要因为「新回合又结束」立刻重试（finally 里的定时器到点会自己续上）。
+  if ((st.nextRetryAt || 0) > Date.now()) return;
   // 已有等下一条输入时不要启动 maintenance：runMaintenance 会把新输入 latch 在 inbox 里。
   if (agent.inbox?.nextTurn?.length || agent.inbox?.nextStep?.length) return;
   // 重新切窗：可能上一次已经推进了游标（成功），此时区间为空，不必再跑。
@@ -4665,6 +5023,7 @@ function startPending(ctx, readCfg, agent, st) {
   const snapshot = st.pending;
   st.pending = null;
   st.extracting = true;
+  st.lastAttemptAt = Date.now();
   st.agent = agent;
   const ac = new AbortController();
   st.extractAbort = ac;
@@ -5014,8 +5373,17 @@ function registerAutoExtract(ctx, readCfg) {
           ? { provider: c.autoExtractProvider, model: c.autoExtractModel }
           : agent.model?.current?.();
       if (!selection?.provider || !selection?.model) return;
-      // 最小间隔（默认 0 = 对齐 ZCode 的每回合抽取）。跳过时不动游标，消息留到下次一起抽。
-      if (c.autoExtractMinIntervalMs > 0 && Date.now() - st.lastExtractAt < c.autoExtractMinIntervalMs) {
+      // 最小间隔（默认 5 分钟：把期间几个回合的对话合并成一次抽取）。跳过时不动游标，
+      // 消息留到下次一起抽。两个例外：
+      //   1. 失败重试不受约束——否则连续 3 次失败要跨 15 分钟才判毒丸（backlog-state 实测）；
+      //   2. 积压已经够一整个抽取窗口时立即抽——否则会话缓冲迟早要裁「待抽内容」，
+      //      而游标随后会越过被裁的消息 → 永久漏抽（审查实测 P0）。
+      const backlog = backlogStats(st);
+      const backlogBig = backlog.chars >= c.autoExtractMaxChars || backlog.count >= c.autoExtractMaxMessages;
+      // 上一次「尝试」也算间隔起点：抽取被新消息 abort 时 lastExtractAt 不更新，否则快速
+      // 连续对话里间隔永远不生效（每回合都抽）。
+      const lastRun = Math.max(st.lastExtractAt || 0, st.lastAttemptAt || 0);
+      if (!(st.extractFailures > 0) && !backlogBig && c.autoExtractMinIntervalMs > 0 && Date.now() - lastRun < c.autoExtractMinIntervalMs) {
         writeExtractState(c, {
           lastSkipReason: "interval",
           lastSkipAt: new Date().toISOString(),
@@ -5199,7 +5567,7 @@ function registerMemoryCommand(ctx, readCfg) {
 
         if (verb === "search") {
           if (!arg) return { kind: "error", text: MEMORY_USAGE };
-          const hits = pick(arg, pool, 5, c.minScore);
+          const hits = pick(arg, pool, 5, { minScore: c.minScore, minRatio: c.minMatchRatio });
           if (!hits.length) return { kind: "success", text: `没有匹配「${arg}」的记忆。` };
           const parts = [`搜索「${arg}」命中 ${hits.length} 条：`];
           for (const { it, score } of hits) {
@@ -5367,13 +5735,22 @@ function buildNativeMemoryRules(c, cwd, hasWriteTools = true) {
 // G9：索引段（context）——只放 `Contents of <MEMORY.md>` 块，随记忆文件变化。
 function buildNativeMemoryIndex(c, dirs) {
   const parts = [];
+  // 原生值就是默认值：不配置 indexMaxLines/indexBudgetChars 时输出与 zcode.cjs 逐字符一致，
+  // 显式配置才生效（0 = 不限）。索引截断策略同样下传（见 indexTruncateOrder）。
+  const idxOpts = (dir) => ({
+    keepLinks: c.keepIndexLinks,
+    dir,
+    order: c.indexTruncateOrder,
+    maxLines: c.indexMaxLines,
+    maxChars: c.indexBudgetChars,
+  });
   for (const entry of dirs) {
     const { dir, scope } = entry;
     // 原生只有一个项目记忆根，没有 global 层。但 injectGlobal:true 时插件允许读写 global：
     // 再“只写不可见”就是黑洞（G6）。此时按配置直觉注入，并明确标注它来自 global scope。
     if (scope === "global" && c.injectGlobal) {
       const indexPath = join(dir, "MEMORY.md");
-      const formatted = formatMemoryIndexNative(readText(indexPath), { keepLinks: c.keepIndexLinks });
+      const formatted = formatMemoryIndexNative(readText(indexPath), idxOpts(dir));
       if (formatted) {
         parts.push(`Global memory (scope="global", shared across projects):\n\n${nativeIndexBlock(indexPath, formatted)}`);
       }
@@ -5381,7 +5758,7 @@ function buildNativeMemoryIndex(c, dirs) {
     }
     if (scope !== "project") continue;
     const indexPath = join(dir, "MEMORY.md");
-    const formatted = formatMemoryIndexNative(readText(indexPath), { keepLinks: c.keepIndexLinks });
+    const formatted = formatMemoryIndexNative(readText(indexPath), idxOpts(dir));
     if (!formatted) continue;
     // G7：祖先/fallback 命中的记忆必须标出来源——否则模型会把别的项目的记忆当本项目事实。
     const label =
@@ -5596,20 +5973,39 @@ function buildPluginMemoryIndex(c, dirs) {
     if (!idx) continue;
     idx = stripIndexMeta(idx).trim();
     if (!idx) continue;
-    const sourceLines = idx.split(/\r?\n/).length;
-    // 默认去链接省 token；keepIndexLinks=true 时索引行格式接近原生
+    const srcLines = idx.split(/\r?\n/);
+    const sourceLines = srcLines.length;
+    // 超限时先选行再去链接：newest 模式要按文件名 stat，去链接会把目标一起删掉。
+    // keepIndexLinks=false 时去链接省 token（默认 true：索引行格式接近原生）
     // （截断算法与外围注入段仍与原生不同，不是逐字符一致）。
-    if (!c.keepIndexLinks) idx = stripMdLinks(idx);
     // WARNING 的字符数必须与「这次实际注入的文本」一致：行裁剪与预算裁剪都会改变长度，
     // 所以统一取 piece.length（旧版在 stripMdLinks 前 / 行裁剪后取，都会高估）。
     let clipped = false;
-    if (c.indexMaxLines > 0 && sourceLines > c.indexMaxLines) {
-      idx = idx.split(/\r?\n/).slice(0, c.indexMaxLines).join("\n");
+    if (c.indexMaxLines > 0 && c.indexTruncateOrder === "newest") {
+      // 只按条目数裁（结构行不占配额）；picked=null 表示条目没超，不要退化成按总行数切。
+      const picked = pickNewestIndexLines(srcLines, c.indexMaxLines, dir);
+      if (picked) {
+        idx = srcLines.filter((_, i) => picked.kept.has(i)).join("\n");
+        clipped = true;
+      }
+    } else if (c.indexMaxLines > 0 && sourceLines > c.indexMaxLines) {
+      idx = srcLines.slice(0, c.indexMaxLines).join("\n");
       clipped = true;
     }
-    const piece = unlimited ? idx : clipLinesSmart(idx, Math.max(100, remaining));
+    if (!c.keepIndexLinks) idx = stripMdLinks(idx);
+    // 字符预算：newest 模式按 mtime 丢整条（与 native 一致），否则 clipLinesSmart 的
+    // 首尾保留会把「位置在中间但刚更新过」的条目丢掉。
+    let piece;
+    if (unlimited) {
+      piece = idx;
+    } else {
+      piece = c.indexTruncateOrder === "newest" ? clipOldestLinesToBudget(idx, Math.max(100, remaining), dir) : null;
+      if (piece == null) piece = clipLinesSmart(idx, Math.max(100, remaining));
+    }
     if (!unlimited && piece.length < idx.length) clipped = true;
-    const why = `有 ${sourceLines} 行 / ${piece.length} 字符`;
+    // 行数/字符数都按**实际注入**的 piece 报，源文件行数单独标注（否则 newest 只选 200
+    // 行时仍显示源文件的 250 行，看起来像注入被撑大了）。
+    const why = `本次注入 ${piece.split("\n").length} 行 / ${piece.length} 字符（源索引 ${sourceLines} 行）`;
     // G7：祖先/fallback 命中的索引必须标出来源（与 native 一致）；该段随目录存在性变化，
     // 所以放在 context 索引段而不是 system 规则段。
     const hint =
@@ -5620,7 +6016,7 @@ function buildPluginMemoryIndex(c, dirs) {
           : "";
     let chunk = `### ${scope === "global" ? "全局记忆" : "项目记忆"}索引${hint}\n${piece}`;
     if (clipped) {
-      chunk += `\n> WARNING: MEMORY.md ${why}，本次只加载了部分索引。索引条目保持一行、约 200 字符以内，细节移到独立文件。`;
+      chunk += `\n> WARNING: MEMORY.md ${why}，只加载了部分索引。索引条目保持一行、约 200 字符以内，细节移到独立文件。`;
     }
     parts.push(chunk);
     remaining -= chunk.length;
@@ -5731,7 +6127,12 @@ function buildAgentMemoryIndex(c, context, hasWriteTools) {
   } catch {
     /* ignore */
   }
-  const idx = formatMemoryIndexBody(raw);
+  const idx = formatMemoryIndexBody(raw, {
+    dir: target.root,
+    order: c.indexTruncateOrder,
+    maxLines: c.indexMaxLines,
+    maxChars: c.indexBudgetChars,
+  });
   return [
     "## MEMORY.md",
     "",
@@ -5869,8 +6270,9 @@ export function apply(ctx, config) {
       if (agentIndex) parts.push(agentIndex);
       if (!cwd) return parts.join("\n\n");
       const dirs = scopes(c.memoriesRoot, cwd, c);
-      // 原生风格：`Contents of <MEMORY.md>` 索引块（原生裁剪/WARNING 文案）；
-      // indexBudgetChars / indexMaxLines 不参与（原生是每文件 200 行 / 25k 字符）。
+      // 原生风格：`Contents of <MEMORY.md>` 索引块（原生裁剪/WARNING 文案）。
+      // indexBudgetChars / indexMaxLines 在这里也生效，默认值就是原生值（每文件
+      // 200 行 / 25k 字符），所以不配置时与原生逐字符一致；截断策略见 indexTruncateOrder。
       const memIndex = c.promptStyle === "native" ? buildNativeMemoryIndex(c, dirs) : buildPluginMemoryIndex(c, dirs);
       if (memIndex) parts.push(memIndex);
       return parts.join("\n\n");
@@ -5927,7 +6329,7 @@ export function apply(ctx, config) {
       }
 
       const pool = collect(c.memoriesRoot, cwd, c, scope === "all" ? null : scope);
-      const hits = pick(query, pool, topK, c.minScore);
+      const hits = pick(query, pool, topK, { minScore: c.minScore, minRatio: c.minMatchRatio });
       if (!hits.length) {
         return { ok: true, hit: false, message: `没有匹配到记忆（query=${query}，scope=${scope}）。`, matches: [] };
       }
@@ -6011,7 +6413,7 @@ export function apply(ctx, config) {
       const ranked = resolveByName(items, want);
       if (!ranked.length) {
         // 没匹配上：给出最接近的几条标题，省得模型再盲猜名字。
-        const near = pick(want, items, 5, 0)
+        const near = pick(want, items, 5, { minScore: 0, minRatio: 0 })
           .map((x) => `${x.it.title || x.it.name}（${x.it.name}）`)
           .join("、");
         return {
