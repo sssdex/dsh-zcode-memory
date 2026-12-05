@@ -988,3 +988,19 @@ sensitive-path  cc2824c-exit=1  （read/list 不再返回敏感段条目）
 
 - `npm test` 十九套全过；每套新断言对基线 `16fb03b` 自证 FAIL。
 - 真实 headless（隔离 memoriesRoot）：`prompt channel section zcode-memory-rules` + `prompt channel context zcode-memory`、`extract native tools`、`sandbox grant` 只授项目 memory 目录；抽取 `create` 落盘、索引同步、游标推进。
+
+#### 三份复查与修复（2026-12-05）
+
+复查 1（逐条正确性）与复查 3（边界实测）各报 2 个 P1；复查 2（对抗新风险）首次运行遭遇 provider 认证失败后带新上下文重启。
+
+- **P1-A transcript 静默省略**：旧 `buildTranscript` 尾部优先、整条丢弃非用户消息，游标却推进到窗末 → 被省消息永久漏抽（默认 24k 预算 + 2k 工具输出即可触发）。修：前缀优先、绝不省略，返回 `{text, used}`，游标只到 `used` 末条；超预算时截断当前条收尾，余下留给续窗。
+- **P1-B 续抽触顶不记账**：cap/deadline 只 debugLog。修：剩余区间写 `lastOutcome="backlog"`、`backlogCount`/`backlogThroughSeq`，`/memory status` 显示「还有 N 条积压待续抽」；不推进游标。
+- **P1-1 seed 积压被裁到 1 窗**：`trimSessionLog` 按窗口大小裁未抽取积压，恢复 120 条只留 48 条且游标越过。修：两段式裁剪——已抽取清到窗口，未抽取压到 12×窗口；seed 与 live 同口径。
+- **P1-2 flow-map 撇号**：`splitFlowPairs` 把 plain scalar 里的 `'`/`"` 当引号 → `{author: O'Neil, type: project}` 合并成一个键、展开后 YAML 非法。修：引号只在值起始位置（行首/`:`/`,` 之后）生效；另支持行尾注释 `{a: b} # c`；重复键整文件跳过。
+- **P2-A plugin 规则段依赖目录存在性**：目录行/祖先/fallback 提示在 system section 里，首次 `memory_save` 建目录后规则文本变化、前缀缓存失效。修：目录行、日期、来源标注全部移入 context 索引段；规则段只依赖配置。
+- **P2-B native header 与窄授权矛盾**：`grantScope:"dirs"` 不预建项目目录，header 却称「已存在，直接 Write」。修：规则段加稳定沙箱提示（Write 被拒时先用 `memory_save`）。
+- **P2-C fork 重抽父前缀**：seed 段含父会话已抽内容。修：`header.isSeeded` 时以 `inheritedEventCount - 1` 为下界，只补子会话自己的事件。
+- **P2-1 500 条长回合头部被裁**：缓冲 3× 窗口在首次抽取前就丢 356 条。修：未抽取缓冲放宽到 12× 窗口；续抽上限 6 窗/180s → 12 窗/300s（500 条可覆盖）。
+- **P2-2 游标在回合中间误判 short-prose**：seed 跳过了 `seq <= cursor` 的 turn/start，用户消息记到 turn 0。修：turn/start 无条件应用。
+- **P3 一批**：嵌套子列表注释回到父项后被误删（列表内容列栈）；跳过回合推进的游标不落盘（补 `cursorBySession`）；abort 分支清零已写计数（保留累计）；turn-stopping 前无 live 事件时不 seed（`sessionLog()` 创建 log）；无 `firstLiveSeq` 时按游标恢复；plugin 索引补来源标注；`memory_recall` 描述改为精确哈希。
+- 测试：`extract-window` 改前缀语义并新增「300s 触顶→backlog」「500 条 10–12 窗覆盖」；`resume-recovery` 增 120 条 seed、回合中恢复、fork、跳过游标 4 个场景；`index-comments` 增嵌套子列表；`save-append-edges` 增撇号/行尾注释/重复键；`prompt-split` 增 plugin 规则跨建目录逐字符不变。

@@ -3959,7 +3959,9 @@ function writeExtractState(cfg, patch) {
     const file = extractStatePath(cfg);
     // 跳过的回合非常高频：同一原因 60s 内不重复落盘，避免 turn-stopping 每轮多两次 syscall。
     const key = `${patch.lastSkipReason || ""}|${patch.lastOutcome || ""}`;
-    if (!patch.lastOutcome) {
+    // 带游标的状态更新不能被 60s 节流吞掉：连续两个短回合都跳过时，第二次推进的
+    // cursorBySession 必须落盘，否则重启后会重复分析（复查 P3）。
+    if (!patch.lastOutcome && !patch.cursorBySession) {
       const last = stateWrites.get(file);
       const now = Date.now();
       if (last && last.key === key && now - last.at < 60000) return;

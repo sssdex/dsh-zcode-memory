@@ -108,7 +108,7 @@ dsh plugin --profile <profile> add D:/DeepSeek-Workspace/dsh-zcode-memory
 | `fallbackCwd` | `""` | 当前 cwd 找不到项目记忆时，读取退回此路径（**精确哈希**，不再向上回溯）；注入时会标注「fallback 工作区」 |
 | `writeEnabled` | `true` | 写入总开关；关掉即纯只读：`memory_*` 拒绝，`write/edit/apply_patch` 直写记忆目录（含 agent-memory）也会被 pre-execute 拒绝，native 提示换成只读版 |
 | `autoExtract` | `true` | 回合结束后台自动抽取（对齐 ZCode，默认开）；每次一次 `ctx.llm` 调用，关掉即只靠模型主动 `memory_save` |
-| `autoExtractMaxMessages` | `48` | 抽取时最多带上的最近消息数（v0.11 由 24 提到 48；窗口仍连续，超预算由 `buildTranscript` 从尾部优先裁剪） |
+| `autoExtractMaxMessages` | `48` | 抽取时每个窗口最多带上的最近消息数（v0.11 由 24 提到 48）。v0.12 起窗口按游标**连续前缀**切分，超预算的消息不会被省略，而是留给同一 idle 内的续抽窗口（最多 12 窗 / 300 秒） |
 | `autoExtractMaxChars` | `24000` | 抽取时清单 + 对话正文的字符上限（整个 user prompt 的主体；工具回灌另算） |
 | `autoExtractToolChars` | `12000` | 真工具路径下工具结果回灌的**累计**预算（跨轮共享，单条另限 2500）；超出部分变成“预算已用尽”占位 |
 | `autoExtractMinUserWords` | `3` | 用户文本少于这个“词数”（中文按字数/2 估算）就不抽取 |
@@ -155,7 +155,7 @@ profile 配置示例：
 | 读取通路 | 索引链接 + 原生 Read | native 模式索引块带 `Contents of <绝对 MEMORY.md 路径>`，模型可沿索引链接/路径用原生 Read；`memory_read`/`memory_recall` 的每条结果都带 `文件：<绝对路径>`，截断时再提示续读。不是路径级等价：模型不能自行 Grep/offset |
 | 抽取调度 | 回合完成后；本轮 memoryRoot 内 Write/Edit 或用户文本 < 3 个空白分词则跳过 | 时机一致（turn-stopping 快照 → idle 启动 → 新消息 abort）；文件写入只认 write/edit/apply_patch 的显式路径（不再因文本提到 MEMORY.md 误判），`memory_save/update/delete` 也算直写；中文词数按 CJK/2 估算，比原生宽松 |
 | 抽取实现 | 5 轮受限 Memory Agent（Read/Grep/Glob/只读 Bash/Edit/Write），可 forget；system 就是系统提示里的 Memory 段 | 默认真 tool-calling 代理：声明 `memory_list/recall/read`，模型可并行调用，结果经 `ctx.tools.execute` 回灌（每轮上限 6 个调用、同参数短路），最终 JSON 支持 create/update/replace/forget（最多 `autoExtractMaxWrites` 条）；`replace` 仍追加独立确认调用（附旧正文，一回合最多精修 1 条）。v0.11 起抽取 system 复用 `# Memory` 的类型/when_to_save/body_structure/不要存/frontmatter 模板 + `# Memory, notes and feedback`，并用「只能交最终 writes JSON，不要调用写工具」替换原生的 Write/mkdir 机制描述；JSON 契约固定在 system 末尾。`autoExtractNativeTools:false` 退回「单 JSON 动作」多轮，`autoExtractToolAgent:false` 回到单次 JSON |
-| v0.12 补齐（G1–G9） | 长回合按游标取全部 durable messages；恢复会话每回合读 sessionStore；抽取首段角色句；只删顶层注释；真 YAML 解析补戳；规则在 system；子目录只按 workspaceRoot；写放行只到当前 memoryRoot | G1 同一次 maintenance 内续抽（最多 6 窗/180s，游标覆盖回合末条）；G2 从 `session.snapshotEvents()` 的 seed 段补缓冲（有游标只补之后）；G3 抽取 system 顶部加原生角色句（含窗口条数）；G4 注释剥离改列表感知状态机（列表项缩进内保留）；G5 flow-map 窄支持补戳；G6 `injectGlobal:true` 时 native 也注入 global 索引（标注 scope）；G9 规则/Notes/agent memory 回 system section、索引留 context（memo key 拆分）；G7 默认精确哈希 + `ancestorLookup` 可选回溯标注；写授权 `grantScope:"dirs"` 默认收窄 |
+| v0.12 补齐（G1–G9） | 长回合按游标取全部 durable messages；恢复会话每回合读 sessionStore；抽取首段角色句；只删顶层注释；真 YAML 解析补戳；规则在 system；子目录只按 workspaceRoot；写放行只到当前 memoryRoot | G1 同一次 maintenance 内续抽（最多 12 窗/300s；每窗只推进到真正进入 prompt 的前缀，触顶剩余记为 `backlogCount` 在 status 可见）；G2 从 `session.snapshotEvents()` 的 seed 段补缓冲（有游标只补之后，不再被裁到 1 窗；fork 只补子会话一截）；G3 抽取 system 顶部加原生角色句（含窗口条数）；G4 注释剥离改列表感知状态机（列表项/嵌套子列表缩进内保留）；G5 flow-map 窄支持补戳（含行尾注释；撇号不当引号；重复键跳过）；G6 `injectGlobal:true` 时 native 也注入 global 索引（标注 scope）；G9 规则/Notes/agent memory 回 system section、索引留 context（memo key 拆分，plugin 目录行归索引）；G7 默认精确哈希 + `ancestorLookup` 可选回溯标注；写授权 `grantScope:"dirs"` 默认收窄 |
 | 语义召回分支 | 代码存在但 `kV=scc(false)` 硬编码不可达 | 不实现；自研 `memory_recall` 与原生默认（default-index + 打开文件）一致 |
 | 抽取游标 | 进程内闭包，不持久化；按游标取全部 durable messages | 按 `sessionId + createdAt` 落盘（`_extract-state.json.cursorBySession`）：同一会话恢复后不重抽旧区间；id 重用/seq 重开时 `createdAt` 不同则不套用。窗口保持连续，最多扩到 3×；v0.11 默认窗口 24→48，超预算时优先保留「最新用户消息 + 其后内容」（从最新往回），单条工具输出先按 2k 截断，中段才按最早优先补；用户消息只截断不省略；被裁/毒丸区间计入 `droppedUnextracted` |
 | 子代理 | subagent context 不注入项目记忆 | 不注入；`memory_save/update/delete`、`memory_reindex(dryRun:false)` 直接拒绝；落到记忆根内的 `.md`（含 `MEMORY.md` 与 `apply_patch Move to` 目标）会被 `tools/pre-execute` 拒绝，`allow`/`ask` 都拒；补戳跳过。读类工具（`memory_read/recall/list/status`）未拦；非 `.md` 文件不在守卫范围；shell/代码工具（`bash`/`pwsh` 重定向、`run_code`）插件层无法可靠解析，未拦 |
@@ -198,7 +198,7 @@ profile 配置示例：
   - 规则段（`# Memory`/Notes/中文指引/agent memory 提示）从 `context` 快照移回 **system section**（`zcode-memory-rules`）；system 前缀会变化一次。索引仍在 context。
   - 项目记忆默认改为**精确哈希**：以子目录为 workspace 的会话不再自动看到祖先目录记忆。需要旧行为请设 `ancestorLookup: true`（命中会标注「来自祖先工作区」）；`fallbackCwd` 现在只按精确哈希解析。
   - 写授权默认收窄到实际 memory 目录；需要跨项目直写设 `grantScope: "root"`。
-  - 单回合超过一个窗口（默认 48 条）时会在**同一次 idle 的 maintenance 内续抽**（最多 6 窗 / 180 秒）；触顶后剩余区间不推进游标，等下一回合或进程重启后的 seed 恢复。
+  - 单回合超过一个窗口（默认 48 条）时会在**同一次 idle 的 maintenance 内续抽**（最多 12 窗 / 300 秒，缓冲保留 12×窗口的未抽取消息）；每窗只把游标推进到真正进入 prompt 的前缀，触顶后剩余区间不推进游标，记为 `backlogCount` 并在 `/memory status` 显示「还有 N 条积压待续抽」，下一回合或进程重启后的 seed 恢复继续。
 - **G2 重启恢复依赖 `session.snapshotEvents()`**：DSH 恢复会话时把持久化日志作为 seed 装进 session（`seq < firstLiveSeq`），插件在首个 `turn-stopping` 从 seed 段补缓冲；没有持久化游标时只回看最近一窗（避免把陈年历史全部送进模型），有游标时只补游标之后。该 API 在 DSH 里标记为 deprecated；缺失时静默不恢复（不会假装恢复）。
 - **flow-map 补戳是窄支持**：只处理「单行 flow map + 值全是标量」（`metadata: {type: user}`），会展开成块式再补 `node_type`/`originSessionId`；嵌套（`tags: [a, b]`）、多行 flow、空值、YAML 指示符、注释一律整文件跳过。已带齐戳的文件不会被重写。
 - **真工具路径的运行时失败**：路由接受 `tools` 但持续返回 `finish=error/max-tokens` 时不会自动降级（避免把瞬时故障误判为不支持）；游标不推进、按退避重试，可在 `/memory status` 看到 `lastError`。确认路由不支持 tools 后设 `autoExtractNativeTools: false`。旧版 DSH 的单调用 `execute` 形状会被自动探测并永久退回 JSON 模式。
