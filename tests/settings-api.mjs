@@ -1,7 +1,7 @@
 // 设置页接口回归：/dsh-zcode-memory-api 的快照、开关落盘与「profile 硬关闭」优先级。
 // 用法: node tests/settings-api.mjs [index.js 路径]
 import { pathToFileURL } from "node:url";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -155,6 +155,11 @@ function call(reg, method, body, opts = {}) {
   // 内部协议（无 TCP peer）允许空 Host。
   const internal = await call(reg, "GET", undefined, { headers: { host: "" }, socket: null });
   eq(internal.status, 200, "internal empty-host request should pass");
+  // 没有 TCP peer 也不能无条件信任：公网 Host/Origin 仍必须拒绝（UDS/宿主适配层场景）。
+  const internalBadHost = await call(reg, "GET", undefined, { headers: { host: "memory.example.com" }, socket: null });
+  eq(internalBadHost.status, 403, "socketless public Host must be rejected");
+  const internalBadOrigin = await call(reg, "POST", { enabled: false }, { headers: { host: "", origin: "https://evil.example" }, socket: null });
+  eq(internalBadOrigin.status, 403, "socketless public Origin must be rejected");
   // 有 TCP peer 时空 Host：远端地址已确认是 loopback，空 Host 不构成额外风险（自制客户端）。
   const emptyHostLoopback = await call(reg, "GET", undefined, { headers: { host: "" } });
   eq(emptyHostLoopback.status, 200, "empty host from a loopback peer is allowed");
@@ -193,14 +198,28 @@ function call(reg, method, body, opts = {}) {
   // 关闭后所有 memory_* 工具都必须拒绝（写工具尤其不能继续落盘）。
   const exec = { agent: { session: { id: "sess-toggle", header: { cwd: root, createdAt: new Date().toISOString() } } } };
   const toolOf = (name) => reg.tools.find((x) => x.name === name);
+  const argsOf = {
+    memory_save: { title: "关闭期不应写入", body: "即使参数完整也必须被开关拒绝。", scope: "project" },
+    memory_update: { name: "hello" },
+    memory_delete: { name: "hello" },
+    memory_recall: { query: "hello" },
+    memory_read: { name: "hello" },
+    memory_list: {},
+    memory_status: {},
+    memory_reindex: {},
+  };
   for (const name of ["memory_save", "memory_update", "memory_delete", "memory_list", "memory_status", "memory_reindex", "memory_recall", "memory_read"]) {
     const t = toolOf(name);
     ok(!!t, `${name} missing`);
     if (t) {
-      const r = await t.execute({}, exec);
+      // 用**有效参数**：空参时参数校验本身就会返回 false，测不出 enabled 守卫。
+      const r = await t.execute(argsOf[name], exec);
       eq(r?.ok, false, `${name} must be refused while disabled`);
+      ok(String(r?.message || "").includes("disabled") || name === "memory_list" || name === "memory_status" || name === "memory_reindex",
+        `${name} refusal should say disabled`, r?.message);
     }
   }
+  ok(!existsSync(join(root, "projects", "x")), "disabled save must not create project dirs");
   const cmd = reg.commands.find((c) => c.name === "memory");
   ok(!!cmd, "memory command missing");
   if (cmd) {
@@ -286,7 +305,7 @@ function call(reg, method, body, opts = {}) {
   const ws = join(root2, "projects", "zcode-0123456789abcdef", "memory");
   mkdirSync(join(ws, "a"), { recursive: true });
   mkdirSync(join(ws, "b"), { recursive: true });
-  writeFileSync(join(ws, "MEMORY.md"), "", "utf8");
+  writeFileSync(join(ws, "MEMORY.md"), "- [A 标题](a/topic.md)\n- [B 标题](b/topic.md)\n", "utf8");
   writeFileSync(join(ws, "a", "topic.md"), "---\nname: topic-a\ndescription: A 版\n---\nA 正文\n", "utf8");
   writeFileSync(join(ws, "b", "topic.md"), "---\nname: topic-b\ndescription: B 版\n---\nB 正文\n", "utf8");
   writeFileSync(join(ws, "n1.md"), "---\nname: n1\ndescription: 一\n---\n一\n", "utf8");
@@ -323,6 +342,7 @@ function call(reg, method, body, opts = {}) {
   eq(topics.length, 2, "nested same-basename files must both be listed");
   eq(new Set(topics.map((x) => x.rel)).size, 2, "nested items must have distinct rel keys");
   ok(topics.every((x) => String(x.rel).includes("/")), "nested rel should include the subdirectory", topics.map((x) => x.rel));
+  eq(new Set(topics.map((x) => x.title)).size, 2, "nested titles must come from their own rel links, not the basename map", topics.map((x) => x.title));
 
   const big = all.body.items.find((x) => x.slug === "big");
   ok(!!big && big.description.length <= 500, "description must be capped", big && big.description.length);
@@ -335,7 +355,8 @@ function call(reg, method, body, opts = {}) {
     const g = await call(regBad, "GET");
     eq(g.status, 200, "bad state GET still 200");
     eq(g.body.stateError, "invalid", "bad state must be reported");
-    eq(g.body.enabled, true, "bad state falls back to profile config");
+    // 坏状态文件不能 fail-open：启动时按关闭处理，避免一次损坏把隐私开关打开。
+    eq(g.body.enabled, false, "bad state must fail closed at startup");
   }
 
   // 多实例：A 关闭后，B 的下一次 GET 必须看到（force refresh），不能永远停在 apply 时的值。

@@ -69,11 +69,14 @@
 { "version": 1, "enabled": false }
 ```
 
-- 文件不存在 / `enabled` 非布尔 → 跟随 profile 配置（默认开启）；
-- 文件损坏/超大/是 symlink/读失败 → 同样跟随 profile，但页面会显示 `状态文件异常（code）`，不静默当成「没有偏好」；
+- 文件不存在（从未设置过）→ 跟随 profile 配置（默认开启）；
+- 文件**存在但读不出**（损坏/超大/是 symlink/非文件/读失败）→ 启动时按**关闭**处理（fail-closed：坏文件不能把隐私开关悄悄打开），页面显示 `状态文件异常（code）`；运行期读到坏文件则保留上一次的有效选择，只更新错误提示；
+- 外部删除状态文件不会把开关改回开启：已有一个选择时保持上一次的值；
 - profile 配置里的 `enabled: false` 是**硬关闭**：页面仍可打开，但开关置灰、显示原因；在此之上只能再关，不能把它打开；
-- 有效值 = `profile.enabled && (settings.enabled !== false)`。多个进程共用 `memoriesRoot` 时，每进程最多 1 秒重读一次文件，桌面/headless/TUI 之间会收敛；GET 会强制刷新，切换后另一个进程的页面立即看到。
-- 读写走同源路由 `/dsh-zcode-memory-api`，由 host 半侧的 `webServer` 提供；`webServer` 缺失时静默降级，记忆功能本身不受影响。接口校验 TCP 对端、`Host`、`Origin`、`Sec-Fetch-Site`，POST 强制 `Content-Type: application/json`（跨站简单请求被挡在预检外）；非本机/跨站请求返回 403/415。
+- 有效值 = `profile.enabled && (settings.enabled !== false)`。多个进程共用 `memoriesRoot` 时，每进程最多 1 秒重读一次文件，桌面/headless/TUI 之间会收敛；GET 会强制刷新，切换后另一个进程的页面立即看到。**收敛窗口最长 1 秒：A 进程关闭后，B 进程最多 1 秒内仍可能完成一次已在途的写入。**
+- 读写走同源路由 `/dsh-zcode-memory-api`，由 host 半侧的 `webServer` 提供；`webServer` 缺失时静默降级，记忆功能本身不受影响。接口校验 TCP 对端、`Host`、`Origin`、`Sec-Fetch-Site`，POST 强制 `Content-Type: application/json`（跨站简单请求被挡在预检外）；非本机/跨站请求返回 403/415。没有 TCP 对端的内部请求（宿主 `dsh-app:` 分发）也要过 `Host`/`Origin` 校验，只额外允许 `app`/`dsh-app` 这类内部 Host 名。
+- 接口只认「TCP 对端是 loopback + 同源 Host/Origin」。**本机反向代理 / SSH 隧道不属于本机信任**：对端仍是 `127.0.0.1`、Host/Origin 也可能被改写成同源，接口没有 token/auth，无法区分。
+- 控制面文件（`_settings.json` / `_extract-state.json`）的 shell 直写拦截是 **best-effort**：只看命令/参数文本，绕过方式很多，不是强安全边界；更强的隔离请放在 DSH 沙箱/文件系统策略层。
 
 > 页面代码改动仍需**重启 DSH** 才会加载（DSH 不热更插件）；仅切换开关不需要。
 

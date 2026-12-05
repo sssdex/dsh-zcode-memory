@@ -359,6 +359,7 @@ window.__ModuleLoader__.load({
         const more = mode === 'more'
         if (more) setLoadingMore(true)
         else {
+          setLoadingMore(false)
           setFailure('')
           setSaved(false)
         }
@@ -405,7 +406,12 @@ window.__ModuleLoader__.load({
           if (!mounted.current || id !== reqRef.current) return
           setFailure(t('page.saveFailed', { message: errorText(error, t) }))
         }).finally(() => {
-          if (mounted.current) setPending(false)
+          if (mounted.current) {
+            setPending(false)
+            // toggle 递增了 reqRef，可能让在途 load-more 的 finally 变成 stale；
+            // 这里兜底复位，否则「加载更多」会永久停在“加载中…”。
+            setLoadingMore(false)
+          }
         })
       }
 

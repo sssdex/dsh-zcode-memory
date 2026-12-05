@@ -1145,3 +1145,27 @@ v1.1.0 发布后第二路（客户端/契约）复审发现两个 P2：
 同批收掉的 P3：本地跨端口 Origin（现在要求 host+port 与 Host 一致，`dsh-app:` 除外）、JSON `null` body 400、fs 错误码归一为 `write_failed`、`stateError` 本地化、折叠行悬空 `aria-controls`、正文 `<pre>` 键盘焦点、`startPending` 关闭分支落盘游标、README 旧措辞。
 
 `npm test` 仍 **27 套全绿**，新增空正文分页 / 跨端口 Origin / null body / 目录状态文件 / aria 目标 / 动态字典键断言。发布流程同 §27：commit → push main → tag v1.1.1 → push tag → `gh release create`（直连仍会 reset，走 2080 代理）。
+
+## 30. v1.1.2：第三轮复审收口（2026-12-05）
+
+三路只读复审（宿主/客户端/对抗）第三轮返回后合并的 P1/P2 补丁，均已加测试：
+
+| 发现 | 修法 |
+|---|---|
+| **P1 状态文件损坏/删除导致 off 开关 fail-open** | `readSettingsState` 增加 `missing`；启动时「存在但读不出/非法」→ `enabled:false`（fail-closed）；运行期 refresh 遇错保留上一次值；外部删除保留上一次选择；`refreshToggle` 发现变化也调用 `afterToggle`（跨进程撤/补授权、abort 在途抽取） |
+| **P1 `applyExtraction` 与 `withLock` 之间 TOCTOU** | 拿到锁后、每条 write 前重新读 `_settings.json`；关闭返回 `{written,disabled:true}`。关闭判定**只看开关，不看 abort**（已完成窗口随后 abort 仍须落盘） |
+| **P2 关闭期游标 5s 节流 → 5s 内重启仍补抽** | `session/event` 关闭分支每个事件落盘游标；`turn-stopping` 关闭分支无条件落盘；`startPending` 关闭分支也落盘 |
+| **P2 `writeEnabled/autoExtract=false` 被当成总开关关闭** | turn-stopping 拆开：只有 `!enabled` 推进/丢弃积压；只读/关抽取保留旧语义（只 return，不动游标） |
+| **P2 无 socket 请求无条件信任** | 不再 `if (!remote) return true`；无 socket 仍校验 Host/Origin/Sec-Fetch，只额外允许内部 Host `app`/`dsh-app` 与空 Host 的 loopback Origin |
+| **P2 嵌套同名标题取 basename 后覆盖** | 新增 `indexTitlesByRel`；标题先按 `rel` 查，再回退 basename |
+| **P2 shell 可绕过 `_settings.json` 守卫** | `SHELL_TOOLS` 参数文本含 `_settings.json` / `_extract-state.json` → deny（best-effort） |
+| **P2 client `loadingMore` 永久卡住** | `load('reset')` 与 `toggle` 的 finally 都复位 `loadingMore` |
+| **P3 `limit=0`** | 按未传处理（默认 200） |
+| **P3 `startPending` 过滤方向写反** | `filter(x => x.seq > cursorSeq)`（原为 `<=`） |
+| **P3 相对 `memoriesRoot` 守卫判不中** | 比较前 `resolve(settingsStatePath(c))` |
+
+README 同步补齐限制措辞：坏状态 fail-closed、跨进程 ≤1 秒写窗口、本机代理/隧道不算本机信任、shell 守卫 best-effort。
+
+注：`applyExtraction` 曾短暂加入 `signal?.aborted` 检查以拦截「关闭后连已完成窗口也不写」，导致 `backlog-state` 失败；已按语义移除（关闭只看开关），`startPending` 的 abort 监听保持不变。
+
+**发布**：commit → push main → tag `v1.1.2` → push tag → `gh release create`（直连会 SSL reset，走 2080 代理）。`npm test` 27 套全绿后执行。

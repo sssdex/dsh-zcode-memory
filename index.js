@@ -2166,27 +2166,31 @@ function settingsStatePath(cfg) {
   return join(expandHome(cfg.memoriesRoot), "_settings.json");
 }
 
-// 返回 { enabled, error }。error 是短码："" 正常/无文件，其余为
-// "symlink" / "not-file" / "too-large" / "invalid" / "read"——页面据此提示，
-// 不能把「读不出来」静默当成「没有偏好」。
+// 返回 { enabled, error, missing }。error 是短码："" 正常/无文件，其余为
+// "symlink" / "not-file" / "too-large" / "invalid" / "read"——页面据此提示。
+// missing 只在 ENOENT 时为 true：调用方要区分「从来没设置过」与「文件坏了」，
+// 不能把读失败静默当成「没有偏好」（否则一次坏文件会把关闭开关悄悄打开）。
 function readSettingsState(cfg) {
   const file = settingsStatePath(cfg);
   let text;
   try {
     const st = lstatSync(file);
-    if (st.isSymbolicLink()) return { enabled: null, error: "symlink" };
-    if (!st.isFile()) return { enabled: null, error: "not-file" };
-    if (st.size > SETTINGS_STATE_MAX_BYTES) return { enabled: null, error: "too-large" };
+    if (st.isSymbolicLink()) return { enabled: null, error: "symlink", missing: false };
+    if (!st.isFile()) return { enabled: null, error: "not-file", missing: false };
+    if (st.size > SETTINGS_STATE_MAX_BYTES) return { enabled: null, error: "too-large", missing: false };
     text = readFileSync(file, "utf8");
   } catch (e) {
-    return { enabled: null, error: e && e.code === "ENOENT" ? "" : "read" };
+    if (e && e.code === "ENOENT") return { enabled: null, error: "", missing: true };
+    return { enabled: null, error: "read", missing: false };
   }
   try {
     const parsed = JSON.parse(text);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { enabled: null, error: "invalid" };
-    return { enabled: typeof parsed.enabled === "boolean" ? parsed.enabled : null, error: "" };
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { enabled: null, error: "invalid", missing: false };
+    }
+    return { enabled: typeof parsed.enabled === "boolean" ? parsed.enabled : null, error: "", missing: false };
   } catch {
-    return { enabled: null, error: "invalid" };
+    return { enabled: null, error: "invalid", missing: false };
   }
 }
 
@@ -2208,6 +2212,20 @@ function writeSettingsState(cfg, enabled) {
   atomicWrite(file, `${JSON.stringify({ ...prev, version: 1, enabled: enabled === true }, null, 2)}\n`);
 }
 
+// 按「相对路径」建索引标题映射：子目录同名文件（a/topic.md 与 b/topic.md）不能
+// 都取 basename 的 Map（后一条会覆盖前一条），设置页标题会错。
+function indexTitlesByRel(md) {
+  const map = new Map();
+  const re = /^[ \t]*[-*][ \t]*\[(.+?)\]\((.+?\.md)\)/gm;
+  let m;
+  while ((m = re.exec(md))) {
+    const rel = String(m[2]).replace(/\\/g, "/").replace(/^\.\//, "");
+    if (!rel || rel.includes("..") || isAbsolute(rel)) continue;
+    map.set(rel.toLowerCase(), m[1].trim());
+  }
+  return map;
+}
+
 // 第一遍只 walk + stat（不读正文），按 mtime 倒序；翻页后只 parse 当前页，
 // 避免「上千条记忆时每次 GET 都把所有正文读一遍」。
 function scanSettingsIndex(cfg) {
@@ -2225,7 +2243,9 @@ function scanSettingsIndex(cfg) {
     }
     const files = [];
     walkMd(dir, files);
-    const titles = indexTitles(readText(join(dir, "MEMORY.md")));
+    const indexText = readText(join(dir, "MEMORY.md"));
+    const titles = indexTitles(indexText);
+    const titlesRel = indexTitlesByRel(indexText);
     for (const full of files) {
       let st;
       try {
@@ -2234,7 +2254,7 @@ function scanSettingsIndex(cfg) {
         continue;
       }
       if (st.isSymbolicLink() || !st.isFile()) continue;
-      entries.push({ full, dir, scope, workspace, workspaceId, mtimeMs: st.mtimeMs, titles });
+      entries.push({ full, dir, scope, workspace, workspaceId, mtimeMs: st.mtimeMs, titles, titlesRel });
       if (scope === "global") global += 1;
       else project += 1;
     }
@@ -2262,7 +2282,8 @@ function readSettingsPage(entries, offset, limit) {
       slug,
       // rel 是同一工作区内的唯一键（子目录可有同名文件）；客户端拿它做 React key。
       rel,
-      title: String(e.titles.get(slug.toLowerCase()) || rec.name || slug).slice(0, SETTINGS_TITLE_CAP),
+      // 先按 rel 查（子目录同名各取各的标题），再回退 basename/name/slug。
+      title: String(e.titlesRel?.get(rel.toLowerCase()) || e.titles.get(slug.toLowerCase()) || rec.name || slug).slice(0, SETTINGS_TITLE_CAP),
       name: String(rec.name || "").slice(0, SETTINGS_NAME_CAP),
       description: String(rec.description || "").slice(0, SETTINGS_DESC_CAP),
       type: String(rec.type || "").slice(0, SETTINGS_TYPE_CAP),
@@ -2284,7 +2305,9 @@ function parseSettingsPage(query) {
     return Number.isFinite(n) && n >= 0 ? n : d;
   };
   const offset = intOf(query.get("offset"), 0);
-  const limit = Math.min(SETTINGS_PAGE_MAX, Math.max(1, intOf(query.get("limit"), SETTINGS_PAGE_LIMIT)));
+  const rawLimit = intOf(query.get("limit"), SETTINGS_PAGE_LIMIT);
+  // limit=0 不是「只回一条」也不是「不限」，按未传处理（默认 200）。
+  const limit = Math.min(SETTINGS_PAGE_MAX, rawLimit > 0 ? rawLimit : SETTINGS_PAGE_LIMIT);
   return { offset, limit };
 }
 
@@ -2341,15 +2364,16 @@ function isLoopbackHostName(value) {
 // 目标：跨站网页无法盲 POST（CSRF），非 loopback 部署也不会把记忆正文暴露给远端。
 function trustedRequest(req) {
   const remote = req.socket?.remoteAddress;
-  // 没有 TCP 对端 = 宿主内部协议（dsh-app://）分发：进程内请求，直接信任。
-  if (!remote) return true;
-  if (!isLoopbackAddress(remote)) return false;
+  const internal = !remote;
+  // 没有 TCP 对端通常是宿主内部协议（dsh-app://）分发；但不能因此跳过 Host/Origin：
+  // UDS/命名管道/宿主适配层也可能没有 remoteAddress，必须继续校验。
+  if (!internal && !isLoopbackAddress(remote)) return false;
   const host = String(req.headers?.host ?? "").trim();
-  // 空 Host 只在已确认 loopback 对端时放行：远端伪造 Host 会先被上面的地址检查拦住。
   if (host !== "") {
     // Host 可能带端口、IPv6 方括号；0.0.0.0 是监听地址，不是可访问目标，拒绝。
-    const bare = host.replace(/:\d+$/, "");
-    if (!isLoopbackHostName(bare)) return false;
+    const bare = host.replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
+    // 内部协议可能用 app/dsh-app 作为 Host 名；公网 Host 一律拒绝。
+    if (!isLoopbackHostName(bare) && !(internal && (bare === "app" || bare === "dsh-app"))) return false;
   }
   const origin = String(req.headers?.origin ?? "").trim();
   if (origin !== "") {
@@ -2361,13 +2385,15 @@ function trustedRequest(req) {
         ok = true;
       } else if (u.protocol === "http:" || u.protocol === "https:") {
         // 同源必须 host + port 都对上；只比对 hostname 会让本机其他端口的网页
-        // （或恶意本地页面）也能盲 POST。
+        // （或恶意本地页面）也能盲 POST。内部协议没有 Host 时按 loopback 源放行。
         const hostName = String(host).replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
         const hostPort = (/^\[[^\]]+\]:(\d+)$/.exec(host) || /^[^:]+:(\d+)$/.exec(host) || [])[1] || "";
         const originPort = u.port || (u.protocol === "https:" ? "443" : "80");
         ok = isLoopbackHostName(u.hostname)
-          && (hostName === "" || (u.hostname.replace(/^\[|\]$/g, "").toLowerCase() === hostName.toLowerCase()))
-          && (hostPort === "" ? originPort === (u.protocol === "https:" ? "443" : "80") : hostPort === originPort);
+          && (internal && hostName === ""
+            ? true
+            : (hostName === "" || (u.hostname.replace(/^\[|\]$/g, "").toLowerCase() === hostName.toLowerCase()))
+              && (hostPort === "" ? originPort === (u.protocol === "https:" ? "443" : "80") : hostPort === originPort));
       }
     } catch {
       ok = false;
@@ -3703,6 +3729,9 @@ function isSubagentSession(session) {
 // 模型绕开 memory_save 直接写文件时，插件在 tools/post-execute 里补这两项：
 // 只做最小改动（缺什么补什么），正文与其它 frontmatter 字段原样保留；没有 frontmatter 的文件不猜字段。
 const STAMP_TOOLS = new Set(["write", "edit", "apply_patch"]);
+// 控制面文件（_settings.json / _extract-state.json）的 shell 直写是 best-effort 拦截：
+// 解析不了完整 shell 语义，但至少不让命令文本里出现这两个文件名。
+const SHELL_TOOLS = new Set(["bash", "shell", "exec", "pwsh", "powershell", "terminal", "run_command"]);
 
 // 从工具参数里收集候选路径：常见字段名 + apply_patch 的 `*** Add/Update File:` 行。
 function collectCandidatePaths(value, out, depth = 0, allowPatch = true) {
@@ -4012,14 +4041,30 @@ function registerSubagentGuard(ctx, readCfg) {
     const decision = await next();
     const c = readCfg();
     const name = String(exec?.name || "").toLowerCase();
-    if (!STAMP_TOOLS.has(name)) return decision;
+    if (!STAMP_TOOLS.has(name)) {
+      // shell 工具不能改控制面文件（best-effort：只看命令/参数文本）。
+      if (SHELL_TOOLS.has(name)) {
+        let raw = "";
+        try {
+          raw = typeof exec?.arguments === "string" ? exec.arguments : JSON.stringify(exec?.arguments || {});
+        } catch {
+          raw = String(exec?.arguments || "");
+        }
+        if (/_settings\.json|_extract-state\.json/.test(raw)) {
+          debugLog("deny shell write to control file", raw.slice(0, 300));
+          return { kind: "deny", reason: "开关/抽取状态文件由插件管理，拒绝通过 shell 改写。" };
+        }
+      }
+      return decision;
+    }
     const cwd = exec?.agent?.session?.header?.cwd;
     try {
       const roots = [expandHome(c.memoriesRoot)];
       // 开关状态文件不是记忆，但它在（grantScope=root 时的）可写根里；模型不能改它。
       // memoryWritePaths 只看 .md，这里单独按落点路径检查。
       try {
-        const settingsFile = settingsStatePath(c);
+        // 必须 resolve：memoriesRoot 可以是相对路径/含 ..，不解析会与候选绝对路径判不中。
+        const settingsFile = resolve(settingsStatePath(c));
         let rawArgs = exec?.arguments;
         if (typeof rawArgs === "string") rawArgs = JSON.parse(rawArgs);
         for (const p of collectCandidatePaths(rawArgs, new Set(), 0, name === "apply_patch")) {
@@ -4569,6 +4614,8 @@ function parseExtraction(raw, maxWrites = 2, { strict = false } = {}) {
   return out;
 }
 
+// 注意：这里不接收 signal，也不看 abort——「已完成模型窗口」即使在随后 abort 后也必须落盘；
+// 「关闭后不写」只靠 cfg + _settings.json 判断（见下方两处复查）。
 function applyExtraction(writes, cfg, cwd, sessionId) {
   if (!writes.length) return { written: 0 };
   // 兜底：开关在模型调用期间被关掉时，哪怕调用方已经拿到 writes，也绝不落盘。
@@ -4581,7 +4628,17 @@ function applyExtraction(writes, cfg, cwd, sessionId) {
   const readIndex = (mem) => (existsSync(mem) ? readUtf8Strict(mem) : "");
   return withLock(dir, async () => {
     let written = 0;
+    let disabled = false;
+    // 锁可能等了 10s；拿到锁后必须重新看开关，否则「等待期间被关闭」仍会写盘。
+    if (readSettingsState(cfg).enabled === false || !cfg.enabled || !cfg.writeEnabled) {
+      return { written: 0, disabled: true };
+    }
     for (const w of writes) {
+      // 逐条写前复查：POST 关闭可能发生在两条 write 之间。
+      if (readSettingsState(cfg).enabled === false || !cfg.enabled || !cfg.writeEnabled) {
+        disabled = true;
+        break;
+      }
       if (w.skip) {
         debugLog("extract skip", w.skip, `${w.op}:${w.target || w.title}`);
         continue;
@@ -4785,7 +4842,7 @@ function applyExtraction(writes, cfg, cwd, sessionId) {
       }
       written++;
     }
-    return { written };
+    return disabled ? { written, disabled: true } : { written };
   });
 }
 
@@ -5512,7 +5569,7 @@ function startPending(ctx, readCfg, agent, st) {
             capped = "disabled";
             ac.abort();
             st.cursorSeq = Math.max(st.cursorSeq, st.turnStartSeq || 0, ...st.items.map((x) => x.seq));
-            st.items = st.items.filter((x) => x.seq <= st.cursorSeq);
+            st.items = st.items.filter((x) => x.seq > st.cursorSeq);
             st.pending = null;
             const disabledCursor = mergedCursorMap(cc, info.sessionId, st.cursorSeq, info.createdAt);
             writeExtractState(cc, {
@@ -5732,7 +5789,8 @@ function registerAutoExtract(ctx, readCfg) {
       const st = sessionLog(session);
       const type = String(event?.type || "");
       // 总开关关闭期间：不缓冲对话，游标直接越过。这样重开后不会把关闭期间的
-      // 内容补抽成记忆；游标节流落盘，进程重启后 seed 也不会回填这段。
+      // 内容补抽成记忆。游标**每个事件都落盘**（不做 5s 节流）：5s 内重启/崩溃恢复
+      // 也必须保证 seed 回填不到关闭期的对话，这是隐私承诺。
       const cNow = readCfg();
       if (!cNow.enabled) {
         const seq = Number(event?.seq) || 0;
@@ -5743,8 +5801,7 @@ function registerAutoExtract(ctx, readCfg) {
         if (seq > st.cursorSeq) st.cursorSeq = seq;
         if (st.items.length) st.items = st.items.filter((x) => x.seq > st.cursorSeq);
         st.pending = null;
-        if (seq > 0 && Date.now() - (st.offPersistedAt || 0) > 5000) {
-          st.offPersistedAt = Date.now();
+        if (seq > 0) {
           const sid = session?.header?.id ?? session?.header?.sessionId;
           const cursorMap = mergedCursorMap(cNow, sid, st.cursorSeq, session?.header?.createdAt);
           if (cursorMap) {
@@ -5824,15 +5881,15 @@ function registerAutoExtract(ctx, readCfg) {
       const agent = payload?.agent;
       const session = agent?.session;
       if (!session) return;
-      // 关闭/只读/关抽取：不排抽取，并把游标越过本回合末尾（关闭期间的内容不补抽）。
-      if (!c.enabled || !c.writeEnabled || !c.autoExtract) {
+      // 总开关关闭：不排抽取，把游标越过本回合末尾并**无条件落盘**（每回合一次，
+      // 成本极低）；5s 内重启的 seed 也不会回填关闭期内容。
+      if (!c.enabled) {
         const st = sessionLog(session);
         const seq = Number(session.seq) || 0;
         if (seq > st.cursorSeq) st.cursorSeq = seq;
         if (st.items.length) st.items = st.items.filter((x) => x.seq > st.cursorSeq);
         st.pending = null;
-        if (seq > 0 && Date.now() - (st.offPersistedAt || 0) > 5000) {
-          st.offPersistedAt = Date.now();
+        if (seq > 0) {
           const sid = session.header?.id ?? session.header?.sessionId;
           const cursorMap = mergedCursorMap(c, sid, st.cursorSeq, session.header?.createdAt);
           if (cursorMap) {
@@ -5848,6 +5905,9 @@ function registerAutoExtract(ctx, readCfg) {
         }
         return;
       }
+      // writeEnabled / autoExtract 关闭不是「总开关关闭」：保留旧语义（缓冲留着，
+      // 重新打开后仍可抽取），不推进游标、不丢弃积压。
+      if (!c.writeEnabled || !c.autoExtract) return;
       if (typeof agent.whenIdle !== "function" || typeof agent.runMaintenance !== "function") return;
       // 子代理不单独抽记忆，避免把委派过程写进项目记忆。
       if (session.header?.origin === "subagent" || (session.header?.delegationDepth || 0) > 0) return;
@@ -6692,7 +6752,10 @@ export function apply(ctx, config) {
   // 注意：config 必须在每次 readCfg 时重新 normCfg——DSH 热更/测试会原地改这个对象，
   // 快照成 baseCfg 会让后续改动不可见（sandbox-grants 回归实测）。
   const settingsPathNow = () => settingsStatePath(normCfg(config));
-  const toggle = readSettingsState(normCfg(config));
+  const initial = readSettingsState(normCfg(config));
+  // 文件存在但读不出/非法：启动时按关闭处理（fail-closed，隐私开关不能因坏文件被打开），
+  // 页面会显示 stateError；只有 ENOENT（从未设置过）才跟随 profile。
+  const toggle = { enabled: initial.error ? false : initial.enabled, error: initial.error };
   const stateSig = () => {
     try {
       const st = lstatSync(settingsPathNow());
@@ -6701,8 +6764,19 @@ export function apply(ctx, config) {
       return "";
     }
   };
-  let lastSig = stateSig();
-  let lastCheck = Date.now();
+  // 先置空：apply 里「读状态」与「取 sig」之间若被另一进程写入，不能把新 sig 配上旧值。
+  let lastSig = "";
+  let lastCheck = 0;
+  // 开关变化后的即时副作用：撤/补 sandbox 授权、abort 在途抽取。函数声明会被提升，
+  // refreshToggle（跨进程看到变化时）与 POST 路径共用。
+  function afterToggle(enabled) {
+    try {
+      sandboxGrantRefreshHook?.(enabled);
+    } catch {
+      /* noop */
+    }
+    if (!enabled) abortActiveExtractions();
+  }
   const refreshToggle = (force) => {
     const now = Date.now();
     if (!force && now - lastCheck < 1000) return;
@@ -6710,9 +6784,25 @@ export function apply(ctx, config) {
     const sig = stateSig();
     if (sig === lastSig) return;
     const next = readSettingsState(normCfg(config));
-    toggle.enabled = next.enabled;
-    toggle.error = next.error;
+    const wasOff = toggle.enabled === false;
+    if (next.missing) {
+      // 从没设置过 → 跟随 profile；外部删除了已有文件 → 保持上一次的选择，
+      // 不能让「删文件」变成悄悄打开记忆。
+      if (lastSig === "") {
+        toggle.enabled = null;
+        toggle.error = "";
+      }
+    } else if (next.error) {
+      // 文件损坏/超限/不可读：保留上一次的有效值，只更新错误提示。
+      toggle.error = next.error;
+    } else {
+      toggle.enabled = next.enabled;
+      toggle.error = "";
+    }
     lastSig = sig;
+    const isOff = toggle.enabled === false;
+    // 另一个进程改了开关：本进程也要立刻撤/补授权并 abort 在途抽取。
+    if (isOff !== wasOff) afterToggle(!isOff);
   };
   const readCfg = () => {
     refreshToggle(false);
@@ -6720,15 +6810,6 @@ export function apply(ctx, config) {
     c.configEnabled = c.enabled;
     if (toggle.enabled === false) c.enabled = false;
     return c;
-  };
-  // 开关变化后的即时副作用：撤/补 sandbox 授权、abort 在途抽取。hook 缺失时静默。
-  const afterToggle = (enabled) => {
-    try {
-      sandboxGrantRefreshHook?.(enabled);
-    } catch {
-      /* noop */
-    }
-    if (!enabled) abortActiveExtractions();
   };
   // sessionLog 创建时要读持久化游标：这里记下本 profile 的状态文件路径。
   stateFileHint = extractStatePath(normCfg(config));
