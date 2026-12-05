@@ -442,7 +442,9 @@ function stripIndexMeta(text) {
   let s = String(text || "");
   if (s.charCodeAt(0) === 0xfeff) s = s.slice(1);
   s = s.replace(/^---\s*\r?\n[\s\S]*?\r?\n---\s*\r?\n?/, "");
-  return s.replace(/<!--[\s\S]*?-->/g, "");
+  // G4：只删顶层 HTML 注释（与原生 tcc / native 路径一致）。之前用整段正则会把
+  // 列表项缩进里的 `<!-- -->` 也删掉，而原生保留（marked 只把行首块当 html token）。
+  return stripTopLevelHtmlComments(s);
 }
 
 // `- [Title](slug.md) — hook` → `- Title — hook`：去掉模型用不上的文件名链接。
@@ -468,6 +470,8 @@ function formatBytesNative(n) {
 }
 
 // 原生只删「顶层」HTML 注释（marked 的 block html token），代码围栏里的 <!-- --> 保留。
+// G4：列表项缩进内的注释属于 item 内容（nested token），也不能删——用轻量状态机跟
+// 当前列表项的内容列：缩进 >= 内容列的注释行不是顶层。
 function stripTopLevelHtmlComments(text) {
   const s = String(text || "");
   if (!s.includes("<!--")) return s;
@@ -475,6 +479,7 @@ function stripTopLevelHtmlComments(text) {
   const NL = String.fromCharCode(10);
   const lines = s.split(NL);
   let fence = null;
+  let itemIndent = -1;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     // 围栏只认 0-3 空格缩进（4+ 空格是代码块，里面的 <!-- 不能被当注释）。
@@ -492,7 +497,13 @@ function stripTopLevelHtmlComments(text) {
       out.push(line);
       continue;
     }
-    if (/^ {0,3}<!--/.test(line)) {
+    const indent = (line.match(/^ */) || [""])[0].length;
+    // 列表项起始行：记录内容列（marker + 空格后的缩进）。子项的 marker 也算。
+    const lm = /^(\s*)([-*+]|\d+[.)])\s+/.exec(line);
+    if (lm) itemIndent = lm[0].length;
+    else if (line.trim() && itemIndent > 0 && indent < itemIndent) itemIndent = -1;
+    const insideItem = itemIndent > 0 && indent >= itemIndent;
+    if (/^ {0,3}<!--/.test(line) && !insideItem) {
       if (line.includes("-->")) {
         const kept = line.replace(/<!--[\s\S]*?-->/g, "");
         if (kept.trim()) out.push(kept);
