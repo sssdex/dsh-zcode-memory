@@ -21,6 +21,8 @@ const PLANTED = [
   "- [Alpha](alpha.md) — alpha hook",
   "  <!-- indented inside item -->",
   "- [Beta](beta.md) — beta hook",
+  "  - [Nested](nested.md) — nested hook",
+  "  <!-- after sublist, still inside Beta -->",
   "<!--",
   "block top",
   "-->",
@@ -76,6 +78,8 @@ for (const style of ["plugin", "native"]) {
   check(!text.includes("top-level comment"), `${style}: top-level comment must be stripped`, text.slice(0, 300));
   check(!text.includes("block top"), `${style}: multi-line top-level comment must be stripped`);
   check(text.includes("indented inside item"), `${style}: indented comment inside a list item must be kept`);
+  // 复查 P3：子列表结束后缩进回到父项内容列，这条注释属于父项，不能被当顶层删掉。
+  check(text.includes("after sublist, still inside Beta"), `${style}: comment after a nested sublist must stay in the parent item`);
   check(text.includes("Alpha") && text.includes("Beta") && text.includes("Gamma"), `${style}: entries lost`);
   check(text.includes("Delta"), `${style}: unclosed comment must not swallow later lines`, text.slice(-300));
 }

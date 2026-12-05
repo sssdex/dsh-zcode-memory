@@ -19,8 +19,9 @@ const check = (cond, msg, extra) => {
   if (!cond) fails.push(msg + (extra !== undefined ? ` :: ${JSON.stringify(extra).slice(0, 400)}` : ""));
 };
 
-async function runScenario({ overrides = {}, toolCount, toolText = (i) => `TOOL-${i}`, userText, userTexts }) {
+async function runScenario({ overrides = {}, toolCount, toolText = (i) => `TOOL-${i}`, userText, userTexts, dateJumpMs }) {
   const users = Array.isArray(userTexts) ? userTexts : userText ? [userText] : [];
+  const realNow = Date.now;
   const root = mkdtempSync(join(tmpdir(), "zcm-winroot-"));
   const cwd = mkdtempSync(join(tmpdir(), "zcm-wincwd-"));
   const seen = [];
@@ -37,6 +38,8 @@ async function runScenario({ overrides = {}, toolCount, toolText = (i) => `TOOL-
       stream: async function* (opts) {
         const text = (opts.messages || []).map((m) => (m.content || []).map((b) => b.text || "").join("")).join("\n");
         seen.push({ prompt: text, system: String(opts.system || "") });
+        // 模拟「每窗耗时超过 300s 总时限」：第一窗后把时钟拨快，触发 deadline 分支。
+        if (dateJumpMs && seen.length === 1) Date.now = () => realNow() + dateJumpMs;
         yield { type: "text-delta", text: JSON.stringify({ writes: [] }) };
         yield { type: "finish", reason: { kind: "stop" } };
       },
@@ -91,6 +94,7 @@ async function runScenario({ overrides = {}, toolCount, toolText = (i) => `TOOL-
   }
   const stFile = join(root, "_extract-state.json");
   const state = existsSync(stFile) ? JSON.parse(readFileSync(stFile, "utf8")) : null;
+  Date.now = realNow;
   try {
     rmSync(root, { recursive: true, force: true });
     rmSync(cwd, { recursive: true, force: true });
@@ -131,21 +135,21 @@ try {
   check(tail.prompt.includes("RESULT-30"), "tail tool result must survive", tail.prompt.slice(-300));
   check(tail.prompt.includes("pnpm release"), "latest user message must survive");
 
-  // 3. 超预算：maxChars 小 + 30 条 600 字符工具输出，prompt 仍不爆且保留末尾。
+  // 3. 超预算：maxChars 小 + 30 条 600 字符工具输出。G1 复查后改为「前缀优先、绝不省略」：
+  //    第一窗只带得下前若干条，余下由续抽继续；所有窗口合计覆盖全部消息，游标到末条。
   const budget = await runScenario({
     overrides: { autoExtractMaxChars: 12000, autoExtractToolChars: 1000, autoExtractToolAgent: false },
     toolCount: 30,
     toolText: (i) => `${String(i).padStart(2, "0")}-` + "x".repeat(600),
     userText: "请记住这个项目的发布命令是 pnpm release，产物在 dist 目录。",
   });
-  check(budget.calls >= 1, "budget scenario should call llm");
-  check(
-    budget.prompt.length <= 12000 + 1000,
-    `prompt length ${budget.prompt.length} exceeds autoExtractMaxChars + toolChars`,
-  );
+  check(budget.calls >= 2, `budget scenario should continue (calls=${budget.calls})`);
+  check(budget.prompt.length <= 12000 + 1000, `prompt length ${budget.prompt.length} exceeds autoExtractMaxChars + toolChars`);
   check(budget.prompt.includes("pnpm release"), "user message survives budget trimming");
-  check(/省略|已截断/.test(budget.prompt), "omission note present when trimmed", budget.prompt.slice(-200));
-  check(budget.prompt.includes("30-"), "newest tail tool result kept under budget", budget.prompt.slice(-400));
+  check(budget.prompt.includes("01-"), "prefix must start from the oldest unextracted message", budget.prompt.slice(0, 400));
+  check(/只带前|已截断/.test(budget.prompt), "truncation/deferral note present when trimmed", budget.prompt.slice(-200));
+  check(budget.prompts.at(-1).includes("30-"), "continuation must eventually cover the newest tail", budget.prompts.at(-1).slice(-400));
+  check(budget.state?.cursorBySession?.["sess-win"]?.seq === budget.lastSeq, "continuation must reach the tail", budget.state?.cursorBySession?.["sess-win"]);
 
   // 4. 单条用户消息超过对话净预算：不得整条静默丢掉（v0.11 第一版会丢）。
   const longUser = await runScenario({
@@ -157,7 +161,8 @@ try {
   check(longUser.prompt.includes("LONGUSER-MARK"), "long user message must not be dropped", longUser.prompt.slice(-200));
   check(/用户消息已截断/.test(longUser.prompt), "long user message should be marked truncated", longUser.prompt.slice(-200));
 
-  // 5. 多用户积压 + 预算紧张：每条用户消息都要留下痕迹（尾部优先不能吃光旧用户消息）。
+  // 5. 多用户积压 + 预算紧张：G1 复查后按前缀续抽——每条用户消息最终都要被覆盖
+  //    （不要求同一条 prompt 里；旧版「单窗口内全部用户消息」在 200 字符净预算下不可能）。
   const users = Array.from({ length: 6 }, (_, i) => `U${i + 1}: ` + "乙".repeat(800));
   const multi = await runScenario({
     overrides: { autoExtractMaxChars: 3000, autoExtractToolAgent: false },
@@ -165,10 +170,11 @@ try {
     toolText: (i) => `T${i}`,
     userTexts: users,
   });
-  check(multi.calls >= 1, "multi-user scenario should call llm");
-  for (let i = 1; i <= 6; i++) check(multi.prompt.includes(`U${i}:`), `user message U${i} dropped`, multi.prompt.slice(0, 400));
-  const marks = multi.prompt.split("用户消息已截断").length - 1;
-  check(marks === 6, `each old user message should carry its truncation mark (got ${marks})`);
+  check(multi.calls >= 2, `multi-user scenario should continue (calls=${multi.calls})`);
+  const multiJoined = multi.prompts.join("\n---\n");
+  for (let i = 1; i <= 6; i++) check(multiJoined.includes(`U${i}:`), `user message U${i} dropped`, multiJoined.slice(0, 400));
+  check(/用户消息已截断/.test(multiJoined), "long user messages should be marked truncated");
+  check(multi.state?.cursorBySession?.["sess-win"]?.seq === multi.lastSeq, "multi-user backlog must be fully covered");
 
   // 6. G1：100 条消息单回合、无新回合 → 同一 idle 内续抽，游标覆盖末条，无中间缺口。
   const huge = await runScenario({
@@ -184,6 +190,38 @@ try {
   for (let i = 1; i <= 99; i++) if (!joined.includes(`RESULT-${i}`)) missing.push(i);
   check(missing.length === 0, `continuation must not leave gaps (missing ${JSON.stringify(missing.slice(0, 10))})`);
   check(huge.prompts.at(-1).includes("RESULT-99"), "last window must contain the newest message", huge.prompts.at(-1).slice(-300));
+
+  // 7. 触到 300s 总时限：剩余区间记为 backlog（游标停在已覆盖处，不伪造「已抽」）。
+  const stalled = await runScenario({
+    overrides: { autoExtractMaxMessages: 10, autoExtractToolAgent: false },
+    toolCount: 29,
+    toolText: (i) => `RESULT-${i}`,
+    userText: "这次要记住很多东西：把发布命令和产物目录都记下来。",
+    dateJumpMs: 400000,
+  });
+  check(stalled.calls === 1, `deadline should stop after the first window (calls=${stalled.calls})`);
+  check(stalled.state?.lastOutcome === "backlog", "deadline must be recorded as backlog", stalled.state?.lastOutcome);
+  check(stalled.state?.backlogCount === 20, `backlog count should be 20 (got ${stalled.state?.backlogCount})`);
+  check(
+    stalled.state?.cursorBySession?.["sess-win"]?.seq === 11,
+    "cursor must stop at the last covered message (10 messages)",
+    stalled.state?.cursorBySession?.["sess-win"],
+  );
+
+  // 8. 500 条单回合：缓冲不再按 3× 窗口裁剪（坏消息是没有抽就丢 356 条），
+  //    续抽在 12 窗内覆盖全部消息且没有 dropped。
+  const monster = await runScenario({
+    toolCount: 499,
+    toolText: (i) => `RESULT-${i}`,
+    userText: "超长工具回合：把所有验证过的结论都记下来。",
+  });
+  check(monster.calls >= 10 && monster.calls <= 12, `long turn should use 10-12 windows (calls=${monster.calls})`);
+  check(monster.state?.cursorBySession?.["sess-win"]?.seq === monster.lastSeq, "500-message turn cursor must reach tail");
+  check(
+    (monster.state?.droppedUnextracted || 0) === 0,
+    "buffer cap must not drop unextracted current-turn messages",
+    monster.state?.droppedUnextracted,
+  );
 } finally {
   /* 清理在各 scenario 内完成 */
 }

@@ -422,7 +422,8 @@ function findProjectDirInfo(base, cwd, identity, ancestorLookup = true) {
 }
 
 function findProjectDir(base, cwd, identity) {
-  return findProjectDirInfo(base, cwd, identity)?.dir || null;
+  // 默认与全局默认一致（精确哈希）：这个包装只给「明确要旧行为」的调用点用。
+  return findProjectDirInfo(base, cwd, identity, false)?.dir || null;
 }
 
 function scopes(root, cwd, cfg) {
@@ -504,7 +505,9 @@ function stripTopLevelHtmlComments(text) {
   const NL = String.fromCharCode(10);
   const lines = s.split(NL);
   let fence = null;
-  let itemIndent = -1;
+  // 列表项内容列栈：父项在子项结束后仍要记住自己的内容列，否则 `- a` → `  - b` →
+  // `  <!-- c -->` 这种「回到父项」的注释会被误判为顶层删掉（复查 P3）。
+  const itemStack = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     // 围栏只认 0-3 空格缩进（4+ 空格是代码块，里面的 <!-- 不能被当注释）。
@@ -523,11 +526,16 @@ function stripTopLevelHtmlComments(text) {
       continue;
     }
     const indent = (line.match(/^ */) || [""])[0].length;
-    // 列表项起始行：记录内容列（marker + 空格后的缩进）。子项的 marker 也算。
     const lm = /^(\s*)([-*+]|\d+[.)])\s+/.exec(line);
-    if (lm) itemIndent = lm[0].length;
-    else if (line.trim() && itemIndent > 0 && indent < itemIndent) itemIndent = -1;
-    const insideItem = itemIndent > 0 && indent >= itemIndent;
+    if (lm) {
+      // 新列表项：先关掉缩进比它深的项，再压入自己的内容列。
+      while (itemStack.length && lm[1].length < itemStack[itemStack.length - 1]) itemStack.pop();
+      itemStack.push(lm[0].length);
+    } else if (line.trim()) {
+      // 普通行缩进退到当前项之外 → 关闭该项（空行不关闭，宽松列表语义）。
+      while (itemStack.length && indent < itemStack[itemStack.length - 1]) itemStack.pop();
+    }
+    const insideItem = itemStack.length > 0 && indent >= itemStack[itemStack.length - 1];
     if (/^ {0,3}<!--/.test(line) && !insideItem) {
       if (line.includes("-->")) {
         const kept = line.replace(/<!--[\s\S]*?-->/g, "");
@@ -1061,20 +1069,32 @@ function renderMemory({ name, description, type, body, sessionId }) {
 
 // flow map 的顶层逗号切分：尊重引号与 []/{} 嵌套。
 // 直接 split(",") 会把 `{type: user, tags: [a, b]}` 切成半截列表，产出非法 YAML。
+// 引号只在「值的起始位置」（行首 / `:` / `,` 之后）才算开引号：plain scalar 里的撇号
+// （`O'Neil`、`it's`）不是引号，否则后续逗号不再切分，键被合并成一行、YAML 变非法（复查 P1）。
 function splitFlowPairs(s) {
   const out = [];
   let depth = 0;
   let quote = "";
   let cur = "";
+  let lastSig = "";
   for (const ch of String(s || "")) {
     if (quote) {
       cur += ch;
-      if (ch === quote) quote = "";
+      if (ch === quote) {
+        quote = "";
+        lastSig = ch;
+      }
       continue;
     }
     if (ch === '"' || ch === "'") {
-      quote = ch;
+      // 只在值开头（前一有效字符是 : 或 , 或还没出现）当引号。
+      if (lastSig === "" || lastSig === ":" || lastSig === ",") {
+        quote = ch;
+        cur += ch;
+        continue;
+      }
       cur += ch;
+      lastSig = ch;
       continue;
     }
     if (ch === "[" || ch === "{") depth++;
@@ -1082,9 +1102,11 @@ function splitFlowPairs(s) {
     if (ch === "," && depth === 0) {
       out.push(cur);
       cur = "";
+      lastSig = ",";
       continue;
     }
     cur += ch;
+    if (ch.trim()) lastSig = ch;
   }
   if (cur.trim()) out.push(cur);
   return out;
@@ -2353,6 +2375,8 @@ function registerWriteTools(ctx, readCfg) {
               lastCwd: { type: "string" },
               droppedUnextracted: { type: "number" },
               droppedThroughSeq: { type: "number" },
+              backlogCount: { type: "number" },
+              backlogThroughSeq: { type: "number" },
               lastWrites: {
                 type: "array",
                 items: {
@@ -2409,6 +2433,8 @@ function registerWriteTools(ctx, readCfg) {
         lastCwd: String(ex.lastCwd || ""),
         droppedUnextracted: Number(ex.droppedUnextracted) || 0,
         droppedThroughSeq: Number(ex.droppedThroughSeq) || 0,
+        backlogCount: Number(ex.backlogCount) || 0,
+        backlogThroughSeq: Number(ex.backlogThroughSeq) || 0,
         lastWrites,
         lastPoison: {
           throughSeq: Number(poison?.throughSeq) || 0,
@@ -2437,6 +2463,8 @@ function registerWriteTools(ctx, readCfg) {
         bits2.push(`毒丸区间 seq≤${extract.lastPoison.throughSeq} @ ${localStamp(extract.lastPoison.at)}`);
       }
       if (extract.droppedUnextracted > 0) bits2.push(`已丢弃 ${extract.droppedUnextracted} 条未抽取`);
+      // G1 复查：触到续抽上限/时限后剩下的区间是「还没抽」而不是「已抽」——必须能看见。
+      if (extract.backlogCount > 0) bits2.push(`还有 ${extract.backlogCount} 条积压待续抽（seq≤${extract.backlogThroughSeq}，下回合/重启后继续）`);
       if (extract.lastCwd) bits2.push(`cwd=${extract.lastCwd}`);
       const last = bits2.join("；") || "尚无抽取记录";
       return {
@@ -2995,17 +3023,22 @@ function stampFrontmatter(text, sessionId) {
     // flow 映射 / 行内标量 / block scalar 指示符：不猜结构。
     if (rest && !rest.startsWith("#")) {
       // G5：窄支持「单行 flow map + 值全是标量」——展开成块式后继续补戳。
-      // 嵌套（[]/{}）、空值、YAML 指示符（| > & * !）、注释、多行 flow 仍整文件跳过。
-      const flow = /^\{([\s\S]*)\}$/.exec(rest);
+      // 嵌套（[]/{}）、空值、YAML 指示符（| > & * !）、注释、多行 flow、重复键仍整文件跳过。
+      // 行尾注释（`{a: b} # note`）允许：注释不进入展开结果。
+      const flow = /^\{([\s\S]*)\}(?:[ \t]+#.*)?$/.exec(rest);
       if (!flow) return null;
       const pairs = splitFlowPairs(flow[1])
         .map((p) => p.trim())
         .filter(Boolean);
       if (!pairs.length) return null;
       const rePair = /^([A-Za-z_][\w.-]*)[ \t]*:(?=[ \t]|$)/;
+      const seenKeys = new Set();
       for (const p of pairs) {
         const m = rePair.exec(p);
         if (!m) return null;
+        // 重复键本来就是非法 YAML：不猜“保留哪一个”，整文件跳过。
+        if (seenKeys.has(m[1])) return null;
+        seenKeys.add(m[1]);
         const v = p.slice(m[0].length).trim();
         if (!v || /^[[{|>&*!]/.test(v)) return null;
       }
@@ -3337,12 +3370,18 @@ function trimSessionLog(st, maxMessages, maxChars) {
     dropped(st.items.splice(i, 1)[0]);
     return true;
   };
+  const hardCap = maxMessages * EXTRACT_CURRENT_TURN_FACTOR;
+  // 第一段：已抽取的消息永不再用，先清到窗口大小（整条 buffer 不必为此留 12×）。
   while (st.items.length > maxMessages) {
     if (drop("tool", "extracted") || drop("assistant", "extracted") || drop("user", "extracted")) continue;
+    break;
+  }
+  // 第二段：未抽取积压最多保留 hardCap 条（=续抽上限 12 窗）。之前按 1× 窗口裁剪，
+  // 长回合/恢复积压会在还没抽之前就丢掉，而游标随后越过 → 永久漏抽（复查 P1）。
+  // 超出 hardCap 才从非当前回合的最老消息开始记账丢弃。
+  while (st.items.length > hardCap) {
     if (drop("tool", "older") || drop("assistant", "older") || drop("user", "older")) continue;
-    if (st.items.length > maxMessages * 3) {
-      if (drop("tool", "current") || drop("assistant", "current") || drop("user", "current")) continue;
-    }
+    if (drop("tool", "current") || drop("assistant", "current") || drop("user", "current")) continue;
     break;
   }
   let total = st.items.reduce((n, x) => n + x.text.length, 0);
@@ -3354,7 +3393,7 @@ function trimSessionLog(st, maxMessages, maxChars) {
     if (i < 0) i = st.items.findIndex((x) => x.role === "user" && x.turn < st.turn);
     if (i < 0) {
       const cur = st.items.filter((x) => x.turn === st.turn).reduce((n, x) => n + x.text.length, 0);
-      if (cur <= maxChars * 3) break;
+      if (cur <= maxChars * EXTRACT_CURRENT_TURN_CHARS_FACTOR) break;
       i = st.items.findIndex((x) => x.role === "tool" && x.turn === st.turn);
       if (i < 0) i = st.items.findIndex((x) => x.role === "assistant" && x.turn === st.turn);
     }
@@ -3373,9 +3412,14 @@ function trimSessionLog(st, maxMessages, maxChars) {
 // - 没有游标（插件首次接管一段已有历史）：只回看最近一窗，避免把陈年历史全送进模型。
 function seedLogFromHistory(st, session, cfg) {
   if (st.seeded) return;
-  st.seeded = true;
-  const seedEnd = Number(session?.firstLiveSeq) || 0;
+  const header = session?.header || {};
+  const inherited = Number(session?.inheritedEventCount) || 0;
+  const firstLive = Number(session?.firstLiveSeq) || 0;
+  // 没有 firstLiveSeq 时，只要已有持久化游标，仍把整段持久化日志当 seed（后面用游标切区间）；
+  // 否则旧版 DSH 上 G2 会静默失效（复查 P3）。没有游标又没有 firstLiveSeq 就无从判断。
+  const seedEnd = firstLive > 0 ? firstLive : st.cursorSeq > 0 ? Number(session?.seq) || 0 : 0;
   if (!(seedEnd > 0) || typeof session?.snapshotEvents !== "function") return;
+  st.seeded = true;
   let events;
   try {
     events = session.snapshotEvents(0, seedEnd);
@@ -3389,7 +3433,12 @@ function seedLogFromHistory(st, session, cfg) {
   };
   const maxMessages = cfg.autoExtractMaxMessages;
   let from = st.cursorSeq > 0 ? st.cursorSeq : 0;
-  if (!(st.cursorSeq > 0)) {
+  // fork 子会话：seed 段含父会话完整前缀，父会话已经抽过——只补自己一截（inherited 之后），
+  // 否则同一项目记忆会被重复抽取（复查 P2-C）。inherited 是「继承前缀长度」，child 自己的
+  // 事件从 seq === inherited 开始，所以 from = inherited - 1（保留 seq >= inherited）。
+  const forkCut = header.isSeeded ? inherited : 0;
+  if (forkCut > 0) from = Math.max(from, forkCut - 1);
+  if (!(from > 0)) {
     let count = 0;
     for (let i = events.length - 1; i >= 0; i--) {
       if (!recognized(events[i])) continue;
@@ -3405,11 +3454,15 @@ function seedLogFromHistory(st, session, cfg) {
     try {
       const type = String(ev?.type || "");
       const seq = Number(ev?.seq) || 0;
-      if (seq <= from) continue;
       if (type === "turn/start") {
+        // 即使 seq <= from 也要应用：游标可能落在回合中间，不恢复 st.turn 会把后面的用户消息
+        // 记到 turn 0，导致 userScore 缺失、整轮被误判 short-prose 跳过（复查 P2-2）。
         st.turn = Number(ev.data?.turn) || st.turn;
         st.turnStartSeq = seq || st.turnStartSeq;
-      } else if (type === "user/message") {
+        continue;
+      }
+      if (seq <= from) continue;
+      if (type === "user/message") {
         if (ev.data?.source?.kind !== "user") continue;
         const text = contentText(ev.data?.content);
         if (!text) continue;
@@ -3443,26 +3496,33 @@ function seedLogFromHistory(st, session, cfg) {
     }
   }
   if (!seeded.length) return;
-  // 与重启后先到的 live 事件合并：seed 段 seq 一定更小，前置后按 seq 排一次。
-  if (st.items.length) st.items = [...seeded, ...st.items].sort((a, b) => a.seq - b.seq);
-  else st.items = seeded;
+  // 与重启后先到的 live 事件合并：按 seq 去重（没有 firstLiveSeq 时 seedEnd 会覆盖 live 段，
+  // 同一条可能两边都有），再按 seq 排序。
+  const bySeq = new Map();
+  for (const x of st.items) bySeq.set(x.seq, x);
+  for (const x of seeded) bySeq.set(x.seq, x);
+  st.items = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+  // 与 live 路径同口径：trimSessionLog 已把未抽取积压放宽到 12× 窗口，不再按 1 窗裁。
   trimSessionLog(st, maxMessages, cfg.autoExtractMaxChars);
   debugLog("extract seeded history", { events: seeded.length, from, cursor: st.cursorSeq });
 }
 
-// 抽取 prompt 的对话部分：预算内优先保住「最新用户消息 + 其后内容」（v0.11 长回合），
-// 再保住其余用户消息，最后才用剩余预算按「最早未抽取优先」补中段工具结果。
-// 直接 slice(-N) 会把本回合早期的工具结果整段丢掉；反过来只保留前缀又会丢掉用户最后的
-// 问题与其后的工具结论。单条非用户消息先按 2k 截断，避免一次巨型工具输出吃光预算。
-// maxChars 是**对话部分的净预算**（manifest / system / 固定文案已由调用方扣除）；
-// 省略说明行的长度也预先从预算里扣，避免「说明行不计预算」导致实际 prompt 超限。
+// 抽取 prompt 的对话部分：**前缀优先、绝不省略整条**（G1 复查 P1）。
+// 返回 { text, used }：used 是真正进入 prompt 的前缀条数——游标只能推进到 used 的末条。
+// 旧版「尾部优先 + 整条丢弃」会让被省掉的消息永久漏抽（游标照常越过）。现在超预算时
+// 只截断当前条并在此收尾，余下消息留给下一次续抽窗口，游标按 used 推进。
 const TRANSCRIPT_LINE_CAP = 2000;
 const TRANSCRIPT_CAP_MARK = "…（中段已截断）…";
 // G1 积压续抽的边界：一次 idle 的 maintenance 内最多跑几个窗口、总时长多少。
 // 必须在同一个 runMaintenance 里循环——跨 job 续接会让 headless 在两次 maintenance
 // 之间观察到 idle 直接退出（whenIdle 只等 activityDone 恒定），尾段照样丢。
-const EXTRACT_CONTINUATION_MAX_PASSES = 6;
-const EXTRACT_CONTINUATION_DEADLINE_MS = 180000;
+const EXTRACT_CONTINUATION_MAX_PASSES = 12;
+const EXTRACT_CONTINUATION_DEADLINE_MS = 300000;
+// 缓冲上限（复查 P2）：窗口 48 时若只留 3×=144 条，500 条的长回合会在首次抽取前就丢掉
+// 356 条头部（还没抽过却已删除）。当前回合的**未抽取**消息放宽到 12× 窗口（=12 窗续抽），
+// 超出才记账丢弃；更老的回合仍按 3× 保守裁剪。
+const EXTRACT_CURRENT_TURN_FACTOR = 12;
+const EXTRACT_CURRENT_TURN_CHARS_FACTOR = 6;
 // 超长单条（通常是助手长文本；工具结果入缓冲时已被截到 2000）保留头 + 尾：
 // 命令退出码、`Error:`、总结行都在尾部，只留头会把结论切掉。
 function capTranscriptLine(line, cap = TRANSCRIPT_LINE_CAP) {
@@ -3477,53 +3537,40 @@ function buildTranscript(items, maxChars) {
   const fmt = (x) => `[${x.role === "user" ? "用户" : x.role === "tool" ? "工具" : "助手"}] ${x.text}`;
   const lines = items.map(fmt);
   const total = lines.reduce((n, l) => n + l.length + 1, 0);
-  if (total <= maxChars) return lines.join("\n");
-  const note = `\n（本回合共 ${items.length} 条消息，按 ${maxChars} 字符预算省略了部分工具输出/助手说明；用户消息只截断不省略）`;
-  let budget = Math.max(0, maxChars - note.length);
-  const kept = new Map();
-  const capped = lines.map((line, i) => (items[i].role === "user" ? line : capTranscriptLine(line)));
-  // 第一步：所有用户消息都保留。用户消息整条被丢 = 游标照常前进、事实永久漏抽，
-  // 所以先按条平分额度（每条至少留几个字符 + …），再谈尾段/中段。
-  const userIdx = [];
-  for (let i = 0; i < items.length; i++) if (items[i].role === "user") userIdx.push(i);
-  if (userIdx.length) {
-    const sum = userIdx.reduce((n, i) => n + lines[i].length + 1, 0);
-    let share = sum > budget ? Math.max(2, Math.floor(budget / userIdx.length)) : Infinity;
-    for (const i of userIdx) {
-      let text = capped[i];
-      if (text.length + 1 > share) {
-        const avail = Math.max(1, share - 1);
-        const suffix = "…（用户消息已截断）";
-        text =
-          avail > suffix.length + 8
-            ? `${text.slice(0, avail - suffix.length)}${suffix}`
-            : `${text.slice(0, Math.max(1, avail - 1))}…`;
-      }
-      kept.set(i, text);
-      budget -= text.length + 1;
-      if (budget < 0) budget = 0;
+  if (total <= maxChars) return { text: lines.join("\n"), used: items.length };
+  const noteFor = (used) =>
+    `\n（本回合/积压共 ${items.length} 条消息，按 ${maxChars} 字符预算本次只带前 ${used} 条；` +
+    `余下 ${items.length - used} 条由续抽继续，不会丢）`;
+  // 预留说明行（used 越小时「余下」位数越多，多留 4 字符）。
+  let budget = Math.max(0, maxChars - noteFor(items.length).length - 4);
+  const out = [];
+  let used = 0;
+  const USER_CUT = "…（用户消息已截断）";
+  const LINE_CUT = "…（已截断）";
+  for (let i = 0; i < items.length; i++) {
+    const line = items[i].role === "user" ? lines[i] : capTranscriptLine(lines[i]);
+    const need = line.length + 1;
+    if (need <= budget) {
+      out.push(line);
+      budget -= need;
+      used = i + 1;
+      continue;
     }
+    // 放不下：截断当前条（保留一部分，游标可以安全越过它），然后收尾。
+    const cut = items[i].role === "user" ? USER_CUT : LINE_CUT;
+    const avail = Math.max(0, budget - 1);
+    if (avail > cut.length + 8) {
+      out.push(`${line.slice(0, avail - cut.length)}${cut}`);
+      used = i + 1;
+    } else if (!out.length) {
+      // 第一条就超预算：保证至少带一条，宁可只剩标记（否则 used=0 会让窗口永远原地打转）。
+      out.push(`${line.slice(0, Math.max(0, budget - 1 - cut.length))}${cut}`);
+      used = 1;
+    }
+    break;
   }
-  // 第二步：尾部优先（最新用户消息之后的非用户消息，从最新往回），再补更早的中段。
-  // 没有用户消息时也从最新往回——否则末条（通常正是结论）永远选不中。
-  let lastUser = -1;
-  for (let i = 0; i < items.length; i++) if (items[i].role === "user") lastUser = i;
-  const order = [];
-  if (lastUser >= 0) {
-    for (let i = items.length - 1; i > lastUser; i--) order.push(i);
-    for (let i = lastUser - 1; i >= 0; i--) if (items[i].role !== "user") order.push(i);
-  } else {
-    for (let i = items.length - 1; i >= 0; i--) order.push(i);
-  }
-  for (const i of order) {
-    if (budget <= 0) break;
-    const line = capped[i];
-    if (line.length + 1 > budget) continue;
-    kept.set(i, line);
-    budget -= line.length + 1;
-  }
-  const out = [...kept.keys()].sort((a, b) => a - b).map((i) => kept.get(i));
-  return out.join("\n") + note;
+  if (!used) used = Math.min(1, items.length);
+  return { text: out.join("\n") + noteFor(used), used };
 }
 
 // 一次轻量模型调用：把 chunks 拼成文本（以及本轮的工具调用）。
@@ -4413,7 +4460,9 @@ async function runExtraction(ctx, cfg, selection, items, info) {
   const dialogueReserve = Math.min(2000, Math.floor(cfg.autoExtractMaxChars / 2));
   const manifest = trimManifestText(fullManifest, Math.max(0, cfg.autoExtractMaxChars - overhead - dialogueReserve));
   const transcriptBudget = Math.max(200, cfg.autoExtractMaxChars - manifest.length - overhead);
-  const transcript = buildTranscript(items, transcriptBudget);
+  const { text: transcript, used } = buildTranscript(items, transcriptBudget);
+  // 游标只能推进到真正进入 prompt 的前缀末条（used 条）——否则被截掉/忽略的消息永久漏抽。
+  const coveredSeq = used > 0 ? items[Math.min(used, items.length) - 1].seq : 0;
   const basePrompt = `## 已有记忆\n${manifest || "（空）"}\n\n## 本回合对话\n${transcript}`;
   let writes;
   if (cfg.autoExtractToolAgent) {
@@ -4447,8 +4496,8 @@ async function runExtraction(ctx, cfg, selection, items, info) {
     );
     writes = parseExtraction(text, cfg.autoExtractMaxWrites, { strict: true });
   }
-  debugLog("extract", { writes: writes.length, agent: cfg.autoExtractToolAgent, head: writes.map((w) => w.op).join(",") });
-  if (!writes.length) return { writes: 0, written: 0 };
+  debugLog("extract", { writes: writes.length, agent: cfg.autoExtractToolAgent, head: writes.map((w) => w.op).join(","), covered: coveredSeq });
+  if (!writes.length) return { writes: 0, written: 0, coveredSeq };
   // replace 要二次确认（附旧正文）；其余 op 直接落盘。
   if (writes.some((w) => w.op === "replace")) {
     await refineReplaces(ctx, cfg, selection, writes, transcript, info);
@@ -4461,7 +4510,7 @@ async function runExtraction(ctx, cfg, selection, items, info) {
     title: String(w.title || w.target || "").slice(0, 120),
     skip: String(w.skip || ""),
   }));
-  return { writes: writes.length, written: applied?.written || 0, writeInfo };
+  return { writes: writes.length, written: applied?.written || 0, writeInfo, coveredSeq };
 }
 
 // 抽取游标持久化：按 sessionId 存已抽取到的 seq。同一会话恢复后不会重抽旧区间
@@ -4528,6 +4577,12 @@ function startPending(ctx, readCfg, agent, st) {
   const ac = new AbortController();
   st.extractAbort = ac;
   let job;
+  // 本轮已完成的窗口计数/写入累计放到 job 外面：abort/失败分支也要能如实展示
+  // 「abort 之前已经写了 N 条」，而不是一律清零（复查 P3）。
+  let runPasses = 0;
+  let runWrites = 0;
+  let runWritten = 0;
+  const runWriteInfo = [];
   try {
     job = agent.runMaintenance(async (signal) => {
       const onAbort = () => ac.abort();
@@ -4542,22 +4597,29 @@ function startPending(ctx, readCfg, agent, st) {
         let totalWrites = 0;
         let totalWritten = 0;
         const allWriteInfo = [];
+        let capped = "";
         for (;;) {
           const cc = readCfg();
           const win = extractWindowFor(st, turn, cc.autoExtractMaxMessages);
           if (!win.length) break;
-          const through2 = win[win.length - 1].seq;
+          const prevCursor = st.cursorSeq;
           const out = (await runExtraction(ctx, cc, selection, win, { ...info, signal: ac.signal, agent })) || {
             writes: 0,
             written: 0,
           };
-          // 成功（包括模型判断"无需保存"）才推进游标；abort/失败保留游标，下轮重试。
-          st.cursorSeq = Math.max(st.cursorSeq, through2);
+          // 成功（包括模型判断"无需保存"）才推进游标；只越过真正进入 prompt 的前缀
+          // （buildTranscript 返回 used），被预算截掉的尾部留给下一窗，绝不静默跳过。
+          const covered = Number(out.coveredSeq) > 0 ? Number(out.coveredSeq) : win[win.length - 1].seq;
+          st.cursorSeq = Math.max(st.cursorSeq, covered);
           st.lastExtractAt = Date.now();
           passes += 1;
           totalWrites += out.writes || 0;
           totalWritten += out.written || 0;
           if (Array.isArray(out.writeInfo)) allWriteInfo.push(...out.writeInfo);
+          runPasses = passes;
+          runWrites = totalWrites;
+          runWritten = totalWritten;
+          runWriteInfo.splice(0, runWriteInfo.length, ...allWriteInfo);
           const cursorMap = mergedCursorMap(cc, info.sessionId, st.cursorSeq, info.createdAt);
           writeExtractState(cc, {
             lastRunAt: new Date().toISOString(),
@@ -4575,22 +4637,51 @@ function startPending(ctx, readCfg, agent, st) {
             lastWrites: allWriteInfo.slice(0, Math.max(4, cc.autoExtractMaxWrites)),
             // 成功即清掉历史毒丸，避免 status 长期展示过期区间。
             lastPoison: { throughSeq: 0, error: "", at: "" },
+            // 本窗跑完即清 backlog 标记；若触顶会由循环末尾重新写回。
+            backlogCount: 0,
+            backlogThroughSeq: 0,
             ...(cursorMap ? { cursorBySession: cursorMap } : {}),
           });
           if (ac.signal.aborted) throw new Error("extract aborted between windows");
+          // 防御：前缀窗口至少覆盖 1 条；覆盖不到就停手，避免同一 idle 内原地打转。
+          if (st.cursorSeq <= prevCursor) {
+            capped = "no-progress";
+            break;
+          }
           if (passes >= EXTRACT_CONTINUATION_MAX_PASSES) {
-            if (st.items.some((x) => x.seq > st.cursorSeq && x.turn <= turn)) {
-              debugLog("extract continuation capped", { passes, remaining: st.items.filter((x) => x.seq > st.cursorSeq).length });
-            }
+            capped = "passes";
             break;
           }
           if (Date.now() - startedAt >= EXTRACT_CONTINUATION_DEADLINE_MS) {
-            debugLog("extract continuation deadline", { passes, ms: Date.now() - startedAt });
+            capped = "deadline";
             break;
           }
           // 还有未抽取消息才续窗（包含更早回合的积压：turn 条件覆盖 x.turn <= turn）。
           if (!st.items.some((x) => x.seq > st.cursorSeq && x.turn <= turn)) break;
           debugLog("extract continuation", { pass: passes + 1, cursor: st.cursorSeq });
+        }
+        // 触顶/超时后仍有未抽取消息：**不推进游标**（不伪造「已抽」），写进状态让 status
+        // 可见；下一回合的 turn-stopping 会继续，进程重启后 G2 的 seed 恢复也从游标继续。
+        const rest = st.items.filter((x) => x.seq > st.cursorSeq && x.turn <= turn);
+        if (rest.length) {
+          const cc = readCfg();
+          const cursorMap2 = mergedCursorMap(cc, info.sessionId, st.cursorSeq, info.createdAt);
+          writeExtractState(cc, {
+            lastRunAt: new Date().toISOString(),
+            lastOutcome: "backlog",
+            lastSkipReason: capped || "backlog",
+            lastSkipAt: new Date().toISOString(),
+            lastSessionId: info.sessionId || "",
+            lastCwd: info.cwd || "",
+            backlogCount: rest.length,
+            backlogThroughSeq: rest[rest.length - 1].seq,
+            ...(cursorMap2 ? { cursorBySession: cursorMap2 } : {}),
+          });
+          debugLog("extract backlog remains", {
+            count: rest.length,
+            through: rest[rest.length - 1].seq,
+            why: capped || "backlog",
+          });
         }
       } finally {
         signal.removeEventListener("abort", onAbort);
@@ -4622,8 +4713,9 @@ function startPending(ctx, readCfg, agent, st) {
           writeExtractState(readCfg(), {
             lastRunAt: new Date().toISOString(),
             lastOutcome: "aborted",
-            writes: 0,
-            written: 0,
+            // abort 前已完成的窗口/写入不能丢：状态要如实反映进度（复查 P3）。
+            writes: runWrites,
+            written: runWritten,
             consecutiveFailures: st.extractFailures || 0,
             lastError: "",
             lastSkipReason: "",
@@ -4631,7 +4723,7 @@ function startPending(ctx, readCfg, agent, st) {
             lastCwd: info.cwd || "",
             droppedUnextracted: st.droppedUnextracted || 0,
             droppedThroughSeq: st.droppedThroughSeq || 0,
-            lastWrites: [],
+            lastWrites: runWriteInfo.slice(0, Math.max(4, readCfg().autoExtractMaxWrites)),
           });
           return;
         }
@@ -4770,10 +4862,11 @@ function registerAutoExtract(ctx, readCfg) {
       if (!session || typeof agent.whenIdle !== "function" || typeof agent.runMaintenance !== "function") return;
       // 子代理不单独抽记忆，避免把委派过程写进项目记忆。
       if (session.header?.origin === "subagent" || (session.header?.delegationDepth || 0) > 0) return;
-      const st = sessionLogs.get(session);
+      // G2/P3：恢复的会话可能先发 turn-stopping 再发 live 事件——必须在这里创建 log，
+      // 否则首个 turn-stopping 直接 return，seed 恢复永远不触发。
+      const st = sessionLog(session);
       // 正在抽取时也要记录新快照（不要直接 return）：否则「抽取中又完成一轮」会永久漏抽。
       // 新快照覆盖之前的 pending，当前 run 结束后 finally 里会接着跑最新区间。
-      if (!st) return;
       // 没有 cwd 时不写：resolveWriteDir 会退回进程 cwd，可能把记忆写进错误项目。
       if (!session.header?.cwd) return;
       // G2：恢复的会话 seed 事件不会重放 session/event——首个回合关闭时补一次历史缓冲。
@@ -4791,6 +4884,13 @@ function registerAutoExtract(ctx, readCfg) {
       const skipReason = st.memWrite.has(turn) ? "direct-write" : score < c.autoExtractMinUserWords ? "short-prose" : "";
       if (skipReason) {
         if (!olderBacklog) st.cursorSeq = Math.max(st.cursorSeq, turnLastSeq);
+        // 游标推进也必须落盘：否则重启后这一轮会被 seed 重新分析（复查 P3）。
+        const skipCursor = mergedCursorMap(
+          c,
+          session.header?.id ?? session.header?.sessionId,
+          st.cursorSeq,
+          session.header?.createdAt,
+        );
         // 观测用：让 /memory status 能回答"为什么这轮没抽"。
         writeExtractState(c, {
           lastSkipReason: skipReason,
@@ -4799,6 +4899,7 @@ function registerAutoExtract(ctx, readCfg) {
           droppedUnextracted: st.droppedUnextracted || 0,
           droppedThroughSeq: st.droppedThroughSeq || 0,
           lastWrites: [],
+          ...(skipCursor ? { cursorBySession: skipCursor } : {}),
         });
         return;
       }
@@ -4826,7 +4927,16 @@ function registerAutoExtract(ctx, readCfg) {
       // 否则「抽取中完成的新回合」重跑时会把已经抽过的消息再送一遍。
       const items = extractWindowFor(st, turn, c.autoExtractMaxMessages);
       if (!items.length) {
-        if (!olderBacklog) st.cursorSeq = Math.max(st.cursorSeq, turnLastSeq);
+        if (!olderBacklog) {
+          st.cursorSeq = Math.max(st.cursorSeq, turnLastSeq);
+          const emptyCursor = mergedCursorMap(
+            c,
+            session.header?.id ?? session.header?.sessionId,
+            st.cursorSeq,
+            session.header?.createdAt,
+          );
+          if (emptyCursor) writeExtractState(c, { cursorBySession: emptyCursor });
+        }
         return;
       }
       const throughSeq = items[items.length - 1].seq;
@@ -5128,7 +5238,16 @@ function buildNativeMemoryRules(c, cwd, hasWriteTools = true) {
         ].join("\n");
   // Notes 是「怎么保存」的规则：只读（配置关写或没有写工具）时不注入。
   const canSave = c.writeEnabled && hasWriteTools;
-  return (canSave ? [header, NATIVE_MEMORY_NOTES] : [header]).join("\n\n");
+  const parts = canSave ? [header, NATIVE_MEMORY_NOTES] : [header];
+  // grantScope=dirs 时项目目录可能尚未存在（插件不预建它，避免破坏 fallbackCwd）：
+  // native header 说「目录已存在，直接 Write」会与沙箱授权矛盾——补一句稳定提示（复查 P2）。
+  if (canSave && c.grantScope === "dirs") {
+    parts.push(
+      "Sandbox note: the project memory directory may not exist yet. If a Write/Edit to it is denied, " +
+        "call memory_save first — it creates the directory, after which direct writes to it are granted.",
+    );
+  }
+  return parts.join("\n\n");
 }
 
 // G9：索引段（context）——只放 `Contents of <MEMORY.md>` 块，随记忆文件变化。
@@ -5307,27 +5426,15 @@ const NATIVE_AGENT_MEMORY = [
   "<SCOPE_GUIDANCE>",
 ].join("\n");
 
-// G9：plugin 风格的规则段（system）——中文指引，不含索引与日期。
-function buildPluginMemoryRules(c, dirs) {
+// G9：plugin 风格的规则段（system）——中文指引，不含索引、目录行与日期。
+// 目录行/日期放进索引段：目录是否已存在会随文件系统变化，留在 system 会在首次
+// memory_save 建目录时改变规则段文本、打断前缀缓存（复查 P2-A）。
+function buildPluginMemoryRules(c) {
   const rootLabel = expandHome(c.memoriesRoot);
-  const dirByScope = new Map(dirs.map((d) => [d.scope, d]));
-  const dirLines = [];
-  const scopeHint = (d) =>
-    d.fallback === true
-      ? "（fallbackCwd 回退工作区）"
-      : d.exact === false
-        ? `（来自祖先工作区 ${d.anchor}）`
-        : "";
-  if (dirByScope.has("project")) {
-    const d = dirByScope.get("project");
-    dirLines.push(`项目记忆目录：${d.dir}${scopeHint(d)}`);
-  }
-  if (dirByScope.has("global")) dirLines.push(`全局记忆目录：${dirByScope.get("global").dir}`);
   const lines = [
     "[ZCode 记忆]",
     `真源是 ${rootLabel} 下的 Markdown 文件（与 ZCode 共用同一套文件协议；没有装 ZCode 也能独立使用）。` +
       "下面只是索引（每条一行：标题 — 摘要）。",
-    ...dirLines,
     "需要正文时：索引里已经点名相关的，用 memory_read 直接打开（给名字或标题，支持部分匹配）；" +
       "不确定该看哪条，再用 memory_recall 按关键词检索。不要凭标题编造内容。",
     "召回命中后直接采用正文作答，不要因为「不确定」就反复全盘检索或翻会话日志；" +
@@ -5352,6 +5459,12 @@ function buildPluginMemoryRules(c, dirs) {
       "保存记忆时把「今天」当作会话当前日期（日期行见上下文快照），相对时间（今天/昨天/上周）" +
         "一律换算成绝对日期。",
     );
+    if (c.grantScope === "dirs") {
+      lines.push(
+        "沙箱提示：项目记忆目录可能还不存在；Write/Edit 被拒时先用 memory_save 保存" +
+          "（它会创建目录，之后对该目录的直写会被授权）。",
+      );
+    }
   }
   return lines.join("\n");
 }
@@ -5363,7 +5476,8 @@ function buildPluginMemoryIndex(c, dirs) {
   const unlimited = !(c.indexBudgetChars > 0);
   let remaining = c.indexBudgetChars;
   const parts = [];
-  for (const { scope, dir } of ordered) {
+  for (const entry of ordered) {
+    const { scope, dir } = entry;
     let idx = readText(join(dir, "MEMORY.md")).trim();
     if (!idx) continue;
     idx = stripIndexMeta(idx).trim();
@@ -5382,7 +5496,15 @@ function buildPluginMemoryIndex(c, dirs) {
     const piece = unlimited ? idx : clipLinesSmart(idx, Math.max(100, remaining));
     if (!unlimited && piece.length < idx.length) clipped = true;
     const why = `有 ${sourceLines} 行 / ${piece.length} 字符`;
-    let chunk = `### ${scope === "global" ? "全局记忆" : "项目记忆"}索引\n${piece}`;
+    // G7：祖先/fallback 命中的索引必须标出来源（与 native 一致）；该段随目录存在性变化，
+    // 所以放在 context 索引段而不是 system 规则段。
+    const hint =
+      entry.fallback === true
+        ? "（fallbackCwd 回退工作区）"
+        : entry.exact === false
+          ? `（来自祖先工作区 ${entry.anchor}）`
+          : "";
+    let chunk = `### ${scope === "global" ? "全局记忆" : "项目记忆"}索引${hint}\n${piece}`;
     if (clipped) {
       chunk += `\n> WARNING: MEMORY.md ${why}，本次只加载了部分索引。索引条目保持一行、约 200 字符以内，细节移到独立文件。`;
     }
@@ -5395,7 +5517,21 @@ function buildPluginMemoryIndex(c, dirs) {
       "### 记忆索引\n（当前还没有任何记忆。第一次 memory_save 或回合结束后的自动抽取会创建记忆目录和 MEMORY.md。）",
     );
   }
-  const body = parts.join("\n\n");
+  // 目录行随文件系统变化（首次建目录/祖先或 fallback 命中），必须放易变的索引段。
+  const head = [];
+  const proj = dirs.find((d) => d.scope === "project");
+  if (proj) {
+    const hint =
+      proj.fallback === true
+        ? "（fallbackCwd 回退工作区）"
+        : proj.exact === false
+          ? `（来自祖先工作区 ${proj.anchor}）`
+          : "";
+    head.push(`项目记忆目录：${proj.dir}${hint}`);
+  }
+  const glob = dirs.find((d) => d.scope === "global");
+  if (glob) head.push(`全局记忆目录：${glob.dir}`);
+  const body = [...head, parts.join("\n\n")].filter(Boolean).join("\n\n");
   // 日期是易变内容：放索引段，不放 system 规则段（避免每天打断前缀缓存一次）。
   return c.writeEnabled ? `今天是 ${localDate(Date.now())}（${localWeekday(Date.now())}）。\n\n${body}` : body;
 }
@@ -5592,7 +5728,7 @@ export function apply(ctx, config) {
     parts.push(
       c.promptStyle === "native"
         ? buildNativeMemoryRules(c, cwd, hasWrite)
-        : buildPluginMemoryRules(c, scopes(c.memoriesRoot, cwd, c)),
+        : buildPluginMemoryRules(c),
     );
     return parts.join("\n\n");
   }, rulesMemoKey);
@@ -5632,11 +5768,11 @@ export function apply(ctx, config) {
     name: "memory_recall",
     description:
       "Recall long-term memories stored by ZCode in ~/.zcode/cli/memories. " +
-      "Searches the current project's memory files (located by a hash of cwd, walking up to the " +
-      "nearest ancestor that has memories) and the global scope, ranking name > title > description " +
-      "> body keyword matches. Use when the injected MEMORY.md index mentions something relevant and " +
-      "you need the full note, or when the user asks about past decisions, preferences, or project " +
-      "history. Read-only.",
+      "Searches the current project's memory files (located by a hash of cwd; optionally walking up " +
+      "to an ancestor workspace when ancestorLookup is enabled) and the global scope, ranking name > " +
+      "title > description > body keyword matches. Use when the injected MEMORY.md index mentions " +
+      "something relevant and you need the full note, or when the user asks about past decisions, " +
+      "preferences, or project history. Read-only.",
     parameters: {
       type: "object",
       additionalProperties: false,

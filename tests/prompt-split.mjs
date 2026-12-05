@@ -212,6 +212,32 @@ check(saved?.ok, "seed save failed", saved);
   check(!i9.includes("GlobalFact"), "injectGlobal:false must not inject the global index", i9.slice(0, 400));
 }
 
+// 8. 复查 P2-A：plugin 规则段在「项目目录从无到有」时必须逐字符不变（目录行归索引段）。
+{
+  const cwd8 = mkdtempSync(join(tmpdir(), "zcm-splitplugin-"));
+  const { reg: reg8p, ctx: ctx8p } = makeCtx();
+  mod.apply(ctx8p, { memoriesRoot: root, enabled: true, promptStyle: "plugin" });
+  const r8 = reg8p.sections.find((s) => s.name === "zcode-memory-rules");
+  const i8 = reg8p.contexts.find((c) => c.name === "zcode-memory");
+  const sess8 = { header: { id: "sess-plugin-stable", cwd: cwd8, createdAt: "2026-12-05T09:00:00.000Z" } };
+  const arg8 = { agent: { session: sess8 } };
+  const before = String(r8?.text(arg8));
+  const idxBefore = String(i8?.text(arg8));
+  check(!idxBefore.includes("项目记忆目录："), "plugin index must not announce a project dir before it exists", idxBefore.slice(0, 300));
+  const save8 = reg8p.tools.find((t) => t.name === "memory_save");
+  const saved8 = await save8.execute(
+    { title: "PluginStable", description: "d", body: "b", scope: "project" },
+    { agent: { session: sess8 } },
+  );
+  check(saved8?.ok, "plugin seed save failed", saved8);
+  await new Promise((res) => setTimeout(res, 260));
+  const after = String(r8?.text(arg8));
+  const idxAfter = String(i8?.text(arg8));
+  check(after === before, "plugin rules must stay byte-identical when the project dir appears");
+  check(idxAfter.includes("项目记忆目录："), "plugin index should now announce the project dir", idxAfter.slice(0, 300));
+  rmSync(cwd8, { recursive: true, force: true });
+}
+
 try {
   rmSync(root, { recursive: true, force: true });
   rmSync(cwd, { recursive: true, force: true });

@@ -100,13 +100,14 @@ async function seedParent(reg, ws, id = "sess-parent", title = "AncestorFact") {
   check(text.includes("AncestorFact"), "ancestorLookup:true must reuse the ancestor index", text.slice(0, 300));
   check(/ancestor workspace/i.test(text), "ancestor index must be labeled", text.slice(0, 300));
 
-  // plugin 风格：目录行也要带来源提示。
+  // plugin 风格：目录行已移入索引段（system 规则段必须与目录存在性无关）。
   const { reg: regP, ctx: ctxP } = makeCtx();
   mod.apply(ctxP, { memoriesRoot: ws.root, enabled: true, promptStyle: "plugin", ancestorLookup: true });
-  const rules = String(
-    regP.sections.find((s) => s.name === "zcode-memory-rules")?.text({ agent: { session: sessionFor("sess-sub-plugin", ws.sub) } }),
-  );
-  check(/来自祖先工作区/.test(rules), "plugin dir line must label the ancestor workspace", rules.slice(0, 400));
+  const sessionP = sessionFor("sess-sub-plugin", ws.sub);
+  const rulesP = String(regP.sections.find((s) => s.name === "zcode-memory-rules")?.text({ agent: { session: sessionP } }));
+  const indexP = indexText(regP, sessionP);
+  check(!/来自祖先工作区/.test(rulesP), "plugin rules must not depend on which project dir was found", rulesP.slice(0, 400));
+  check(/来自祖先工作区/.test(indexP), "plugin index must label the ancestor workspace", indexP.slice(0, 400));
 }
 
 // 3. fallbackCwd：精确哈希 + 标注 fallback 工作区；fallback 指向子目录时不回溯。

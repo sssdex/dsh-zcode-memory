@@ -157,6 +157,27 @@ function readIndex() {
   const alreadySrc = "---\nname: done\ndescription: d\nmetadata:\n  node_type: memory\n  type: user\n  originSessionId: \"sess-append\"\n---\n\nbody\n";
   writeFileSync(already, alreadySrc);
   check((await runStamp(already)) === alreadySrc, "already-stamped file must not be rewritten");
+
+  // 复查 P1：plain scalar 里的撇号不是引号——不能把两个键合并成一行写坏 YAML。
+  const apos = join(projectDir, "apostrophe.md");
+  writeFileSync(apos, "---\nname: apos\ndescription: d\nmetadata: {author: O'Neil, type: project}\n---\n\nbody\n");
+  const aposOut = await runStamp(apos);
+  check(/node_type:\s*memory/.test(aposOut), "apostrophe flow-map should be stamped", aposOut.slice(0, 300));
+  check(/^ {2}author: O'Neil$/m.test(aposOut), "apostrophe value must stay on its own line", aposOut.slice(0, 300));
+  check(/^ {2}type: project$/m.test(aposOut), "second key must not be merged into the first", aposOut.slice(0, 300));
+
+  // 复查 P3：行尾注释的 flow map 也支持（注释不进入展开结果）。
+  const tailNote = join(projectDir, "tailnote.md");
+  writeFileSync(tailNote, "---\nname: tn\ndescription: d\nmetadata: {type: user} # note\n---\n\nbody\n");
+  const tnOut = await runStamp(tailNote);
+  check(/node_type:\s*memory/.test(tnOut), "flow-map with trailing comment should be stamped", tnOut.slice(0, 300));
+  check(!tnOut.includes("# note"), "trailing comment must not leak into the expanded block");
+
+  // 复查 P3：重复键本来就非法，整文件跳过（不猜保留哪个）。
+  const dupKey = join(projectDir, "dupkey.md");
+  const dupSrc = "---\nname: dup\ndescription: d\nmetadata: {a: 1, a: 2}\n---\n\nbody\n";
+  writeFileSync(dupKey, dupSrc);
+  check((await runStamp(dupKey)) === dupSrc, "duplicate-key flow-map must be left untouched");
 }
 
 console.log(fails.length ? `FAIL ${fails.length}:\n - ` + fails.join("\n - ") : "ALL PASS");
