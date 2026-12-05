@@ -125,11 +125,15 @@ check(log[log.length - 1] === `dispose ${root2}`, "plugin unload disposes live g
   };
   const h3 = new Map();
   let promptText = null;
+  let rulesText = null;
   let schemas = [];
   const reg3 = { tools: [], handlers: h3 };
   const ctx3 = {
     systemPrompt: {
-      section: () => {},
+      // G9：规则在 section（zcode-memory-rules），索引在 context；断言看两段合并文本。
+      section: (o) => {
+        if (o.name === "zcode-memory-rules") rulesText = o;
+      },
       context: (o) => {
         if (o.name === "zcode-memory") promptText = o;
       },
@@ -205,7 +209,8 @@ check(log[log.length - 1] === `dispose ${root2}`, "plugin unload disposes live g
   cfg3.agentMemoryEnabled = true;
   cfg3.agentMemoryScope = "user";
   schemas = [{ name: "read" }, { name: "glob" }, { name: "grep" }];
-  const ro = promptText.text({ agent: { session: session3 } });
+  const full = (arg) => `${String(rulesText?.text(arg) ?? "")}\n\n${String(promptText?.text(arg) ?? "")}`;
+  const ro = full({ agent: { session: session3 } });
   // 只看 agent memory 段：主 Memory 段的 native header 仍含 Write 指引（本轮不改它）。
   const roStart = ro.indexOf("# Persistent Agent Memory");
   const roEnd = ro.indexOf("\n# Memory\n", roStart);
@@ -217,10 +222,10 @@ check(log[log.length - 1] === `dispose ${root2}`, "plugin unload disposes live g
   check(/no Write\/Edit tool is available/.test(ro), "restricted preset: native header should say no write tool");
 
   schemas = [{ name: "read" }, { name: "write" }, { name: "edit" }];
-  const rw = promptText.text({ agent: { session: { header: { ...session3.header, id: "sess-agent-2" } } } });
+  const rw = full({ agent: { session: { header: { ...session3.header, id: "sess-agent-2" } } } });
   // 同一 cwd/preset 的 200ms memo 可能命中：等一会儿再取，确保按新 schemas 重建。
   await new Promise((r) => setTimeout(r, 250));
-  const rw2 = promptText.text({ agent: { session: { header: { ...session3.header, id: "sess-agent-2" } } } });
+  const rw2 = full({ agent: { session: { header: { ...session3.header, id: "sess-agent-2" } } } });
   check(/write to it directly with the Write tool/i.test(rw2), "write-capable preset keeps write guidance", rw2.slice(0, 200));
   check(rw.length > 0, "writable prompt built");
 

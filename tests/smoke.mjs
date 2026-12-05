@@ -24,13 +24,16 @@ mod.apply(ctx, cfg);
 const fails = [];
 const ok = (cond, msg) => { if (!cond) fails.push(msg); };
 
-ok(reg.sections.length === 2, `sections=${reg.sections.length}`);
+ok(reg.sections.length === 3, `sections=${reg.sections.length}`);
 const sec = reg.sections.find((s) => s.name === "zcode-memory");
+const rulesSec = reg.sections.find((s) => s.name === "zcode-memory-rules");
 const dateSec = reg.sections.find((s) => s.name === "current-date");
 ok(!!sec, "memory section missing");
+ok(!!rulesSec, "memory rules section missing");
 ok(!!dateSec, "current-date section missing");
 ok(sec.order === 8900, "section order");
-ok(sec.interpolate === false, "interpolate false");
+ok(rulesSec.order === 8890, "rules section order");
+ok(sec.interpolate === false && rulesSec.interpolate === false, "interpolate false");
 // injectDate 默认关：DSH standard preset 的 dsh-time-context 已注入带日期的时间快照。
 ok(dateSec.text({}) === "", "date section must be empty by default", dateSec.text({}));
 
@@ -48,7 +51,9 @@ const ctx2 = {
 };
 const root2 = mkdtempSync(join(tmpdir(), "zcm-smoke2-"));
 mod.apply(ctx2, { memoriesRoot: root2, enabled: true, injectDate: true });
-ok(reg2.sections.length === 0, `context mode should not register sections (got ${reg2.sections.length})`);
+// G9：规则段永远走 system section；只有索引随通道变化。
+ok(reg2.sections.length === 1, `context mode should register only the rules section (got ${reg2.sections.length})`);
+ok(reg2.sections[0]?.name === "zcode-memory-rules", "rules section must stay on the system channel");
 ok(reg2.contexts.length === 2, `contexts=${reg2.contexts.length}`);
 const memCtx = reg2.contexts.find((c) => c.name === "zcode-memory");
 const dateCtx = reg2.contexts.find((c) => c.name === "current-date");
@@ -63,9 +68,11 @@ const c2 = memCtx.text({ agent: { session: { header: { cwd: process.cwd() } } } 
 ok(c1 === c2, "context memo mismatch");
 try { rmSync(root2, { recursive: true, force: true }); } catch {}
 
-// 空库：原生风格下应有指令文本、不抛错
+// 空库：规则段仍在 system（指令文本），索引段为空（原生不注入空 Contents 块）。
+const emptyRules = rulesSec.text({ agent: { session: { header: { cwd: process.cwd() } } } });
 const emptyText = sec.text({ agent: { session: { header: { cwd: process.cwd() } } } });
-ok(typeof emptyText === "string" && emptyText.length > 200, "empty library text too short");
+ok(typeof emptyRules === "string" && emptyRules.length > 200, "rules text too short");
+ok(emptyText === "", "empty library must not inject an index block");
 
 // 工具与命令清单
 const toolNames = reg.tools.map((t) => t.name).sort();

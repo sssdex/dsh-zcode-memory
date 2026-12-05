@@ -1,0 +1,164 @@
+// G9（v0.12）规则进 system、索引留 context：
+// - `zcode-memory-rules` 走 systemPrompt.section；`zcode-memory` 走 context（索引）
+// - 规则段只依赖配置/cwd/preset/工具集：索引文件增删不改变规则段文本（前缀缓存稳定）
+// - agent memory 提示体在规则段、`## MEMORY.md` 索引在上下文段
+// - writeEnabled=false：规则段只有只读 header（无 Notes），索引仍可读
+// 用法: node prompt-split.mjs [index.js 路径]
+import { pathToFileURL } from "node:url";
+import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const modUrl = process.argv[2] ? pathToFileURL(process.argv[2]).href : new URL("../index.js", import.meta.url).href;
+const mod = await import(modUrl);
+
+const fails = [];
+const check = (cond, msg, extra) => {
+  if (!cond) fails.push(msg + (extra !== undefined ? ` :: ${JSON.stringify(extra).slice(0, 300)}` : ""));
+};
+
+const root = mkdtempSync(join(tmpdir(), "zcm-split-"));
+const cwd = mkdtempSync(join(tmpdir(), "zcm-splitcwd-"));
+
+function makeCtx() {
+  const reg = { sections: [], contexts: [], tools: [], commands: [], handlers: new Map() };
+  const ctx = {
+    systemPrompt: {
+      section: (o) => reg.sections.push(o),
+      context: (o) => reg.contexts.push(o),
+    },
+    tools: {
+      register: (d) => reg.tools.push(d),
+      schemas: () => [{ name: "write" }, { name: "edit" }, { name: "read" }],
+    },
+    commands: { register: () => {} },
+    on: (ev, fn) => {
+      if (!reg.handlers.has(ev)) reg.handlers.set(ev, []);
+      reg.handlers.get(ev).push(fn);
+    },
+    llm: { stream: async function* () {} },
+  };
+  return { reg, ctx };
+}
+
+const cfg = { memoriesRoot: root, enabled: true, promptStyle: "native", writeEnabled: true };
+const { reg, ctx } = makeCtx();
+mod.apply(ctx, cfg);
+
+const rulesSec = reg.sections.find((s) => s.name === "zcode-memory-rules");
+const indexCtx = reg.contexts.find((c) => c.name === "zcode-memory");
+check(!!rulesSec, "rules must be registered on the system channel (section)");
+check(!!indexCtx, "index must be registered on the context channel");
+check(!reg.contexts.some((c) => c.name === "zcode-memory-rules"), "rules must NOT be a user context snapshot");
+// 基线（v0.11）只有一个注册，上面两条会失败：直接报错退出，别在 undefined 上崩。
+if (!rulesSec || !indexCtx) {
+  console.error("FAIL prompt-split");
+  for (const f of fails) console.error(" -", f);
+  process.exit(1);
+}
+
+const session = { header: { id: "sess-split", cwd, createdAt: "2026-12-05T09:00:00.000Z", agentPreset: "standard" } };
+const arg = () => ({ agent: { session } });
+const rules = () => String(rulesSec.text(arg()));
+const index = () => String(indexCtx.text(arg()));
+
+// 1. 空库：规则段有 header + Notes，索引段为空（原生不注入空 Contents 块）。
+{
+  const r = rules();
+  check(r.includes("# Memory\n"), "rules must carry the # Memory header", r.slice(0, 200));
+  check(r.includes("# Memory, notes and feedback"), "rules must carry the notes section");
+  check(!r.includes("Contents of "), "rules must not contain the index block");
+  check(index() === "", "empty index must not inject a context snapshot", index().slice(0, 200));
+}
+
+// 2. 写入后索引进 context，规则段文本保持逐字符不变（前缀缓存）。
+const save = reg.tools.find((t) => t.name === "memory_save");
+const exec = { agent: { session } };
+const saved = await save.execute(
+  { title: "SplitFact", description: "split hook", type: "project", body: "split body", scope: "project" },
+  exec,
+);
+check(saved?.ok, "seed save failed", saved);
+{
+  const rBefore = rules();
+  const iBefore = index();
+  check(iBefore.includes("Contents of "), "index context must contain the Contents block", iBefore.slice(0, 300));
+  check(iBefore.includes("SplitFact"), "index context must contain the saved entry");
+  check(!iBefore.includes("# Memory, notes and feedback"), "notes must not leak into the index context");
+  const idxFile = iBefore.match(/Contents of (.+?) \(/);
+  check(!!idxFile, "cannot locate MEMORY.md path in index block", iBefore.slice(0, 200));
+  if (idxFile) {
+    appendFileSync(idxFile[1], "- [AppendedFact](appended.md) — appended\n");
+    await new Promise((res) => setTimeout(res, 260));
+    const rAfter = rules();
+    const iAfter = index();
+    check(iAfter.includes("AppendedFact"), "index context must refresh after MEMORY.md change");
+    check(rAfter === rBefore, "rules text must stay byte-identical when the index changes");
+    check(rBefore.length > 500, "rules text unexpectedly short", rBefore.length);
+  }
+}
+
+// 3. agent memory：提示体在规则段，`## MEMORY.md` 在索引段。
+{
+  const cwd2 = mkdtempSync(join(tmpdir(), "zcm-splitagent-"));
+  const agentDir = join(cwd2, ".zcode", "agent-memory", "reviewer");
+  mkdirSync(agentDir, { recursive: true });
+  writeFileSync(join(agentDir, "MEMORY.md"), "- [AgentFact](a.md) — agent hook\n");
+  const { reg: reg3, ctx: ctx3 } = makeCtx();
+  mod.apply(ctx3, {
+    memoriesRoot: root,
+    enabled: true,
+    promptStyle: "native",
+    agentMemoryEnabled: true,
+    agentMemoryScope: "project",
+    agentMemoryName: "reviewer",
+  });
+  const r3 = reg3.sections.find((s) => s.name === "zcode-memory-rules");
+  const i3 = reg3.contexts.find((c) => c.name === "zcode-memory");
+  const arg3 = { agent: { session: { header: { cwd: cwd2, agentPreset: "reviewer" } } } };
+  const rt = String(r3?.text(arg3));
+  const it = String(i3?.text(arg3));
+  check(rt.includes("# Persistent Agent Memory"), "agent prompt must be in the rules section");
+  check(!rt.includes("## MEMORY.md"), "agent index must not be in the rules section", rt.slice(-300));
+  check(it.includes("## MEMORY.md"), "agent index belongs to the context section");
+  check(it.includes("AgentFact"), "agent index must list the entry");
+  rmSync(cwd2, { recursive: true, force: true });
+}
+
+// 4. writeEnabled=false：规则只读，Notes 不注入；索引仍注入。
+{
+  const { reg: reg4, ctx: ctx4 } = makeCtx();
+  mod.apply(ctx4, { memoriesRoot: root, enabled: true, promptStyle: "native", writeEnabled: false });
+  const r4 = String(reg4.sections.find((s) => s.name === "zcode-memory-rules")?.text(arg()));
+  const i4 = String(reg4.contexts.find((c) => c.name === "zcode-memory")?.text(arg()));
+  check(/Memory is read-only in this session/.test(r4), "read-only header missing", r4.slice(0, 200));
+  check(!r4.includes("# Memory, notes and feedback"), "notes must not appear when writeEnabled=false");
+  check(i4.includes("SplitFact"), "index should still be readable when write is disabled");
+}
+
+// 5. plugin 风格：中文指引在规则段，索引 + 日期在上下文段。
+{
+  const { reg: reg5, ctx: ctx5 } = makeCtx();
+  mod.apply(ctx5, { memoriesRoot: root, enabled: true, promptStyle: "plugin" });
+  const r5 = String(reg5.sections.find((s) => s.name === "zcode-memory-rules")?.text(arg()));
+  const i5 = String(reg5.contexts.find((c) => c.name === "zcode-memory")?.text(arg()));
+  check(r5.includes("[ZCode 记忆]"), "plugin rules missing");
+  check(!r5.includes("### 项目记忆索引"), "plugin index must not be in the rules section");
+  check(!/今天是 \d{4}-\d{2}-\d{2}/.test(r5), "volatile date must not be in the system rules section");
+  check(i5.includes("### 项目记忆索引"), "plugin index missing from context");
+  check(/今天是 \d{4}-\d{2}-\d{2}/.test(i5), "plugin date belongs to the context section");
+}
+
+try {
+  rmSync(root, { recursive: true, force: true });
+  rmSync(cwd, { recursive: true, force: true });
+} catch {
+  /* noop */
+}
+
+if (fails.length) {
+  console.error("FAIL prompt-split");
+  for (const f of fails) console.error(" -", f);
+  process.exit(1);
+}
+console.log("PASS prompt-split");

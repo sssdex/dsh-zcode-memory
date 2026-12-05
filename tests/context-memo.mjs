@@ -38,12 +38,16 @@ if (!saved.ok) {
 }
 
 const mem = reg.contexts.find((c) => c.name === "zcode-memory");
-if (!mem) {
-  console.log("FAIL: zcode-memory context not registered");
+const rulesSec = reg.sections.find((c) => c.name === "zcode-memory-rules");
+if (!mem || !rulesSec) {
+  console.log("FAIL: zcode-memory context/rules registration missing");
   process.exit(1);
 }
-const text = (cwd, preset, extra = {}) =>
-  String(mem.text({ agent: { session: { header: { cwd, agentPreset: preset, ...extra } } } }));
+// G9：规则在 section、索引在 context；断言看两段拼起来的完整注入文本。
+const text = (cwd, preset, extra = {}) => {
+  const arg = { agent: { session: { header: { cwd, agentPreset: preset, ...extra } } } };
+  return `${String(rulesSec.text(arg))}\n\n${String(mem.text(arg))}`;
+};
 const fails = [];
 const check = (cond, msg, extra) => {
   if (!cond) fails.push(msg + (extra !== undefined ? ` :: ${JSON.stringify(extra).slice(0, 300)}` : ""));

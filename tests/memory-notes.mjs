@@ -15,10 +15,12 @@ const check = (cond, msg, extra) => {
   if (!cond) fails.push(msg + (extra !== undefined ? ` :: ${JSON.stringify(extra).slice(0, 300)}` : ""));
 };
 
+// G9 起规则在 system 段（zcode-memory-rules）、索引在 context 段（zcode-memory）；
+// 这里按注册顺序拼回完整注入文本再断言（规则在前、索引在后）。
 function runText(cfg, sessionHeader = { cwd: process.cwd() }) {
-  let captured = null;
+  const grabbed = [];
   const grab = (o) => {
-    if (o.name === "zcode-memory") captured = o;
+    if (o.name === "zcode-memory" || o.name === "zcode-memory-rules") grabbed.push(o);
   };
   const ctx = {
     systemPrompt: { section: grab, context: grab },
@@ -28,7 +30,8 @@ function runText(cfg, sessionHeader = { cwd: process.cwd() }) {
     llm: { stream: async function* () {} },
   };
   mod.apply(ctx, cfg);
-  return captured.text({ agent: { session: { header: sessionHeader } } });
+  const arg = { agent: { session: { header: sessionHeader } } };
+  return grabbed.map((o) => String(o.text(arg))).join("\n\n");
 }
 
 const root = mkdtempSync(join(tmpdir(), "zcm-notes-"));
