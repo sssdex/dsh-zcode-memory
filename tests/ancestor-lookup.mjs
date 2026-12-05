@@ -128,6 +128,31 @@ async function seedParent(reg, ws, id = "sess-parent", title = "AncestorFact") {
   check(t2 === "", "fallbackCwd must be exact: no ancestor walk-up", t2.slice(0, 300));
 }
 
+// 4. P2-2：fallback 是只读次级 project scope。子会话保存了自己的项目记忆后，
+//    fallback 工作区的记忆不能被「精确目录」整段遮住（数据没丢，但注入/read/recall 都看不见）。
+{
+  const ws = newWorkspace();
+  const { reg, ctx } = makeCtx();
+  mod.apply(ctx, { memoriesRoot: ws.root, enabled: true, promptStyle: "native", fallbackCwd: ws.parent });
+  const { parentDir } = await seedParent(reg, ws, "sess-parent-fb3");
+  const subSession = sessionFor("sess-fb3", ws.sub);
+  const save = reg.tools.find((t) => t.name === "memory_save");
+  const r = await save.execute(
+    { title: "SubFact", description: "sub hook", body: "sub body", scope: "project" },
+    { agent: { session: subSession } },
+  );
+  check(r?.ok, "fallback case: sub save ok", r);
+  check(dirname(r.file) !== parentDir, "fallback case: sub save must not write into the fallback dir", dirname(r.file));
+  const text = indexText(reg, subSession);
+  check(text.includes("SubFact"), "fallback case: sub index must be injected", text.slice(0, 500));
+  check(
+    text.includes("AncestorFact"),
+    "fallback memory must stay visible after the sub session creates its own project dir",
+    text.slice(0, 500),
+  );
+  check(/fallback workspace/i.test(text), "fallback block must stay labeled", text.slice(0, 500));
+}
+
 for (const d of cleanups) {
   try {
     rmSync(d, { recursive: true, force: true });

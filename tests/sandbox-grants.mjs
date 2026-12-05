@@ -428,6 +428,62 @@ check(log[log.length - 1] === `dispose ${root2}`, "plugin unload disposes live g
   }
 }
 
+// 12. P2-3（v0.12）：新项目目录还不存在 → 先不授；memory_save 建出目录后必须立即补授，
+//     不能等到下一个 agent/status（规则段提示「save 后即可直写」必须是真的）。
+{
+  const cwd13 = mkdtempSync(join(tmpdir(), "zcm-fresh-"));
+  const log13 = [];
+  const policy13 = {
+    registerWritableRoot(_s, dir) {
+      log13.push(`grant ${dir}`);
+      return () => log13.push(`dispose ${dir}`);
+    },
+  };
+  const h13 = new Map();
+  const tools13 = [];
+  const ctx13 = {
+    systemPrompt: { section: () => {}, context: () => {} },
+    tools: { register: (d) => tools13.push(d), schemas: () => [{ name: "write" }] },
+    commands: { register: () => {} },
+    get: (name) => (name === "sandboxPolicy" ? policy13 : undefined),
+    effect: (fn) => fn(),
+    on: (ev, fn) => {
+      if (!h13.has(ev)) h13.set(ev, []);
+      h13.get(ev).push(fn);
+    },
+    llm: { stream: async function* () {} },
+  };
+  // grantScope 默认 dirs。
+  mod.apply(ctx13, { memoriesRoot: root2, enabled: true, writeEnabled: true });
+  const session13 = {
+    header: { id: "sess-fresh", cwd: cwd13, createdAt: "2026-12-05T10:00:00.000Z" },
+    origin: "user",
+    delegationDepth: 0,
+  };
+  const agent13 = { session: session13, status: "idle", inbox: { nextTurn: [], nextStep: [] } };
+  for (const fn of h13.get("agent/created") || []) fn({ agent: agent13, source: "fresh" });
+  check(log13.length === 0, "fresh project dir: nothing to grant before the dir exists", log13);
+
+  const save13 = tools13.find((t) => t.name === "memory_save");
+  const r13 = await save13.execute(
+    { title: "Fresh", description: "d", body: "b", scope: "project" },
+    { agent: { session: session13 } },
+  );
+  check(r13?.ok, "fresh project save ok", r13);
+  const projectDir13 = String(r13.file).slice(0, Math.max(String(r13.file).lastIndexOf("/"), String(r13.file).lastIndexOf("\\")));
+  check(
+    log13.includes(`grant ${projectDir13}`),
+    "memory_save must grant the new project dir immediately (no agent event needed)",
+    log13,
+  );
+  check(!log13.includes(`grant ${root2}`), "save-time grant must stay narrow", log13);
+  try {
+    rmSync(cwd13, { recursive: true, force: true });
+  } catch {
+    /* noop */
+  }
+}
+
 console.log(fails.length ? `FAIL ${fails.length}:\n - ` + fails.join("\n - ") : "ALL PASS");
 if (!fails.length) {
   try {

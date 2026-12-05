@@ -201,6 +201,8 @@ try {
   });
   check(stalled.calls === 1, `deadline should stop after the first window (calls=${stalled.calls})`);
   check(stalled.state?.lastOutcome === "backlog", "deadline must be recorded as backlog", stalled.state?.lastOutcome);
+  check(stalled.state?.lastLimit === "deadline", "deadline must be recorded in lastLimit", stalled.state?.lastLimit);
+  check(!stalled.state?.lastSkipReason, "backlog must not borrow lastSkipReason", stalled.state?.lastSkipReason);
   check(stalled.state?.backlogCount === 20, `backlog count should be 20 (got ${stalled.state?.backlogCount})`);
   check(
     stalled.state?.cursorBySession?.["sess-win"]?.seq === 11,

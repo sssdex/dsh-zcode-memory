@@ -60,6 +60,8 @@ const DEFAULTS = {
   recallTotalChars: 10000,
   minScore: 3,
   // 当前 cwd 找不到项目记忆时，退回这个路径再找一次（DSH 主 workspace 与 ZCode 项目不同名时用）。
+  // 解析只按精确哈希；找到后作为**只读次级 project scope** 常驻注入（本会话建出自己的
+  // 项目目录后也不消失），写入永远只认 cwd。
   fallbackCwd: "",
   // 写入开关：默认开（对齐 ZCode 的主动记忆）；关掉即退回纯只读。
   writeEnabled: true,
@@ -438,13 +440,19 @@ function scopes(root, cwd, cfg) {
   }
   if (cfg.injectProject) {
     const lookup = cfg.ancestorLookup === true;
-    let info = cwd ? findProjectDirInfo(base, cwd, cfg.workspaceIdentity, lookup) : null;
-    if (!info && cfg.fallbackCwd) {
+    const info = cwd ? findProjectDirInfo(base, cwd, cfg.workspaceIdentity, lookup) : null;
+    if (info) out.push({ scope: "project", dir: info.dir, anchor: info.anchor, exact: info.exact, fallback: false });
+    if (cfg.fallbackCwd) {
       // fallbackCwd 是显式配置的回退工作区：只按精确哈希，不再向上回溯。
+      // P2-2：它作为**只读次级 project scope**常驻，而不是「精确目录不存在时才用」——
+      // 否则子会话 memory_save 建出自己的目录后，父工作区的记忆会从注入/read/recall 里
+      // 整段消失（数据没丢，但用户会以为丢了）。写入仍只认 cwd（见 scopesStrict /
+      // projectWriteDirPath），fallback 永远不会成为写目标。
       const fb = findProjectDirInfo(base, cfg.fallbackCwd, cfg.workspaceIdentity, false);
-      if (fb) info = { ...fb, exact: false, fallback: true };
+      if (fb && (!info || pathKey(fb.dir) !== pathKey(info.dir))) {
+        out.push({ scope: "project", dir: fb.dir, anchor: fb.anchor, exact: false, fallback: true });
+      }
     }
-    if (info) out.push({ scope: "project", dir: info.dir, anchor: info.anchor, exact: info.exact, fallback: !!info.fallback });
   }
   return out;
 }
@@ -836,6 +844,7 @@ function collect(root, cwd, cfg, scopeFilter) {
       items.push({
         ...rec,
         scope,
+        _dir: dir,
         rel,
         title: titles.get(slug) || "",
         updated: localDate(st.mtimeMs),
@@ -844,13 +853,16 @@ function collect(root, cwd, cfg, scopeFilter) {
       });
     }
   }
-  // 去重键带上 scope：全局与项目允许同名，不能互相覆盖（scope 过滤后仍各自可见）。
+  // 去重键带上 scope 与目录：全局与项目允许同名；fallbackCwd 作为次级 project scope 时
+  // 两个项目目录也可能出现同名文件，不能互相覆盖（scope 过滤后仍各自可见）。
   const seen = new Map();
   for (const it of items) {
-    const k = `${it.scope}\u0000${pathKey(it.rel)}`;
+    const k = `${it.scope}\u0000${pathKey(it._dir)}\u0000${pathKey(it.rel)}`;
     if (!seen.has(k)) seen.set(k, it);
   }
-  return [...seen.values()];
+  const out = [...seen.values()];
+  for (const it of out) delete it._dir;
+  return out;
 }
 
 // 英文按词、中文用 Intl.Segmenter 分词 + 2-gram 兜底；同义词做低权重扩展。
@@ -1848,6 +1860,20 @@ function resolveByName(items, want) {
 // grant 是 runtime-only：resume/fork/clear 都会触发 agent/created，届时重新注册。
 // 只在 Windows 之外由进程工具遵守；Windows 仅 harness 文件工具（Read/Write/Edit）遵守，
 // 这正好是「主模型直写记忆」的路径。read-only 会话模式下 grant 不生效（正确行为）。
+//
+// P2-3：grantScope="dirs" 时新项目目录在 memory_save 之前不存在（插件不预建），
+// 等下一个 agent 事件补授会让规则段的「save 后即可直写」变成空话。写工具成功后
+// 直接调这个 hook，本回合内立即补授。
+let sandboxGrantHook = null;
+
+function notifySandboxGrant(session) {
+  try {
+    sandboxGrantHook?.(session);
+  } catch {
+    /* 授权失败不能把已经落盘的记忆变成工具错误 */
+  }
+}
+
 function registerSandboxGrants(ctx, readCfg) {
   if (typeof ctx.on !== "function") return;
   // 不能在这里判空：插件 apply 时 sandbox-policy 可能还没挂载（实测 headless 启动顺序）。
@@ -1954,6 +1980,8 @@ function registerSandboxGrants(ctx, readCfg) {
     // 一个都没授成功就不记状态：下次 agent 事件整体重试（sandboxPolicy 可能晚挂载）。
     if (entry.dispose.length) grants.set(session, entry);
   };
+  // 写工具成功后的即时补授入口（P2-3）。模块级变量：插件单实例，重载时覆盖。
+  sandboxGrantHook = grant;
   // 子代理不写记忆，不给它们扩写权限。
   ctx.on("agent/created", ({ agent }) => {
     if (!isSubagentSession(agent?.session)) grant(agent?.session);
@@ -1978,6 +2006,7 @@ function registerSandboxGrants(ctx, readCfg) {
   if (typeof ctx.effect === "function") {
     ctx.effect(() => () => {
       for (const session of [...grants.keys()]) disposeGrant(session);
+      if (sandboxGrantHook === grant) sandboxGrantHook = null;
     }, "zcode-memory: writable root grants");
   }
 }
@@ -2072,6 +2101,8 @@ function registerWriteTools(ctx, readCfg) {
             throw e;
           }
         });
+        // 目录已建好：立即补授沙箱写权限（grantScope=dirs 时这是「save 后即可直写」的关键）。
+        notifySandboxGrant(exec?.agent?.session);
         return { ok: true, message: `已保存 ${name}.md 并更新索引`, file };
       } catch (e) {
         return { ok: false, message: String(e?.message || e) };
@@ -2199,6 +2230,7 @@ function registerWriteTools(ctx, readCfg) {
             throw e;
           }
         });
+        notifySandboxGrant(exec?.agent?.session);
         return { ok: true, message: `已更新 ${slug}.md`, file };
       } catch (e) {
         return { ok: false, message: String(e?.message || e) };
@@ -2298,6 +2330,7 @@ function registerWriteTools(ctx, readCfg) {
             throw e;
           }
         });
+        notifySandboxGrant(exec?.agent?.session);
         return { ok: true, message: `已归档到 _archive/`, archived: dest };
       } catch (e) {
         return { ok: false, message: String(e?.message || e) };
@@ -4590,6 +4623,20 @@ function extractWindowFor(st, turn, maxMessages) {
   return windowAll.slice(0, take).map((x) => ({ ...x }));
 }
 
+// 未抽取积压的统计补丁：成功/失败/abort/跳过都要按当前游标重算。
+// 游标前进后旧计数就是脏的，不能让它继续显示（也不能硬编码 0）。
+function backlogPatch(st, turn) {
+  let count = 0;
+  let through = 0;
+  for (const x of st.items) {
+    if (x.seq > st.cursorSeq && x.turn <= turn) {
+      count += 1;
+      if (x.seq > through) through = x.seq;
+    }
+  }
+  return { backlogCount: count, backlogThroughSeq: through };
+}
+
 // 在 agent 真正 idle 时启动一次抽取。必须同步调用 runMaintenance：
 // 这样 whenIdle() 会把它算作活动（headless 会等抽取完成再退出）。
 function startPending(ctx, readCfg, agent, st) {
@@ -4623,11 +4670,13 @@ function startPending(ctx, readCfg, agent, st) {
   st.extractAbort = ac;
   let job;
   // 本轮已完成的窗口计数/写入累计放到 job 外面：abort/失败分支也要能如实展示
-  // 「abort 之前已经写了 N 条」，而不是一律清零（复查 P3）。
-  let runPasses = 0;
+  // 「abort/失败之前已经写了 N 条」，而不是一律清零（复查 P3）。
   let runWrites = 0;
   let runWritten = 0;
   const runWriteInfo = [];
+  // 失败窗的末条 seq：毒丸区间要指向真正失败的位置；多窗 job 里不能用第一窗的末条
+  // （那一段已经成功抽取并推进过游标）。
+  let failThroughSeq = 0;
   try {
     job = agent.runMaintenance(async (signal) => {
       const onAbort = () => ac.abort();
@@ -4647,6 +4696,7 @@ function startPending(ctx, readCfg, agent, st) {
           const cc = readCfg();
           const win = extractWindowFor(st, turn, cc.autoExtractMaxMessages);
           if (!win.length) break;
+          failThroughSeq = win[win.length - 1].seq;
           const prevCursor = st.cursorSeq;
           const out = (await runExtraction(ctx, cc, selection, win, { ...info, signal: ac.signal, agent })) || {
             writes: 0,
@@ -4661,7 +4711,6 @@ function startPending(ctx, readCfg, agent, st) {
           totalWrites += out.writes || 0;
           totalWritten += out.written || 0;
           if (Array.isArray(out.writeInfo)) allWriteInfo.push(...out.writeInfo);
-          runPasses = passes;
           runWrites = totalWrites;
           runWritten = totalWritten;
           runWriteInfo.splice(0, runWriteInfo.length, ...allWriteInfo);
@@ -4682,9 +4731,10 @@ function startPending(ctx, readCfg, agent, st) {
             lastWrites: allWriteInfo.slice(0, Math.max(4, cc.autoExtractMaxWrites)),
             // 成功即清掉历史毒丸，避免 status 长期展示过期区间。
             lastPoison: { throughSeq: 0, error: "", at: "" },
-            // 本窗跑完即清 backlog 标记；若触顶会由循环末尾重新写回。
-            backlogCount: 0,
-            backlogThroughSeq: 0,
+            // 按当前游标重算剩余积压：本窗跑完可能已清空，也可能还有后续窗口。
+            ...backlogPatch(st, turn),
+            // 这一窗没有触顶；旧的「续抽触顶」不能留到这次成功之后。
+            lastLimit: "",
             ...(cursorMap ? { cursorBySession: cursorMap } : {}),
           });
           if (ac.signal.aborted) throw new Error("extract aborted between windows");
@@ -4707,24 +4757,24 @@ function startPending(ctx, readCfg, agent, st) {
         }
         // 触顶/超时后仍有未抽取消息：**不推进游标**（不伪造「已抽」），写进状态让 status
         // 可见；下一回合的 turn-stopping 会继续，进程重启后 G2 的 seed 恢复也从游标继续。
-        const rest = st.items.filter((x) => x.seq > st.cursorSeq && x.turn <= turn);
-        if (rest.length) {
+        const bp = backlogPatch(st, turn);
+        if (bp.backlogCount) {
           const cc = readCfg();
           const cursorMap2 = mergedCursorMap(cc, info.sessionId, st.cursorSeq, info.createdAt);
           writeExtractState(cc, {
             lastRunAt: new Date().toISOString(),
             lastOutcome: "backlog",
-            lastSkipReason: capped || "backlog",
-            lastSkipAt: new Date().toISOString(),
+            // 「为什么没抽完」只记在 lastLimit；lastSkipReason 是「这轮根本没抽」的字段。
+            lastLimit: capped || "backlog",
+            lastSkipReason: "",
             lastSessionId: info.sessionId || "",
             lastCwd: info.cwd || "",
-            backlogCount: rest.length,
-            backlogThroughSeq: rest[rest.length - 1].seq,
+            ...bp,
             ...(cursorMap2 ? { cursorBySession: cursorMap2 } : {}),
           });
           debugLog("extract backlog remains", {
-            count: rest.length,
-            through: rest[rest.length - 1].seq,
+            count: bp.backlogCount,
+            through: bp.backlogThroughSeq,
             why: capped || "backlog",
           });
         }
@@ -4769,6 +4819,8 @@ function startPending(ctx, readCfg, agent, st) {
             droppedUnextracted: st.droppedUnextracted || 0,
             droppedThroughSeq: st.droppedThroughSeq || 0,
             lastWrites: runWriteInfo.slice(0, Math.max(4, readCfg().autoExtractMaxWrites)),
+            lastLimit: "",
+            ...backlogPatch(st, turn),
           });
           return;
         }
@@ -4789,12 +4841,12 @@ function startPending(ctx, readCfg, agent, st) {
           st.extractFailures = 0;
         }
         // 不再写游标：毒丸只是暂停，不是丢弃。
-        const poisonCursor = null;
         writeExtractState(readCfg(), {
           lastRunAt: new Date().toISOString(),
           lastOutcome: "failed",
-          writes: 0,
-          written: 0,
+          // 失败前已完成的窗口/写入不能丢：与 abort 分支一样如实展示进度。
+          writes: runWrites,
+          written: runWritten,
           consecutiveFailures: poison ? 3 : st.extractFailures,
           lastError: String(e?.message || e).slice(0, 300),
           lastSkipReason: "",
@@ -4802,11 +4854,16 @@ function startPending(ctx, readCfg, agent, st) {
           lastCwd: info.cwd || "",
           droppedUnextracted: st.droppedUnextracted || 0,
           droppedThroughSeq: st.droppedThroughSeq || 0,
-          lastWrites: [],
+          lastWrites: runWriteInfo.slice(0, Math.max(4, readCfg().autoExtractMaxWrites)),
+          lastLimit: "",
+          ...backlogPatch(st, turn),
           ...(poison
             ? {
-                lastPoison: { throughSeq, error: String(e?.message || e).slice(0, 300), at: new Date().toISOString() },
-                ...(poisonCursor ? { cursorBySession: poisonCursor } : {}),
+                lastPoison: {
+                  throughSeq: failThroughSeq || throughSeq,
+                  error: String(e?.message || e).slice(0, 300),
+                  at: new Date().toISOString(),
+                },
               }
             : {}),
         });
@@ -4943,6 +5000,9 @@ function registerAutoExtract(ctx, readCfg) {
           lastCwd: session.header?.cwd || "",
           droppedUnextracted: st.droppedUnextracted || 0,
           droppedThroughSeq: st.droppedThroughSeq || 0,
+          lastLimit: "",
+          // 跳过可能把游标推过积压（同回合直写）：积压计数必须跟着游标清掉。
+          ...backlogPatch(st, turn),
           lastWrites: [],
           ...(skipCursor ? { cursorBySession: skipCursor } : {}),
         });
@@ -4962,6 +5022,8 @@ function registerAutoExtract(ctx, readCfg) {
           lastCwd: session.header?.cwd || "",
           droppedUnextracted: st.droppedUnextracted || 0,
           droppedThroughSeq: st.droppedThroughSeq || 0,
+          lastLimit: "",
+          ...backlogPatch(st, turn),
           lastWrites: [],
         });
         return;
@@ -4980,7 +5042,9 @@ function registerAutoExtract(ctx, readCfg) {
             st.cursorSeq,
             session.header?.createdAt,
           );
-          if (emptyCursor) writeExtractState(c, { cursorBySession: emptyCursor });
+          if (emptyCursor) {
+            writeExtractState(c, { cursorBySession: emptyCursor, lastLimit: "", ...backlogPatch(st, turn) });
+          }
         }
         return;
       }
@@ -5052,10 +5116,10 @@ function registerMemoryCommand(ctx, readCfg) {
           const dirs = scopes(c.memoriesRoot, cwd, c);
           const items = collect(c.memoriesRoot, cwd, c);
           const lines = [`ZCode 记忆 · ${items.length} 条`];
-          for (const { scope, dir } of dirs) {
+          for (const { scope, dir, fallback } of dirs) {
             const idx = readText(join(dir, "MEMORY.md"));
             const n = idx.split(/\r?\n/).filter((l) => /^\s*[-*]\s+/.test(l)).length;
-            lines.push(`- ${scope === "global" ? "全局" : "项目"}：${dir}（索引 ${n} 行）`);
+            lines.push(`- ${scope === "global" ? "全局" : "项目"}：${dir}${fallback ? "（fallback 回退，只读）" : ""}（索引 ${n} 行）`);
           }
           const ex = readExtractState(c);
           const bits = [];
@@ -5063,6 +5127,7 @@ function registerMemoryCommand(ctx, readCfg) {
             bits.push(`${ex.lastOutcome}${ex.writes ? `（落盘 ${ex.written}/${ex.writes}）` : ""} @ ${localStamp(ex.lastRunAt)}`);
           }
           if (ex.lastSkipReason) bits.push(`上次跳过：${ex.lastSkipReason} @ ${localStamp(ex.lastSkipAt)}`);
+          if (ex.lastLimit) bits.push(`续抽触顶（${ex.lastLimit}）`);
           if (Number(ex.consecutiveFailures) > 0) bits.push(`连续失败 ${ex.consecutiveFailures} 次`);
           if (ex.lastError) bits.push(`最近错误：${ex.lastError}`);
           const skippedWrites = (Array.isArray(ex.lastWrites) ? ex.lastWrites : []).filter((w) => w?.skip);
@@ -5073,6 +5138,9 @@ function registerMemoryCommand(ctx, readCfg) {
             bits.push(`毒丸区间 seq≤${ex.lastPoison.throughSeq} @ ${localStamp(ex.lastPoison.at)}`);
           }
           if (Number(ex.droppedUnextracted) > 0) bits.push(`已丢弃 ${ex.droppedUnextracted} 条未抽取`);
+          if (Number(ex.backlogCount) > 0) {
+            bits.push(`还有 ${ex.backlogCount} 条积压待续抽（seq≤${ex.backlogThroughSeq}，下回合/重启后继续）`);
+          }
           if (ex.lastCwd) bits.push(`cwd=${ex.lastCwd}`);
           lines.push(`- 自动抽取：${bits.join("；") || "尚无记录"}`);
           return { kind: "success", text: lines.join("\n") };
@@ -5289,7 +5357,8 @@ function buildNativeMemoryRules(c, cwd, hasWriteTools = true) {
   if (canSave && c.grantScope === "dirs") {
     parts.push(
       "Sandbox note: the project memory directory may not exist yet. If a Write/Edit to it is denied, " +
-        "call memory_save first — it creates the directory, after which direct writes to it are granted.",
+        "call memory_save first — it creates the directory and grants direct writes to it immediately. " +
+        "If a direct write is still denied afterwards, keep using memory_save for that directory.",
     );
   }
   return parts.join("\n\n");
@@ -5507,7 +5576,7 @@ function buildPluginMemoryRules(c) {
     if (c.grantScope === "dirs") {
       lines.push(
         "沙箱提示：项目记忆目录可能还不存在；Write/Edit 被拒时先用 memory_save 保存" +
-          "（它会创建目录，之后对该目录的直写会被授权）。",
+          "（它会创建目录并立即授权对该目录的直写；若之后仍被拒，继续用 memory_save 写入）。",
       );
     }
   }
@@ -5564,11 +5633,11 @@ function buildPluginMemoryIndex(c, dirs) {
   }
   // 目录行随文件系统变化（首次建目录/祖先或 fallback 命中），必须放易变的索引段。
   const head = [];
-  const proj = dirs.find((d) => d.scope === "project");
-  if (proj) {
+  // P2-2：fallback 是常驻的次级 project scope，目录行要把两个项目目录都列出来（各自标注）。
+  for (const proj of dirs.filter((d) => d.scope === "project")) {
     const hint =
       proj.fallback === true
-        ? "（fallbackCwd 回退工作区）"
+        ? "（fallbackCwd 回退工作区，只读）"
         : proj.exact === false
           ? `（来自祖先工作区 ${proj.anchor}）`
           : "";
