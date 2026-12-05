@@ -710,3 +710,43 @@ esources\glm\zcode.cjs` 的原生实现。
 其余 P2：`previewOmittedLine` 去掉尾部孤立高位代理；HTML 注释扫描改为逐行状态机（支持 3+ 反引号、未闭合围栏、纯注释行不留空行）；`memory_delete` 改 `wx` 归档+删除原文件；`writeInfo` 条数跟随 `autoExtractMaxWrites`；agent-memory 注入要求显式 name/非 standard preset、只读模式不注入、占位符改用函数替换（路径含 `$&` 也不出错）；原生 agent memory 文案补 “link to”。
 
 验证：`zc-p2-test.mjs` 118 → **128/128 PASS**（新增 N8 只读拦截、N9 fallback 非写目标/不预建目录、N10 精修失败不推进、N11 四反引号/空行/代理边界）；其余 10 个脚本全过。版本 0.8.1。
+
+## 21. 第九轮：第三轮审查（四子代理分面）与 v0.9.0 修复（2026-12-05）
+
+四个子代理并行对照 `D:\zcode\resources\glm\zcode.cjs` 审查四个面（注入渲染 / 抽取链路 / 工具命令 / 存储安全），共 60+ 条，去重后约 35 条真差距。本轮修掉其中 P1 与高价值 P2：
+
+### 21.1 已修
+
+| 差距 | 修复 |
+|---|---|
+| 索引写入无乐观并发，外部 ZCode 追加会被整文件覆盖（P1） | 新增 `writeIndexGuarded(file, mutate)`：写前重读比对，冲突则基于最新内容重跑 mutate（最多 3 次）；save/update/delete/抽取全部改走它 |
+| `memory_update` 用 `renderMemory` 整份重写：丢未知 frontmatter 键、`name` 被改成文件名（P1） | 新增 `updateMemoryText`：只 patch 指定字段，保留 `tags/created/自定义` 与 `name`；抽取 update 分支同样改用它 |
+| 未闭合 `<!--` 注释吞掉其后全部索引（P1） | `stripTopLevelHtmlComments` 改为向后找 `-->`，找不到就原样保留剩余内容；围栏只认 0-3 空格缩进、闭合要求整行 |
+| 抽取失败/abort 后 pending 丢失，此后再无回合就永久漏抽（P1） | `inbox/inserted` 不再清空 pending；abort/失败（未毒丸）时 `st.pending ??= snapshot`，`finally` 在 idle 时自动重跑 |
+| 抽取中完成的回合被 `if (st.extracting) return` 丢弃（P1） | turn-stopping 不再因 extracting 早退，新快照覆盖 pending，本次 run 结束后续跑 |
+| 输出不可解析被当成「无需保存」并推进游标（P2，按 P1 处理） | `parseExtraction(..., {strict:true})` 非 agent 分支抛错；agent 5 轮全无合法 step 也抛错 |
+| 默认注入 global（原生无 global 层） | `injectGlobal` 默认 false；native 渲染只取 project scope |
+| `_archive` 留在 memory/ 内，ZCode 抽取会把已删记忆当活记忆 | 归档目录改到 `<project>/_archive`（与 memory/ 平级）；旧位置读取兼容 |
+| `normalizeCwd` 不 resolve（`.`/`..`/相对/UNC 与原生哈希不一致） | 先 `resolve()` 再小写/反斜杠；UNC 根保留 |
+| `atomicWrite` 跟随 symlink、无 fsync | 目标 symlink 直接拒绝；临时文件 `wx`；写后 `fsyncSync` |
+| UTF-16 记忆被按 GBK 解成乱码注入 | `readText` 识别 UTF-16 BOM / 首字节 0x00 / 含 NUL → 返回空（当不可读），GBK 回退保留 |
+| manifest 只给 80 条、无 mtime | 上限 200，行内带本地日期；`extractToolList` 同步 |
+| 多条同名记忆静默取第一条 | update/delete 先 `findMemoryFilesExact`，>1 返回候选 rel 列表 |
+| 索引匹配不容忍 `\` / `./` | `indexRelRe` 统一；空索引不再写 `# Memory Index` 标题 |
+| DSH 不注入日期，写记忆无法换算「今天」 | 新增独立 `current-date` section（`Today's date is YYYY-MM-DD.`），配置 `injectDate` 默认 true |
+| forget 提示与实现矛盾 | AGENT_SYSTEM 改为「工具只确认，最终 writes 必须包含 forget」 |
+
+### 21.2 未修（及原因）
+
+- **索引走 meta_user / instruction-file 通道**：DSH 只提供 `systemPrompt.section`，没有 Request User Context 附件通道；索引仍在 system prompt（order 8900），这是宿主能力差异，不是遗漏。
+- **真工具代理（Read/Grep/Glob/Write/Edit 并行、边查边写）**：`ctx.llm.stream` 没有暴露 tool-calling 消息循环；保持 JSON 单动作协议（最多 5 轮）。
+- **抽取输入用 durable runtime entries 全量历史**：DSH 公开 API 没有 `borrowReadOnlyRuntimeEntries`；用插件事件缓冲 + 24 条/24k 预算。
+- **prompt caching / 动态 maxTokens**：`ctx.llm.stream` 未暴露 cacheControl，按保守 8000 输出。
+- **YAML 解析（flow map、块标量）**：零依赖硬约束，保持逐行正则；已知不支持 `metadata: {type: x}`。
+- **硬删除**：归档是插件策略（可恢复），文案已如实描述为归档；原生 rm 白名单不采用。
+- **中文 slug / 中文词数阈值**：有意偏离，中文场景更好用（README 已注明）。
+- **语义召回**：原生本构建 `semantic-recall` 运行时不可达，不追。
+
+### 21.3 测试
+
+新增仓库内 `tests/`（四个 mock-ctx 脚本，`npm test`）：`smoke` 注册、`func` 读写与边界、`extract` 抽取全链路、`extract-retry` 失败自动重跑。本轮修复全部有对应用例。
