@@ -3282,6 +3282,11 @@ function trimSessionLog(st, maxMessages, maxChars) {
 // 省略说明行的长度也预先从预算里扣，避免「说明行不计预算」导致实际 prompt 超限。
 const TRANSCRIPT_LINE_CAP = 2000;
 const TRANSCRIPT_CAP_MARK = "…（中段已截断）…";
+// G1 积压续抽的边界：一次 idle 的 maintenance 内最多跑几个窗口、总时长多少。
+// 必须在同一个 runMaintenance 里循环——跨 job 续接会让 headless 在两次 maintenance
+// 之间观察到 idle 直接退出（whenIdle 只等 activityDone 恒定），尾段照样丢。
+const EXTRACT_CONTINUATION_MAX_PASSES = 6;
+const EXTRACT_CONTINUATION_DEADLINE_MS = 180000;
 // 超长单条（通常是助手长文本；工具结果入缓冲时已被截到 2000）保留头 + 尾：
 // 命令退出码、`Error:`、总结行都在尾部，只留头会把结论切掉。
 function capTranscriptLine(line, cap = TRANSCRIPT_LINE_CAP) {
@@ -4353,32 +4358,64 @@ function startPending(ctx, readCfg, agent, st) {
       if (signal.aborted) ac.abort();
       else signal.addEventListener("abort", onAbort, { once: true });
       try {
-        const out = (await runExtraction(ctx, readCfg(), selection, items, { ...info, signal: ac.signal, agent })) || {
-          writes: 0,
-          written: 0,
-        };
-        // 成功（包括模型判断"无需保存"）才推进游标；abort/失败保留游标，下轮重试。
-        st.cursorSeq = Math.max(st.cursorSeq, throughSeq);
-        st.lastExtractAt = Date.now();
-        const cursorMap = mergedCursorMap(readCfg(), info.sessionId, st.cursorSeq, info.createdAt);
-        writeExtractState(readCfg(), {
-          lastRunAt: new Date().toISOString(),
-          lastOutcome: out.written > 0 ? "ok" : out.writes > 0 ? "no-target" : "empty",
-          writes: out.writes,
-          written: out.written,
-          consecutiveFailures: 0,
-          lastError: "",
-          lastSessionId: info.sessionId || "",
-          lastCwd: info.cwd || "",
-          lastSkipReason: "",
-          // 整段被裁掉的未抽取事件数：0 也写，避免旧会话的计数残留。
-          droppedUnextracted: st.droppedUnextracted || 0,
-          droppedThroughSeq: st.droppedThroughSeq || 0,
-          lastWrites: Array.isArray(out.writeInfo) ? out.writeInfo : [],
-          // 成功即清掉历史毒丸，避免 status 长期展示过期区间。
-          lastPoison: { throughSeq: 0, error: "", at: "" },
-          ...(cursorMap ? { cursorBySession: cursorMap } : {}),
-        });
+        // 同一 maintenance 里按游标连续切窗：积压超过一个窗口时，抽完一窗立刻续下一窗，
+        // 直到本回合末条被覆盖（或触到上限/时限）。游标是单高水位，所以窗口永远从
+        // cursorSeq 之后取下一条，不会跳项；每窗成功即提交游标，崩溃/abort 只重跑剩余部分。
+        const startedAt = Date.now();
+        let passes = 0;
+        let totalWrites = 0;
+        let totalWritten = 0;
+        const allWriteInfo = [];
+        for (;;) {
+          const cc = readCfg();
+          const win = extractWindowFor(st, turn, cc.autoExtractMaxMessages);
+          if (!win.length) break;
+          const through2 = win[win.length - 1].seq;
+          const out = (await runExtraction(ctx, cc, selection, win, { ...info, signal: ac.signal, agent })) || {
+            writes: 0,
+            written: 0,
+          };
+          // 成功（包括模型判断"无需保存"）才推进游标；abort/失败保留游标，下轮重试。
+          st.cursorSeq = Math.max(st.cursorSeq, through2);
+          st.lastExtractAt = Date.now();
+          passes += 1;
+          totalWrites += out.writes || 0;
+          totalWritten += out.written || 0;
+          if (Array.isArray(out.writeInfo)) allWriteInfo.push(...out.writeInfo);
+          const cursorMap = mergedCursorMap(cc, info.sessionId, st.cursorSeq, info.createdAt);
+          writeExtractState(cc, {
+            lastRunAt: new Date().toISOString(),
+            lastOutcome: totalWritten > 0 ? "ok" : totalWrites > 0 ? "no-target" : "empty",
+            writes: totalWrites,
+            written: totalWritten,
+            consecutiveFailures: 0,
+            lastError: "",
+            lastSessionId: info.sessionId || "",
+            lastCwd: info.cwd || "",
+            lastSkipReason: "",
+            // 整段被裁掉的未抽取事件数：0 也写，避免旧会话的计数残留。
+            droppedUnextracted: st.droppedUnextracted || 0,
+            droppedThroughSeq: st.droppedThroughSeq || 0,
+            lastWrites: allWriteInfo.slice(0, Math.max(4, cc.autoExtractMaxWrites)),
+            // 成功即清掉历史毒丸，避免 status 长期展示过期区间。
+            lastPoison: { throughSeq: 0, error: "", at: "" },
+            ...(cursorMap ? { cursorBySession: cursorMap } : {}),
+          });
+          if (ac.signal.aborted) throw new Error("extract aborted between windows");
+          if (passes >= EXTRACT_CONTINUATION_MAX_PASSES) {
+            if (st.items.some((x) => x.seq > st.cursorSeq && x.turn <= turn)) {
+              debugLog("extract continuation capped", { passes, remaining: st.items.filter((x) => x.seq > st.cursorSeq).length });
+            }
+            break;
+          }
+          if (Date.now() - startedAt >= EXTRACT_CONTINUATION_DEADLINE_MS) {
+            debugLog("extract continuation deadline", { passes, ms: Date.now() - startedAt });
+            break;
+          }
+          // 还有未抽取消息才续窗（包含更早回合的积压：turn 条件覆盖 x.turn <= turn）。
+          if (!st.items.some((x) => x.seq > st.cursorSeq && x.turn <= turn)) break;
+          debugLog("extract continuation", { pass: passes + 1, cursor: st.cursorSeq });
+        }
       } finally {
         signal.removeEventListener("abort", onAbort);
       }

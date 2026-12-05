@@ -2,6 +2,9 @@
 // - 默认窗口 48（v0.10 是 24）：60 条消息时第一次抽取覆盖前 48 条，游标停在 48 条的高水位
 // - 30 条工具结果的回合：末尾工具结论仍在 prompt 里（尾部优先裁剪）
 // - 超预算时从尾部保留，单条工具输出 2k 截断，prompt 不爆
+// G1（v0.12）积压续抽：
+// - 单回合 100 条消息、之后没有新回合：同一次 idle 内续抽到末条（游标覆盖全部）
+// - 续抽必须在同一个 runMaintenance 里完成（跨 job 接续会让 headless 在窗口之间退出）
 // 用法: node extract-window.mjs [index.js 路径]
 import { pathToFileURL } from "node:url";
 import { mkdtempSync, existsSync, readFileSync, rmSync } from "node:fs";
@@ -69,15 +72,17 @@ async function runScenario({ overrides = {}, toolCount, toolText = (i) => `TOOL-
       data: { turn: 1, message: { toolCallId: `c${i}`, content: [{ type: "text", text: toolText(i) }] } },
     });
   }
+  // 续抽（G1）后一次 idle 会有多次 llm 调用：等到游标覆盖到本回合末条再断言。
+  const lastSeq = seq - 1;
   await emit("agent/turn-stopping", { agent, turn: 1 });
-  for (let i = 0; i < 400 && !seen.length; i++) await new Promise((r) => setTimeout(r, 10));
-  // 状态文件在 runMaintenance 的 promise 里写：等游标落盘，别只等 llm 调用。
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < 600 && !seen.length; i++) await new Promise((r) => setTimeout(r, 10));
+  // 状态文件在 runMaintenance 的 promise 里写：等游标覆盖末条落盘，别只等 llm 调用。
+  for (let i = 0; i < 300; i++) {
     const f = join(root, "_extract-state.json");
     if (existsSync(f)) {
       try {
         const s = JSON.parse(readFileSync(f, "utf8"));
-        if (s?.cursorBySession?.["sess-win"]?.seq) break;
+        if (s?.cursorBySession?.["sess-win"]?.seq >= lastSeq) break;
       } catch {
         /* 写一半 */
       }
@@ -92,21 +97,30 @@ async function runScenario({ overrides = {}, toolCount, toolText = (i) => `TOOL-
   } catch {
     /* noop */
   }
-  return { prompt: seen[0]?.prompt || "", system: seen[0]?.system || "", state, calls: seen.length, lastSeq: seq - 1 };
+  return {
+    prompt: seen[0]?.prompt || "",
+    system: seen[0]?.system || "",
+    prompts: seen.map((x) => x.prompt),
+    state,
+    calls: seen.length,
+    lastSeq,
+  };
 }
 
 try {
-  // 1. 60 条消息：默认窗口 48 → 覆盖 seq 2..49（工具有 RESULT-1..RESULT-47），不覆盖 RESULT-48。
+  // 1. 60 条消息：默认窗口 48 → 第一窗覆盖 seq 2..49（RESULT-1..47），然后续抽剩余 12 条。
   const big = await runScenario({
     toolCount: 59,
     toolText: (i) => `RESULT-${i}`,
     userText: "请把这个长回合里出现的发布命令和产物目录都记到长期记忆里，后面还要用。",
   });
-  check(big.calls >= 1, "60-message turn should trigger extraction");
+  check(big.calls >= 2, `60-message turn should continue past the first window (calls=${big.calls})`);
   check(big.prompt.includes("RESULT-47"), "window should cover the 48th message (RESULT-47)", big.prompt.slice(0, 200));
   check(!big.prompt.includes("RESULT-50"), "window of 48 must not cover seq 51+", big.prompt.slice(-300));
   const cur = big.state?.cursorBySession?.["sess-win"]?.seq;
-  check(cur === 49, "cursor should advance to seq 49 (48 messages)", cur);
+  // G1：续抽后游标必须覆盖本回合末条，否则结尾结论永不落盘。
+  check(cur === big.lastSeq, `cursor should advance to the turn's last seq (${big.lastSeq})`, cur);
+  check(big.prompts.at(-1).includes("RESULT-59"), "continuation window must cover the tail", big.prompts.at(-1).slice(-300));
 
   // 2. 30 条工具结果：末尾事实仍在 prompt（尾部优先）。
   const tail = await runScenario({
@@ -155,6 +169,21 @@ try {
   for (let i = 1; i <= 6; i++) check(multi.prompt.includes(`U${i}:`), `user message U${i} dropped`, multi.prompt.slice(0, 400));
   const marks = multi.prompt.split("用户消息已截断").length - 1;
   check(marks === 6, `each old user message should carry its truncation mark (got ${marks})`);
+
+  // 6. G1：100 条消息单回合、无新回合 → 同一 idle 内续抽，游标覆盖末条，无中间缺口。
+  const huge = await runScenario({
+    toolCount: 99,
+    toolText: (i) => `RESULT-${i}`,
+    userText: "这个回合很长：请把发布命令、产物目录和验证过的环境坑都记到长期记忆。",
+  });
+  check(huge.calls >= 3, `100-message turn should need >=3 windows (calls=${huge.calls})`);
+  check(huge.calls <= 6, `continuation must be bounded (calls=${huge.calls})`);
+  check(huge.state?.cursorBySession?.["sess-win"]?.seq === huge.lastSeq, "cursor must reach turn tail", huge.state?.cursorBySession?.["sess-win"]);
+  const joined = huge.prompts.join("\n---\n");
+  const missing = [];
+  for (let i = 1; i <= 99; i++) if (!joined.includes(`RESULT-${i}`)) missing.push(i);
+  check(missing.length === 0, `continuation must not leave gaps (missing ${JSON.stringify(missing.slice(0, 10))})`);
+  check(huge.prompts.at(-1).includes("RESULT-99"), "last window must contain the newest message", huge.prompts.at(-1).slice(-300));
 } finally {
   /* 清理在各 scenario 内完成 */
 }
