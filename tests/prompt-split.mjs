@@ -149,6 +149,51 @@ check(saved?.ok, "seed save failed", saved);
   check(/今天是 \d{4}-\d{2}-\d{2}/.test(i5), "plugin date belongs to the context section");
 }
 
+// 6. G8：无 cwd + user scope agent memory 仍要注入（规则与索引都不依赖 workspaceRoot）；
+//    project/local 没有 cwd 则整段跳过（agentMemoryRoot 会回落到 process.cwd()）。
+{
+  const store = mkdtempSync(join(tmpdir(), "zcm-splitstore-"));
+  const agentDir = join(store, "agent-memory", "reviewer");
+  mkdirSync(agentDir, { recursive: true });
+  writeFileSync(join(agentDir, "MEMORY.md"), "- [UserScopeFact](u.md) — user scope hook\n");
+  const { reg: reg6, ctx: ctx6 } = makeCtx();
+  mod.apply(ctx6, {
+    memoriesRoot: root,
+    enabled: true,
+    promptStyle: "native",
+    agentMemoryEnabled: true,
+    agentMemoryScope: "user",
+    agentMemoryStorageRoot: store,
+    agentMemoryName: "reviewer",
+  });
+  const r6 = reg6.sections.find((s) => s.name === "zcode-memory-rules");
+  const i6 = reg6.contexts.find((c) => c.name === "zcode-memory");
+  const arg6 = { agent: { session: { header: { agentPreset: "reviewer" } } } };
+  const rt6 = String(r6?.text(arg6));
+  const it6 = String(i6?.text(arg6));
+  check(rt6.includes("# Persistent Agent Memory"), "no-cwd user scope must still get agent memory rules", rt6.slice(0, 200));
+  check(it6.includes("## MEMORY.md"), "no-cwd user scope must still get the agent memory index");
+  check(it6.includes("UserScopeFact"), "no-cwd user scope index must list entries");
+  check(!rt6.includes("# Memory\n"), "no-cwd must not inject a project Memory header", rt6.slice(0, 200));
+  check(!it6.includes("Contents of "), "no-cwd must not inject a project index block");
+
+  // project scope 无 cwd：整段跳过。
+  const { reg: reg7, ctx: ctx7 } = makeCtx();
+  mod.apply(ctx7, {
+    memoriesRoot: root,
+    enabled: true,
+    promptStyle: "native",
+    agentMemoryEnabled: true,
+    agentMemoryScope: "project",
+    agentMemoryName: "reviewer",
+  });
+  const rt7 = String(reg7.sections.find((s) => s.name === "zcode-memory-rules")?.text(arg6));
+  const it7 = String(reg7.contexts.find((c) => c.name === "zcode-memory")?.text(arg6));
+  check(!rt7.includes("# Persistent Agent Memory"), "project scope without cwd must be skipped");
+  check(!it7.includes("## MEMORY.md"), "project scope without cwd must not get an agent index");
+  rmSync(store, { recursive: true, force: true });
+}
+
 try {
   rmSync(root, { recursive: true, force: true });
   rmSync(cwd, { recursive: true, force: true });
