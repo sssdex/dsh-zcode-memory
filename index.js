@@ -279,6 +279,9 @@ function promptMemoBaseParts(cfg, context) {
     cfg.injectProject ? "p1" : "p0",
     cfg.injectGlobal ? "g1" : "g0",
     cfg.writeEnabled ? "w1" : "w0",
+    // 规则段在 grantScope=dirs 时会多一句沙箱提示：memo key 必须带上它，否则
+    // 同 cwd 切换授权范围后 200ms 内可能命中旧文本。
+    cfg.grantScope,
     cfg.keepIndexLinks ? "l1" : "l0",
     cfg.indexBudgetChars,
     cfg.indexMaxLines,
