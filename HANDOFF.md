@@ -1212,3 +1212,46 @@ P2 快修：read/recall 可写主根优先（recall 在 pick 前折叠）、fall
 发布：commit → push main（Git Data API）→ tag `v1.2.1` → `gh release create`。npm 仍 1.1.2。
 
 
+## 33. v1.3.0：索引按会话冻结（2026-12-06）
+
+依据 `HANDOFF-research-2026-12-06.md` §4 的 P1。原始文档给了三件（静态外部块拆 section / 索引冻结 / 抽取间隔调大），落地时只做了第 2 件 + 第 3 件（第 3 件是 profile 配置，不改默认值），第 1 件弃做，理由见下。
+
+**做了什么**
+
+| 项 | 落点 |
+|---|---|
+| `indexRefresh: "session"`（默认） | `DEFAULTS` / `normCfg` / `promptMemoBaseParts` / `indexText()`。冻结键 `session.header.id + surface.contentGeneration + rulesMemoKey（配置签名）`，叠加 `indexEpoch`（本会话写记忆次数） |
+| 写工具 bump | `registerWriteTools(ctx, readCfg, { bumpIndexEpoch })`；`memory_save/update/delete/reindex(written>0)` 成功后 bump。不用模块级状态，多 apply 实例互不影响 |
+| 直写 bump | `registerExternalStamping(ctx, readCfg, { bumpIndexEpoch })`：`write/edit/apply_patch` 落到记忆根内 `.md`（含 `MEMORY.md`）时 bump；与 `stampExternalWrites` 开关无关。记忆根外写不 bump |
+| epoch 进 memo key | 索引段的 memo key 追加 `e<epoch>`：写成功后 200ms 内的求值也不会拿到旧文本 |
+| 冻结缓存容量 | 文本缓存 8 条、epoch 表 32 个 sid（丢最老，代价只是那一会话多 reseed 一次） |
+| 抽取间隔 | `D:\DeepSeek-DSH\profiles\desktop\cordis.patch.yml` → `autoExtractMinIntervalMs: 900000`（配置项，插件默认仍 300000） |
+
+**为什么不做「静态外部索引拆进 section」**
+
+§4 的收益口径是「每次变化 12.1k → 3.2k」，但它假设索引还会在会话中途变化。冻结之后记忆段已经**不再中途变化**，这一项的边际收益只剩「别人（image-gen canvas / web-surface）改同一条 join 快照时，那 9k 外部块被顺带重发」，而实测外部块只在 7 次快照里出现（`extraReadRoots` 12-06 才配）、占全部注入 3.55%。相反，一旦外部库在会话中途被写（本机布局里 DSH 自己的记忆根就是 ZCode 的「外部只读根」），system 段一变就是**整段前缀失效**（当前 prompt 已到 170k 量级），比尾部重发贵一个量级。所以保留 `zcode-memory` 单段 context、外部块仍在尾部。
+
+**契约变化（写进 README 与 release notes）**
+
+- 会话内后台新抽取的记忆不进索引，正文仍可 `memory_read`/`recall`/`list`；下个会话或 compaction 可见。要旧行为设 `indexRefresh: "change"`。
+- 模型直写记忆文件（`write`/`edit`/`apply_patch`）**会**重读——它写进去的东西本会话就该看得见。
+- `tests/prompt-split.mjs` 第 2 例从「append 后必须刷新」改为「append 后必须**不**刷新」，规则段逐字符不变仍断言。
+- 新增 `tests/index-freeze.mjs`（6 组 / 27 条断言）。`npm test` 29 套全绿。
+
+**收益口径（2026-12-07 复核后更正）**
+
+初稿写「6 个会话 28 次 → 每会话一次（−75.6%）」是**错的**：调研文档 §2.3 那一列是「该段出现在多少次快照里」，不是「它触发多少次重发」。逐次比对相邻快照的 section 集合后：
+
+| 口径 | 数字 |
+|---|---|
+| 快照总数 / 有变化的重发 | 593 / 383 |
+| 仅 `zcode-memory` 变（冻结可省） | **19**（5.0%） |
+| 记忆 + 别段一起变（仍要重发，只是少携带一块） | 2 |
+| 仅其他段变 | 362 |
+| **剔除已停用的灵枢后** | 84 次重发里 **19 次 = 22.6%**（第一大驱动 `app:web-surface` 50 次） |
+
+关键额外发现：383 次里 **299 次由 `lingshu:session-window` 驱动**，而灵枢（`@furongjun1999/dsh-memory`）在 profile 里 **2026-11-13 就已停用**——这 7 个老会话把分母抬高了 4.5 倍。按当前配置看，记忆段是第二大重发源，本版在「现役」会话里省掉的份额是 22.6%，不是 5%。
+
+**没碰**
+
+`stash@{0}`（injectExternal 设置页开关）仍然挂着。调研文档 `HANDOFF-research-2026-12-06.md` 的 §6.4 判定它「值 3.55% 注入量 + 让 ZCode 记忆变成仅工具可见，别按原样续」；本仓库没有 §6.4，别去找。

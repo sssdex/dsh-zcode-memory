@@ -122,6 +122,12 @@ const DEFAULTS = {
   // 消息，system 前缀缓存不失效）；system = 旧行为（systemPrompt.section）。
   // 只在 DSH 提供 systemPrompt.context 时生效，缺失自动回退 section。
   promptChannel: "context",
+  // 索引刷新时机：session = 按会话冻结（新会话 / compaction（surface.contentGeneration 变号）/
+  // 本会话 memory_save|update|delete 成功后才重读）；change = 每次 MEMORY.md 变化就重读
+  // （v1.2.1 及以前的行为）。冻结的收益来自「快照不再因索引微变重发」：实测 6 个会话里
+  // 索引驱动的快照 28 次 → 每会话一次；autoExtract 回合末尾写库不再打断注入段。
+  // 代价：会话内新抽取的记忆不进索引（正文仍可 memory_read/recall 到），下个会话/压缩后可见。
+  indexRefresh: "session",
   // ZCode 的 workspaceIdentity：设置后用它（trim 后原文）代替 cwd 做项目目录哈希源，
   // 目录 slug 固定为 project（与 zcode.cjs 的 resolveProjectMemoryRoot 一致）。
   workspaceIdentity: "",
@@ -393,6 +399,8 @@ function normCfg(config) {
   c.keepIndexLinks = toBool(c.keepIndexLinks, true);
   c.promptStyle = String(c.promptStyle || "").toLowerCase() === "plugin" ? "plugin" : "native";
   c.promptChannel = String(c.promptChannel || "").toLowerCase() === "system" ? "system" : "context";
+  // 冻结是默认：只有显式写 change 才回到「每次变化都重读」。空值/写错不静默改变默认。
+  c.indexRefresh = String(c.indexRefresh || "").toLowerCase() === "change" ? "change" : "session";
   c.workspaceIdentity = typeof c.workspaceIdentity === "string" ? c.workspaceIdentity.trim() : "";
   c.autoExtractToolAgent = toBool(c.autoExtractToolAgent, true);
   c.autoExtractNativeTools = toBool(c.autoExtractNativeTools, true);
@@ -443,6 +451,8 @@ function promptMemoBaseParts(cfg, context) {
     // 最坏情况是沿用 200ms 内的旧选行；追加写 MEMORY.md 会立刻刷新 key。
     cfg.indexTruncateOrder,
     cfg.fallbackCwd,
+    // 冻结模式决定同一会话内文本是否随文件变化：必须进 key，否则 200ms 内切换配置会串文本。
+    cfg.indexRefresh,
     // 外部只读根改变读作用域（注入哪些 MEMORY.md），必须进 key。
     // identity 会改变查找哈希，externalLabel 改变标注文案，一并进 key。
     (cfg.extraReadRoots || []).map((x) => `${x.root}|${x.cwd}|${x.identity || ""}`).join("~"),
@@ -3197,7 +3207,11 @@ function registerSandboxGrants(ctx, readCfg) {
   }
 }
 
-function registerWriteTools(ctx, readCfg) {
+// hooks.bumpIndexEpoch(session)：索引按会话冻结时，写成功后要让下次求值重读（见 apply 里的
+// 「索引快照冻结」）。写成注入而不是模块级状态：同一进程 apply 多次（测试/多 profile）时
+// 各实例的冻结缓存必须互不影响。
+function registerWriteTools(ctx, readCfg, hooks = {}) {
+  const bumpIndexEpoch = typeof hooks.bumpIndexEpoch === "function" ? hooks.bumpIndexEpoch : () => {};
   const common = { type: "object", additionalProperties: false };
 
   ctx.tools.register({
@@ -3291,6 +3305,8 @@ function registerWriteTools(ctx, readCfg) {
         });
         // 目录已建好：立即补授沙箱写权限（grantScope=dirs 时这是「save 后即可直写」的关键）。
         notifySandboxGrant(exec?.agent?.session);
+        // 索引冻结（indexRefresh:"session"）下必须让下一次求值重读，否则模型看不到刚存的条目。
+        bumpIndexEpoch(exec?.agent?.session);
         return { ok: true, message: `已保存 ${name}.md 并更新索引${bodyCapNote(capped.truncated)}`, file };
       } catch (e) {
         return { ok: false, message: String(e?.message || e) };
@@ -3437,6 +3453,7 @@ function registerWriteTools(ctx, readCfg) {
           }
         });
         notifySandboxGrant(exec?.agent?.session);
+        bumpIndexEpoch(exec?.agent?.session);
         return { ok: true, message: `已更新 ${slug}.md${bodyCapNote(bodyTruncated)}`, file };
       } catch (e) {
         return { ok: false, message: String(e?.message || e) };
@@ -3550,6 +3567,7 @@ function registerWriteTools(ctx, readCfg) {
           }
         });
         notifySandboxGrant(exec?.agent?.session);
+        bumpIndexEpoch(exec?.agent?.session);
         return { ok: true, message: `已归档到 _archive/`, archived: dest };
       } catch (e) {
         return { ok: false, message: String(e?.message || e) };
@@ -3990,6 +4008,8 @@ function registerWriteTools(ctx, readCfg) {
       if (scope !== "global" && !hasCwdProject && hasFallbackProject) {
         parts.push("fallbackCwd 的项目记忆仅可读，未纳入 reindex。");
       }
+      // 自愈改写了索引：冻结模式下同样要让下次求值重读。
+      if (!dryRun && written > 0) bumpIndexEpoch(exec?.agent?.session);
       return { ok: true, message: parts.join(" "), dryRun, written: written > 0, dirs: dirs.map((d) => d.dir), added, missing, duplicates, skipped };
     },
   });
@@ -4516,17 +4536,33 @@ async function stampExternalWrites(exec, result, cfg) {
 }
 
 // 与 autoRemember 解耦：即使 autoRemember 关着也要补戳，所以单独注册一条 post-execute。
-function registerExternalStamping(ctx, readCfg) {
+// hooks.bumpIndexEpoch：模型绕过 memory_save 直写记忆文件时，冻结的索引必须重读（见 apply
+// 里的「索引快照冻结」）。与 stampExternalWrites 开关无关——那是补戳，这是可见性。
+function registerExternalStamping(ctx, readCfg, hooks = {}) {
+  const bumpIndexEpoch = typeof hooks.bumpIndexEpoch === "function" ? hooks.bumpIndexEpoch : () => {};
   if (typeof ctx.on !== "function") return;
   ctx.on("tools/post-execute", async (exec, result, next) => {
     const decision = await next();
     try {
       const c = readCfg();
-      if (!c.enabled || !c.writeEnabled || !c.stampExternalWrites) return decision;
+      if (!c.enabled || !c.writeEnabled) return decision;
       if (decision?.kind !== "accept") return decision;
+      const root = expandHome(c.memoriesRoot);
+      const session = exec?.agent?.session;
+      // 直写检测只认「落点确实在记忆根内的 .md」，按参数与工具返回的规范路径两边取并集；
+      // includeIndex 才算 MEMORY.md（补戳要跳过索引，可见性不能跳）。
+      // 只对文件写工具做这层解析：bash/检索类工具的参数可能很大，没必要走 collectCandidatePaths。
+      if (STAMP_TOOLS.has(String(exec?.name || "").toLowerCase()) && !isSubagentSession(session)) {
+        const touched = new Set([
+          ...memoryWritePaths(exec, root, session?.header?.cwd, { includeIndex: true }),
+          ...memoryWritePaths(resultMemoryPaths(result), root, session?.header?.cwd, { includeIndex: true }),
+        ]);
+        if (touched.size) bumpIndexEpoch(session);
+      }
+      if (!c.stampExternalWrites) return decision;
       await stampExternalWrites(exec, result, c);
     } catch (e) {
-      // 补戳失败绝不能改变工具结果。
+      // 补戳/重读标记失败绝不能改变工具结果。
       debugLog("stamp hook failed", String(e?.message || e));
     }
     return decision;
@@ -7433,6 +7469,77 @@ export function apply(ctx, config) {
     };
   };
 
+  // ---------- 索引快照冻结（v1.3.0） ----------
+  // 实测（HANDOFF-research-2026-12-06 §2.3）：索引每变一次就重发一条快照，6 个会话共 28 次；
+  // 而快照间隙中位数 0.24 分钟、80% 小于 5 分钟——大量重发是同一回合内的突发，驱动源不是记忆，
+  // 但记忆段每次都被重发一遍（整条 user 快照含全部 section，join 后重新计费）。
+  // 按会话冻结后只剩「新会话一次 + 压缩后一次」。
+  // 冻结键 = sessionId + surface.contentGeneration + 配置/作用域签名，另叠「本会话写记忆次数」：
+  //   - contentGeneration 在 compaction（replace / 图片省略）时变号 → 自动 reseed；
+  //   - 配置热更（writeEnabled / 预算 / 外部根…）改变签名 → reseed（否则冻结会把旧配置焊死）；
+  //   - memory_save/update/delete 成功后 bump → 模型刚存的条目下次求值即可见，
+  //     冻结不能让规则里「保存前先查索引去重」失效；
+  //   - autoExtract（回合末尾后台写库）与外部进程写文件**不** bump，这才是省下来的大头。
+  // 取不到 sessionId（老宿主 / 测试 / 异常）时不冻结，退回每次重读——不能用一个空 key 让
+  // 两个会话互相串文本。
+  const indexFreeze = new Map(); // `${sid}\u0000${gen}\u0000${sig}` -> { epoch, text }
+  const indexEpoch = new Map(); // sid -> 本会话写记忆次数
+  const sessionIdOf = (session) => {
+    const h = session?.header;
+    return String(h?.id ?? h?.sessionId ?? "");
+  };
+  // 本会话的写记忆次数（冻结有效期的一部分）。也用于 memo key：写成功后即使
+  // MEMORY.md 的 stat 没变（比如刚被自己改写又改回同样大小），也要让 200ms 内的
+  // 缓存失效，不能等下一次 stat 变化。
+  const indexEpochOf = (c, context) => {
+    if (c.indexRefresh !== "session") return 0;
+    return indexEpoch.get(sessionIdOf(context?.agent?.session)) || 0;
+  };
+  const bumpIndexEpoch = (session) => {
+    const sid = sessionIdOf(session);
+    if (!sid) return;
+    indexEpoch.set(sid, (indexEpoch.get(sid) || 0) + 1);
+    // 进程内长期运行时别无限增长：丢最老的 sid（丢掉只会让那一会话多 reseed 一次）。
+    while (indexEpoch.size > 32) indexEpoch.delete(indexEpoch.keys().next().value);
+  };
+  const buildIndexText = (c, context) => {
+    const cwd = context?.agent?.session?.header?.cwd;
+    const parts = [];
+    // agent memory 是另一套子系统（ZCode # Persistent Agent Memory）：`## MEMORY.md`
+    // 是易变索引，跟项目索引一起留在 context。
+    const agentIndex = buildAgentMemoryIndex(c, context, agentHasWriteTools(ctx, context?.agent));
+    if (agentIndex) parts.push(agentIndex);
+    // 空 cwd 会话：主根项目库无法定位，但 global / fallbackCwd / 外部根的显式 cwd
+    // 仍有确定目录。工具（memory_list/status/read）一直能看到它们，注入也必须一致，
+    // 否则会出现「工具能读到、模型索引里却没有」的不对称。
+    const dirs = scopes(c.memoriesRoot, cwd, c);
+    // 原生风格：`Contents of <MEMORY.md>` 索引块（原生裁剪/WARNING 文案）。
+    // indexBudgetChars / indexMaxLines 在这里也生效，默认值就是原生值（每文件
+    // 200 行 / 25k 字符），所以不配置时与原生逐字符一致；截断策略见 indexTruncateOrder。
+    const memIndex = c.promptStyle === "native" ? buildNativeMemoryIndex(c, dirs) : buildPluginMemoryIndex(c, dirs);
+    if (memIndex) parts.push(memIndex);
+    return parts.join("\n\n");
+  };
+  const indexText = (c, context) => {
+    if (c.indexRefresh !== "session") return buildIndexText(c, context);
+    const session = context?.agent?.session;
+    const sid = sessionIdOf(session);
+    if (!sid) return buildIndexText(c, context);
+    const gen = Number(session?.surface?.contentGeneration);
+    // 签名取规则段的 key（配置 + cwd + preset + 工具集，**不含** MEMORY.md 的 stat）：
+    // 配置热更要 reseed，文件变化不能。
+    const sig = rulesMemoKey(c, context);
+    const key = `${sid}\u0000${Number.isFinite(gen) ? gen : 0}\u0000${sig}`;
+    const epoch = indexEpochOf(c, context);
+    const hit = indexFreeze.get(key);
+    if (hit && hit.epoch === epoch) return hit.text;
+    const text = buildIndexText(c, context);
+    indexFreeze.set(key, { epoch, text });
+    // 每会话（每个签名）一条；上限 8 条（≈8 × 索引体积，压缩后 indexBudgetChars 上界之内）。
+    while (indexFreeze.size > 8) indexFreeze.delete(indexFreeze.keys().next().value);
+    return text;
+  };
+
   // ---------- 日期（对齐 ZCode 的 Current Date 段） ----------
   // 原生在 Request User Context 之后注入 `Today's date is YYYY-MM-DD.`。
   // DSH standard preset 的 dsh-time-context 已每回合注入带日期的时间快照（injectDate 默认关）；
@@ -7481,31 +7588,21 @@ export function apply(ctx, config) {
   // 只放「索引/目录/日期」——随记忆文件与日期变化，不随对话变化；正文走 memory_recall。
   // 走 context 通道时排在 cwd(100)/sandbox(110)/approval(115)/subagent(120) 之后。
   // 老版本 DSH 没有 context()：按 promptChannel="system" 回退到 section（name 不变）。
+  // v1.3.0：文本由 indexText() 产出——默认按会话冻结，见上面的「索引快照冻结」。
   registerPrompt({
     name: "zcode-memory",
     sectionOrder: 8900,
     contextOrder: 155,
-    text: memoizePromptText((context) => {
-      const c = readCfg();
-      if (!c.enabled) return "";
-      if (isSubagentSession(context?.agent?.session)) return "";
-      const cwd = context?.agent?.session?.header?.cwd;
-      const parts = [];
-      // agent memory 是另一套子系统（ZCode # Persistent Agent Memory）：`## MEMORY.md`
-      // 是易变索引，跟项目索引一起留在 context。
-      const agentIndex = buildAgentMemoryIndex(c, context, agentHasWriteTools(ctx, context?.agent));
-      if (agentIndex) parts.push(agentIndex);
-      // 空 cwd 会话：主根项目库无法定位，但 global / fallbackCwd / 外部根的显式 cwd
-      // 仍有确定目录。工具（memory_list/status/read）一直能看到它们，注入也必须一致，
-      // 否则会出现「工具能读到、模型索引里却没有」的不对称。
-      const dirs = scopes(c.memoriesRoot, cwd, c);
-      // 原生风格：`Contents of <MEMORY.md>` 索引块（原生裁剪/WARNING 文案）。
-      // indexBudgetChars / indexMaxLines 在这里也生效，默认值就是原生值（每文件
-      // 200 行 / 25k 字符），所以不配置时与原生逐字符一致；截断策略见 indexTruncateOrder。
-      const memIndex = c.promptStyle === "native" ? buildNativeMemoryIndex(c, dirs) : buildPluginMemoryIndex(c, dirs);
-      if (memIndex) parts.push(memIndex);
-      return parts.join("\n\n");
-    }),
+    text: memoizePromptText(
+      (context) => {
+        const c = readCfg();
+        if (!c.enabled) return "";
+        if (isSubagentSession(context?.agent?.session)) return "";
+        return indexText(c, context);
+      },
+      // epoch 进 key：写记忆成功后 200ms 内的求值也要拿到新文本（stat 可能没变）。
+      (c, context) => `${promptMemoKey(c, context)}|e${indexEpochOf(c, context)}`,
+    ),
   });
 
   // ---------- 按需召回 ----------
@@ -7723,13 +7820,13 @@ export function apply(ctx, config) {
     },
   });
 
-  registerWriteTools(ctx, readCfg);
+  registerWriteTools(ctx, readCfg, { bumpIndexEpoch });
   // 记忆目录在 workspace-write 根之外：给每个会话申请写授权（缺失 sandbox-policy 时跳过）。
   registerSandboxGrants(ctx, readCfg);
   registerMemoryCommand(ctx, readCfg);
   registerAutoExtract(ctx, readCfg);
   registerAutoRemember(ctx, readCfg);
-  registerExternalStamping(ctx, readCfg);
+  registerExternalStamping(ctx, readCfg, { bumpIndexEpoch });
   registerSubagentGuard(ctx, readCfg);
   // 设置页：展示记忆 + 开关（依赖 webServer，缺失时静默降级）。
   registerSettingsApi(ctx, readCfg, toggle, { refresh: refreshToggle, afterToggle });

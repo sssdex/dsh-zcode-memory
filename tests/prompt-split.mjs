@@ -3,6 +3,7 @@
 // - 规则段只依赖配置/cwd/preset/工具集：索引文件增删不改变规则段文本（前缀缓存稳定）
 // - agent memory 提示体在规则段、`## MEMORY.md` 索引在上下文段
 // - writeEnabled=false：规则段只有只读 header（无 Notes），索引仍可读
+// - v1.3.0：索引默认按会话冻结，直接改 MEMORY.md 不再刷新 context（写入工具/compaction 才重读）
 // 用法: node prompt-split.mjs [index.js 路径]
 import { pathToFileURL } from "node:url";
 import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync } from "node:fs";
@@ -92,7 +93,12 @@ check(saved?.ok, "seed save failed", saved);
     await new Promise((res) => setTimeout(res, 260));
     const rAfter = rules();
     const iAfter = index();
-    check(iAfter.includes("AppendedFact"), "index context must refresh after MEMORY.md change");
+    // v1.3.0 起默认 indexRefresh:"session"：会话内**非本插件工具**造成的索引变化不重发快照
+    // （外部进程 / autoExtract 写库）。工具写与 compaction 的表现见 index-freeze.mjs。
+    check(iAfter === iBefore, "frozen index must not change on a plain file append", {
+      lenBefore: iBefore.length,
+      lenAfter: iAfter.length,
+    });
     check(rAfter === rBefore, "rules text must stay byte-identical when the index changes");
     check(rBefore.length > 500, "rules text unexpectedly short", rBefore.length);
   }
