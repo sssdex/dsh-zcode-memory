@@ -1169,3 +1169,22 @@ README 同步补齐限制措辞：坏状态 fail-closed、跨进程 ≤1 秒写�
 注：`applyExtraction` 曾短暂加入 `signal?.aborted` 检查以拦截「关闭后连已完成窗口也不写」，导致 `backlog-state` 失败；已按语义移除（关闭只看开关），`startPending` 的 abort 监听保持不变。
 
 **发布**：commit → push main → tag `v1.1.2` → push tag → `gh release create`（直连会 SSL reset，走 2080 代理）。`npm test` 27 套全绿后执行。
+
+## 31. v1.2.0：extraReadRoots 只读外部根 + 四路审查/P2 收口（2026-12-06）
+
+用户要求 DSH 的记忆不再写 ZCode 根、改为自己一个 D 盘目录，但仍能读 ZCode 记忆。实现为 `extraReadRoots`，并完成四路只读审查（无 P0）与 P2 收口。
+
+| 类别 | 内容 |
+|---|---|
+| 新功能 | `extraReadRoots`（字符串或 `{root,cwd,identity}`；只读；参与注入/recall/read/list/status/设置页；写工具/抽取/reindex/直写 guard 永不落外部根）；`externalLabel`（默认 ZCode）；`indexTotalBudgetChars`（native 总额预算，默认 50k） |
+| 审查 P1 | 外部精确名 + 主根近似标题时 update/delete 拒绝 fallback；重复/重叠根归一化去重；native 外部 global 标只读；plugin 预算顺序；symlink/junction 读侧一致；直写 guard 覆盖外部根 |
+| 召回去重 | 同 name+body 跨根镜像只返回一份，且优先可写主根（外部 mtime 更新不会顶掉主根） |
+| 设置页 | 外部条目 `readOnly:true`、`workspaceId` 带 `ex:<tag>:`；只读徽标；`counts` 新增 `readOnly`/`writable`；多个外部根显示名带 tag |
+| `memory_status` | `dirs` 改为结构化 `{dir,scope,readOnly,external,fallback,anchor}`（**schema 变更**） |
+| 性能 | `listWorkspaceDirs` 去双走查；GET 指纹缓存 + 3s TTL；`readText` 8MB 上限；查看器单条 20k/总量 4MB 上限 |
+| 路径/空 cwd | root/cwd realpath 归一（8.3/junction 去重）；空 cwd 注入与工具对外部 `{cwd}` 可见性一致 |
+
+测试：`tests/extra-read-roots.mjs` 新增审查 R1–R12 + P2-A～P2-E；`client-bundle` 覆盖只读徽标；`npm test` **28 套全绿**。DSH 重启验收：`memoriesRoot=D:\DeepSeek-DSH\memories`，counts 95 = 22 可写 + 73 只读，外部 tag `c103013f`，status 结构化，空 cwd 注入含外部块。
+
+发布：commit → push main（本次 github.com:443 被掐，走 `D:\legado-work\tools\push_commit_api.py` 的 Git Data API）→ tag `v1.2.0` → `gh release create`。npm 未发布（仍 1.1.2）。
+

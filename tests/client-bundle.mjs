@@ -159,7 +159,7 @@ if (captured) {
         body: "项目正文。",
       };
       // 同一工作区、同 basename、不同子目录：rel 必须让 React key 不撞。
-      const item2 = { ...item, rel: "b/topic.md", title: "B 版", name: "topic-b", body: "另一份正文。" };
+      const item2 = { ...item, rel: "b/topic.md", title: "B 版", name: "topic-b", body: "另一份正文。", readOnly: true };
       const view = {
         ok: true,
         enabled: true,
@@ -167,7 +167,7 @@ if (captured) {
         stateEnabled: null,
         stateError: "",
         memoriesRoot: "C:/memories",
-        counts: { total: 2, project: 2, global: 0 },
+        counts: { total: 2, project: 2, global: 0, readOnly: 1, writable: 1 },
         page: { offset: 0, limit: 200, returned: 2, hasMore: false },
         items: [item, item2],
       };
@@ -217,6 +217,23 @@ if (captured) {
         }
         return null;
       };
+      // className 可以是多类名（如 `dsh-zmem-badge dsh-zmem-badgeRo`）。
+      const findClassHas = (node, cls) => {
+        if (!node || typeof node !== "object") return null;
+        if (Array.isArray(node)) {
+          for (const child of node) {
+            const hit = findClassHas(child, cls);
+            if (hit) return hit;
+          }
+          return null;
+        }
+        if (node.props && String(node.props.className || "").split(/\s+/).includes(cls)) return node;
+        for (const child of node.children || []) {
+          const hit = findClassHas(child, cls);
+          if (hit) return hit;
+        }
+        return null;
+      };
       const findAllClass = (node, cls, out = []) => {
         if (!node || typeof node !== "object") return out;
         if (Array.isArray(node)) {
@@ -242,6 +259,7 @@ if (captured) {
         }
         const heads = findAllClass(loadedTree, "dsh-zmem-itemHead");
         eq(heads.length, 2, "loaded view must render both memory rows");
+        ok(!!findClassHas(loadedTree, "dsh-zmem-badgeRo"), "readOnly rows must render the read-only badge");
         const controls = heads.map((x) => x.props["aria-controls"]).filter(Boolean);
         eq(new Set(controls).size, controls.length, "body ids must be unique across same-basename rows");
         eq(controls.length, 1, "only the expanded row may point at a body");

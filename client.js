@@ -92,7 +92,7 @@ window.__ModuleLoader__.load({
       'list.hint': '这里列出所有工作区和全局的记忆，按更新时间倒序；模型注入只覆盖当前工作区（以及按配置开启的全局），所以页面条数可能多于模型可见条数。默认显示最新 200 条，可「加载更多」；点一行展开正文。',
       'list.refresh': '刷新',
       'list.search': '搜索已加载条目的标题、摘要、正文…',
-      'list.count': '{total} 条 · 项目 {project} / 全局 {global}',
+      'list.count': '{total} 条 · 可写 {writable} / 只读 {readOnly} · 项目 {project} / 全局 {global}',
       'list.empty': '还没有任何记忆。开启功能后，对话里的长期事实会自动抽取到这里。',
       'list.noMatch': '没有匹配的记忆。',
       'list.truncated': '正文已截断（全文 {chars} 字符）。',
@@ -119,6 +119,7 @@ window.__ModuleLoader__.load({
 
       'scope.global': '全局',
       'scope.project': '项目',
+      'badge.readOnly': '只读',
       'type.user': '用户',
       'type.feedback': '反馈',
       'type.project': '项目',
@@ -148,7 +149,7 @@ window.__ModuleLoader__.load({
       'list.hint': 'Lists workspace and global memories across all workspaces, newest first. Model injection only covers the current workspace (and global when enabled), so this page can show more than the model sees. The newest 200 load first; use “Load more” for older ones. Click a row to read the body.',
       'list.refresh': 'Refresh',
       'list.search': 'Search loaded titles, summaries, bodies…',
-      'list.count': '{total} memories · {project} project / {global} global',
+      'list.count': '{total} memories · {writable} writable / {readOnly} read-only · {project} project / {global} global',
       'list.empty': 'No memories yet. Once the feature is on, durable facts from conversations are extracted here.',
       'list.noMatch': 'No matching memories.',
       'list.truncated': 'Body truncated ({chars} characters in full).',
@@ -175,6 +176,7 @@ window.__ModuleLoader__.load({
 
       'scope.global': 'Global',
       'scope.project': 'Project',
+      'badge.readOnly': 'Read-only',
       'type.user': 'User',
       'type.feedback': 'Feedback',
       'type.project': 'Project',
@@ -241,6 +243,7 @@ window.__ModuleLoader__.load({
 .dsh-zmem-itemTitle{font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dsh-zmem-badge{flex:none;padding:0 6px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary);font-size:10px;line-height:16px;font-weight:400}
 .dsh-zmem-badgeGlobal{color:var(--dsw-alias-state-business-primary,var(--dsw-alias-label-primary))}
+.dsh-zmem-badgeRo{border-style:dashed}
 .dsh-zmem-date{flex:none;margin-left:auto;color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));font-size:11px;font-variant-numeric:tabular-nums}
 .dsh-zmem-desc{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .dsh-zmem-rel{color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));font-size:11px;line-height:16px}
@@ -310,7 +313,8 @@ window.__ModuleLoader__.load({
       const key = itemKey(it)
       const bodyId = `dsh-zmem-body-${hashKey(key)}`
       const scopeLabel = it.scope === 'global'
-        ? t('scope.global')
+        // 外部 global 与主根 global 原本都只显示「全局」，来源（含只读标记）会被丢掉。
+        ? (it.workspace ? `${t('scope.global')} · ${it.workspace}` : t('scope.global'))
         : (it.workspace || t('scope.project'))
       const typeLabel = it.type
         ? (zh['type.' + it.type] !== undefined ? t('type.' + it.type) : String(it.type))
@@ -340,6 +344,9 @@ window.__ModuleLoader__.load({
               key: 's',
               className: it.scope === 'global' ? 'dsh-zmem-badge dsh-zmem-badgeGlobal' : 'dsh-zmem-badge',
             }, scopeLabel),
+            it.readOnly === true
+              ? h('span', { key: 'ro', className: 'dsh-zmem-badge dsh-zmem-badgeRo' }, t('badge.readOnly'))
+              : null,
             typeLabel ? h('span', { key: 'ty', className: 'dsh-zmem-badge' }, typeLabel) : null,
             h('span', { key: 'd', className: 'dsh-zmem-date' }, it.updated || ''),
           ]),
@@ -399,7 +406,19 @@ window.__ModuleLoader__.load({
                 ...prev,
                 counts: body.counts,
                 page: body.page,
-                items: [...prev.items, ...body.items],
+                // 外部只读库可能正被 ZCode 实时写入：offset 翻页在两次请求间会重复/跳过。
+                // 按 key 合并去重，保留先到的条目。
+                items: (() => {
+                  const seen = new Set()
+                  const out = []
+                  for (const it of [...prev.items, ...body.items]) {
+                    const k = `${it.scope}\u0000${it.workspaceId}\u0000${it.rel}`
+                    if (seen.has(k)) continue
+                    seen.add(k)
+                    out.push(it)
+                  }
+                  return out
+                })(),
               }
             : body))
           setFailure('')
@@ -547,6 +566,8 @@ window.__ModuleLoader__.load({
               total,
               project: view.counts?.project ?? '0',
               global: view.counts?.global ?? '0',
+              readOnly: view.counts?.readOnly ?? '0',
+              writable: view.counts?.writable ?? String(Math.max(0, total - (Number(view.counts?.readOnly) || 0))),
             })),
             h('p', { key: 'root', className: 'dsh-zmem-root' }, t('list.root', { path: view.memoriesRoot || '' })),
           ]),
