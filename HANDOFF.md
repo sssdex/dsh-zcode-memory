@@ -1188,3 +1188,27 @@ README 同步补齐限制措辞：坏状态 fail-closed、跨进程 ≤1 秒写�
 
 发布：commit → push main（本次 github.com:443 被掐，走 `D:\legado-work\tools\push_commit_api.py` 的 Git Data API）→ tag `v1.2.0` → `gh release create`。npm 未发布（仍 1.1.2）。
 
+## 32. v1.2.1：v1.2.0 四路复检 P1 收口（2026-12-06）
+
+复检报告（`D:\zcode文件\复检报告-dsh-zcode-memory-v1.2.0-20261206.md`）判定「不建议按 10f8387 现状发布」：6 个 P1，其中 junction 与直写 guard 两族是 v1.2.0 新引入的回归。本版按报告 §5 顺序修完 1–7，P2 做快修，性能/翻页/抽取通道留作已知边界。
+
+| P1 | 修法 |
+|---|---|
+| A 嵌套 junction 读写不一致 | `isRealDirChain` 检查 `projects/<name>`/`memory`/`global` 每一级，读（注入/list/status/设置页/查看器）与 `scopesStrict/resolveWriteDir` 一致拒绝；`findDirByHash` 遍历所有 `-hash` 候选；`assertInside` 对已存在路径/父目录做 realpath 包含检查 |
+| B 外部根与主根重叠误伤 | `normExtraReadRoots` 丢弃等于/包含/位于主根的根；guard 主根优先 `continue` 后再判外部 |
+| C 别名绕过 guard | `canonicalWritePath`（已存在 realpath；新建文件 realpath(父)+basename），候选与 roots 两边归一；guard/stamp/`isMemoryWriteCall` 同步 |
+| D fallback 精确名误伤 | `externalExactMemory` → `readOnlyExactMemory`（external + fallback），update/delete 拒绝模糊 fallback |
+| E total 预算默认漂移 | `indexTotalBudgetChars` 默认改回 `0`；显式启用时 native 按主根项目优先排序；memo key 补 total/label/identity |
+| F ex.cwd realpath 改哈希 | cwd 保留 `resolve` 字面路径参与哈希，canonical 只用于去重 key |
+
+另修 `pathIsUnder` 盘根边界（`D:\` 带尾分隔符时不再重复拼 sep），替代所有手写 `startsWith(x + sep)` 包含判断。
+
+P2 快修：read/recall 可写主根优先（recall 在 pick 前折叠）、fallback 全链路 `readOnly:true`、viewer 描述/标题/名字封顶、设置扫描 key 补字段、multiExt 按不同根数、`readText` 拒绝 symlink、plugin WARNING 不数空目录。
+
+测试：`tests/extra-read-roots.mjs` 新增 P1-A×5、P1-B、P1-C×2、P1-D、P1-F、P2-F/G + P2-E 默认不裁剪；`hashFor` 按平台分支。`npm test` **28 套全绿**；真实根（无 junction）复验 95 条、注入/只读标记不变。
+
+已知边界（未修，文档已写）：抽取原生工具通道仍能看到外部/fallback 记忆（只读，不会写穿）；设置页 offset 翻页实时变化仍可能重复/漏条；嵌套 junction 明确不支持。
+
+发布：commit → push main（Git Data API）→ tag `v1.2.1` → `gh release create`。npm 仍 1.1.2。
+
+

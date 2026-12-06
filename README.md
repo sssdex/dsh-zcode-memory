@@ -127,14 +127,14 @@ dsh plugin --profile <profile> add D:/DeepSeek-Workspace/dsh-zcode-memory
 | `memoriesRoot` | `~/.zcode/cli/memories` | ZCode 记忆根目录 |
 | `injectProject` | `true` | 注入项目索引 |
 | `indexBudgetChars` | `25000` | 索引字符上限；默认值就是 ZCode 的 25,000，不配置时与原生逐字符一致；**0 = 不限制**。`native` 下是**每个 MEMORY.md 各自**的上限，`plugin` 下是**跨 scope 的总预算**，agent memory 的 `## MEMORY.md` 另算一份 |
-| `indexTotalBudgetChars` | `50000` | `native` 风格的索引**总额**上限：各目录仍各自受 `indexBudgetChars` 限制，但合计不超过此值。默认 50k = 两个 25k 目录（单项目/项目+全局的既有输出不变）；外部只读根多时 context 不再随根数线性放大。超限会裁剪并打 WARNING；`0` = 不限制 |
+| `indexTotalBudgetChars` | `0` | `native` 风格的索引**总额**上限：各目录仍各自受 `indexBudgetChars` 限制，但合计不超过此值。默认 `0` = 不限制（既有输出逐字节不变）；显式设置后按「主根项目→主根 global→外部项目→外部 global」优先级注入，超限会裁剪并打 WARNING |
 | `recallTopK` | `3` | 默认返回条数（上限 10） |
 | `recallBodyChars` | `2500` | 单条正文上限，按命中位置取窗口（v0.12.0 及更早为 4000） |
 | `recallTotalChars` | `6000` | 一次 recall 的总字符上限（v0.12.0 及更早为 10000） |
 | `minMatchRatio` | `0.5` | 召回门槛：**字段覆盖率** = 字段分 /（5 × 命中 token 权重和），分母只数命中的 token。单字段命中恒为 0.6（正文/描述）、0.8（标题）、1.0（名称），所以默认 0.5 等价于「至少一个字段命中」，「两字词只命中标题」不再被误杀；想只保留标题/名称命中就调到 0.61 以上。字段权重或分词权重调整不需要重算。`0` = 关闭 |
 | `minScore` | `0` | 绝对分下限（可选硬过滤）；`0` = 不启用，只按 `minMatchRatio` 判定。v0.12.0 及更早是 `3` 的绝对阈值 |
 | `fallbackCwd` | `""` | 当前 cwd 找不到项目记忆时，读取退回此路径（**精确哈希**，不再向上回溯）；注入时会标注「fallback 工作区」。v0.12 起它是**只读次级项目 scope**：本会话建出自己的项目目录后仍常驻注入/read/recall，写入永远只认 cwd |
-| `extraReadRoots` | `[]` | 额外**只读**记忆根（如 ZCode 的 `~/.zcode/cli/memories`）。每项是字符串（跟随当前 cwd 精确哈希）或 `{ root, cwd, identity }`（再加一个指定工作区的项目库；`identity` 默认空＝按路径哈希，不继承主根 `workspaceIdentity`）。root/cwd 会做 realpath 归一（8.3 短名/junction 别名会判成同一目录）；只按精确哈希解析、不回溯祖先、不建目录；重复/重叠项会归一化去重。这些根参与注入/`memory_recall`/`memory_read`/`memory_list`/`memory_status` 与设置页展示（条目标 `readOnly:true`、`workspaceId` 带 `ex:` 前缀），但 `memory_save/update/delete`、自动抽取与 `memory_reindex` **永不写入**这些根；`write/edit/apply_patch` 直写也会被 pre-execute 拒绝。同名同内容的跨根镜像在 `memory_recall` 里只返回一份（优先可写主根）。`plugin` 风格的跨 scope 预算顺序是主根项目→主根 global→外部项目→外部 global，预算耗尽会打 WARNING。适合「DSH 自己单独存记忆、只读 ZCode 记忆」的布局 |
+| `extraReadRoots` | `[]` | 额外**只读**记忆根（如 ZCode 的 `~/.zcode/cli/memories`）。每项是字符串（跟随当前 cwd 精确哈希）或 `{ root, cwd, identity }`（再加一个指定工作区的项目库；`identity` 默认空＝按路径哈希，不继承主根 `workspaceIdentity`）。**root 做 realpath 归一**（8.3 短名/junction 别名判成同一目录），**cwd 保留字面路径**去算哈希（ZCode 就是按字面路径哈希，别名工作区不会失联）；只按精确哈希解析、不回溯祖先、不建目录；重复项去重，**与主根相等或互相包含的根直接丢弃**（它们本来就是可写主根的一部分）。目录链（`projects/<name>`、`memory`）任一级是 symlink/junction 都会在**读、写、设置页、查看器**一致拒绝。这些根参与注入/`memory_recall`/`memory_read`/`memory_list`/`memory_status` 与设置页展示（条目标 `readOnly:true`、`workspaceId` 带 `ex:` 前缀），但 `memory_save/update/delete`、自动抽取与 `memory_reindex` **永不写入**这些根；`write/edit/apply_patch` 直写也会被 pre-execute 拒绝（候选路径与根都按 realpath 比较，别名绕不过去；主根写入优先放行）。同名同内容的跨根镜像在 `memory_recall`/`memory_read` 里只返回一份（优先可写主根）。`plugin` 风格的跨 scope 预算顺序是主根项目→主根 global→外部项目→外部 global，预算耗尽会打 WARNING。适合「DSH 自己单独存记忆、只读 ZCode 记忆」的布局 |
 | `externalLabel` | `"ZCode"` | 外部只读根的来源名：设置页工作区名、查看器、native/plugin 注入标注都用它（默认保持既有 "ZCode" 文案）。只读库不是 ZCode（WorkBuddy、旧备份等）时改成对应名字；多个外部根时设置页显示名还会带根短标识（tag），同名工作区可区分 |
 | `writeEnabled` | `true` | 写入总开关；关掉即纯只读：`memory_*` 拒绝，`write/edit/apply_patch` 直写记忆目录（含 agent-memory）也会被 pre-execute 拒绝，native 提示换成只读版 |
 | `autoExtract` | `true` | 回合结束后台自动抽取（对齐 ZCode，默认开）；每次一次 `ctx.llm` 调用，关掉即只靠模型主动 `memory_save` |
@@ -249,6 +249,9 @@ profile 配置示例：
 - 同一 query 不去重：重复调用会重复返回。
 - 哈希：Windows 下路径小写 + 反斜杠；macOS/Linux 保留原大小写（未使用 `workspaceIdentity` 时与 ZCode `zcode.cjs` 一致）。
 - 自动抽取与 ZCode 可能同时写同一记忆目录；插件用目录锁 + 原子写 + 锁内重读索引，但 ZCode 不参与这把锁，极端并发下仍是最后写入者生效。
+- **嵌套 junction/symlink 明确不支持**：`projects/<name>`、`memory`、`global` 等目录链任一级是链接都会在读、写、设置页、查看器一致拒绝（历史行为是读侧部分跟随，已收口）。要共享同一记忆库，请把根直接配成目标真实路径，或把 `extraReadRoots` 指向真实路径。
+- **自动抽取的原生工具通道仍能看到外部只读/fallback 记忆**：抽取清单与写入已经严格限定在 cwd 项目（`strictProjectPool`），但工具代理调用的是真 `memory_list/recall/read`，它们按读作用域会看到外部条目。最坏结果是抽取器把外部事实重复写到主根，不会写穿外部库。
+- **设置页 offset 翻页在库实时变化时仍可能重复/漏条**：客户端按 `workspaceId+rel` 去重能压住重复，但页间新增/删除可能让某条暂时看不到；刷新即可看到最新快照（GET 有 3 秒指纹缓存）。
 
 ## 交接
 

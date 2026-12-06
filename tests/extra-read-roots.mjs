@@ -2,9 +2,9 @@
 // 参与注入/recall/read/设置页，但写入（save/update/delete/抽取/reindex）永远不落到外部根。
 // 用法: node tests/extra-read-roots.mjs [index.js 路径]
 import { pathToFileURL } from "node:url";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import { createHash } from "node:crypto";
 
 const modUrl = process.argv[2] ? pathToFileURL(process.argv[2]).href : new URL("../index.js", import.meta.url).href;
@@ -22,10 +22,26 @@ const cwdB = join(mkdtempSync(join(tmpdir(), "zcm-extra-wsb-")), "projB");
 mkdirSync(cwdA, { recursive: true });
 mkdirSync(cwdB, { recursive: true });
 const cleanups = [mainRoot, extRoot, cwdA, cwdB];
+// junction/symlink 需要单独 unlink（rmSync 递归删除链接目录在部分平台有歧义）。
+const links = [];
+function linkDir(target, link) {
+  try {
+    symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
+    links.push(link);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
-// 与插件 normalizeCwd/projectHash 一致：win32 小写、反斜杠、去尾分隔符。
+// 与插件 normalizeCwd/projectHash 一致：win32 小写、反斜杠、去尾分隔符；
+// POSIX 保留大小写、正斜杠、去尾分隔符（否则 Linux/macOS 上哈希对不上）。
 function hashFor(p) {
-  const norm = String(p).replace(/\//g, "\\").toLowerCase().replace(/\\+$/, "");
+  const s = String(p);
+  const norm =
+    process.platform === "win32"
+      ? s.replace(/\//g, "\\").toLowerCase().replace(/\\+$/, "")
+      : s.replace(/\\/g, "/").replace(/\/+$/, "");
   return createHash("sha256").update(norm, "utf8").digest("hex").slice(0, 16);
 }
 
@@ -52,6 +68,18 @@ function seedGlobal(root, slug, title, body) {
     "utf8",
   );
   writeFileSync(join(dir, "MEMORY.md"), `# Memory Index\n\n- [${title}](${slug}.md) — hook for ${slug}\n`, "utf8");
+}
+
+// 在任意路径建一个记忆目录（junction 目标用，不走 <root>/projects 约定）。
+function seedDirAt(dir, slug, title, body) {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, `${slug}.md`),
+    `---\nname: ${slug}\ndescription: hook for ${slug}\ntype: project\n---\n\n${body}\n`,
+    "utf8",
+  );
+  writeFileSync(join(dir, "MEMORY.md"), `# Memory Index\n\n- [${title}](${slug}.md) — hook for ${slug}\n`, "utf8");
+  return dir;
 }
 
 // 主根：DSH 自己的记忆（cwdA）。外部根：ZCode 库，cwdA 与 cwdB 各一条。
@@ -361,11 +389,11 @@ function call(reg, method, body, opts = {}) {
   const up = reg.tools.find((t) => t.name === "memory_update");
   const ur = await up.execute({ name: "zcode-b", body: "hijacked" }, { agent: { session: s } });
   ok(ur?.ok === false, "R2 update of external-only exact name must be rejected", ur);
-  ok(readFileSync(nearFile, "utf8") === before, "R2 near-titled main-root memory must stay unchanged after update");
+  ok(existsSync(nearFile) && readFileSync(nearFile, "utf8") === before, "R2 near-titled main-root memory must stay unchanged after update");
   const del = reg.tools.find((t) => t.name === "memory_delete");
   const dr = await del.execute({ name: "zcode-b" }, { agent: { session: s } });
   ok(dr?.ok === false, "R2 delete of external-only exact name must be rejected", dr);
-  ok(readFileSync(nearFile, "utf8") === before, "R2 near-titled main-root memory must stay unchanged after delete");
+  ok(existsSync(nearFile) && readFileSync(nearFile, "utf8") === before, "R2 near-titled main-root memory must stay unchanged after delete");
   ok(existsSync(join(extBDir, "zcode-b.md")), "R2 external memory must still exist");
 }
 
@@ -555,8 +583,276 @@ function call(reg, method, body, opts = {}) {
   const idx = indexText(reg, sessionFor("sess-cap", cwdA));
   ok(idx.includes("索引总预算 1200 字符已用完"), "P2-E native total budget must emit a WARNING", idx.slice(-500));
   ok(idx.length < 6000, "P2-E native total budget must bound the injected context", idx.length);
+  // 默认（不配 indexTotalBudgetChars）必须不限制、不产生总额 WARNING：不能改变既有输出。
+  {
+    const { ctx: ctxDef, reg: regDef } = makeCtx();
+    mod.apply(ctxDef, {
+      memoriesRoot: mainRoot,
+      enabled: true,
+      promptStyle: "native",
+      injectGlobal: true,
+      indexBudgetChars: 3000,
+      extraReadRoots: [{ root: capRoot, cwd: cwdB }],
+    });
+    const idxDef = indexText(regDef, sessionFor("sess-cap-def", cwdA));
+    ok(!idxDef.includes("索引总预算"), "P2-E default total budget must stay unlimited", idxDef.slice(-300));
+    ok(idxDef.length > idx.length, "P2-E default total budget must not clip like an explicit cap", [idxDef.length, idx.length]);
+  }
 }
 
+// ===================== 2026-12-06 复检 P1 回归 =====================
+
+// P1-A1. 项目 memory 叶子是 junction：读侧全链路不可见，写侧拒绝且不写穿目标。
+{
+  const base = mkdtempSync(join(tmpdir(), "zcm-j1-"));
+  const cwdParent = mkdtempSync(join(tmpdir(), "zcm-j1-cwd-"));
+  const cwd = join(cwdParent, "zcode");
+  mkdirSync(cwd, { recursive: true });
+  const t = mkdtempSync(join(tmpdir(), "zcm-j1-target-"));
+  const target = seedDirAt(join(t, "memory"), "linked", "Linked", "junction 目标记忆。");
+  cleanups.push(base, cwdParent, t);
+  const projDir = join(base, "projects", `zcode-${hashFor(cwd)}`);
+  mkdirSync(projDir, { recursive: true });
+  if (!linkDir(target, join(projDir, "memory"))) {
+    console.log("skip: junction unavailable (P1-A1)");
+  } else {
+    const { ctx, reg } = makeCtx();
+    mod.apply(ctx, { memoriesRoot: base, enabled: true, promptStyle: "native" });
+    const s = sessionFor("sess-j1", cwd);
+    ok(indexText(reg, s) === "", "P1-A1 leaf junction must not be injected", indexText(reg, s).slice(0, 200));
+    const lr = await reg.tools.find((t) => t.name === "memory_list").execute({}, { agent: { session: s } });
+    ok((lr.items || []).length === 0, "P1-A1 leaf junction must be invisible to read tools", lr.items);
+    const w = await reg.tools.find((t) => t.name === "memory_save").execute({ title: "Nope", description: "d", body: "b" }, { agent: { session: s } });
+    ok(w?.ok === false, "P1-A1 save must refuse to write through a junction memory dir", w);
+    ok(!existsSync(join(target, "nope.md")), "P1-A1 junction target must stay unchanged");
+    const get = await call(reg, "GET");
+    ok(get.body.counts.total === 0, "P1-A1 settings must not count junction memory", get.body.counts);
+  }
+}
+
+// P1-A2. projects/<name> 级 junction：读/设置一致隐藏；findDirByHash 必须跳过无效候选找到真实目录。
+{
+  const base = mkdtempSync(join(tmpdir(), "zcm-j2-"));
+  const cwdParent = mkdtempSync(join(tmpdir(), "zcm-j2-cwd-"));
+  const cwd = join(cwdParent, "proj");
+  mkdirSync(cwd, { recursive: true });
+  const t = mkdtempSync(join(tmpdir(), "zcm-j2-target-"));
+  seedDirAt(join(t, "memory"), "inner", "Inner", "中间层 junction 目标。");
+  cleanups.push(base, cwdParent, t);
+  const projects = join(base, "projects");
+  mkdirSync(projects, { recursive: true });
+  const hash = hashFor(cwd);
+  // 无效候选按字母序在前：旧实现 find() 命中它就直接放弃。
+  seedDirAt(join(projects, `zzz-${hash}`, "memory"), "real", "Real", "真实候选目录。");
+  if (!linkDir(t, join(projects, `aaa-${hash}`))) {
+    console.log("skip: junction unavailable (P1-A2)");
+  } else {
+    const { ctx, reg } = makeCtx();
+    mod.apply(ctx, { memoriesRoot: base, enabled: true, promptStyle: "native" });
+    const s = sessionFor("sess-j2", cwd);
+    const idx = indexText(reg, s);
+    ok(idx.includes("Real"), "P1-A2 must find the real -hash candidate after an invalid one", idx.slice(0, 400));
+    ok(!idx.includes("Inner"), "P1-A2 projects-level junction must not be injected", idx.slice(0, 400));
+    const lr = await reg.tools.find((t) => t.name === "memory_list").execute({}, { agent: { session: s } });
+    ok((lr.items || []).some((x) => x.name === "real") && !(lr.items || []).some((x) => x.name === "inner"), "P1-A2 tools must agree with injection", lr.items);
+    const get = await call(reg, "GET");
+    ok(get.body.counts.total === 1, "P1-A2 settings must only show the real candidate", get.body.counts);
+  }
+}
+
+// P1-A3. 主根 global/memory 是 junction：读侧拒绝、写侧拒绝（不能成为只写黑洞）。
+{
+  const base = mkdtempSync(join(tmpdir(), "zcm-j3-"));
+  const cwdParent = mkdtempSync(join(tmpdir(), "zcm-j3-cwd-"));
+  const cwd = join(cwdParent, "proj");
+  mkdirSync(cwd, { recursive: true });
+  const t = mkdtempSync(join(tmpdir(), "zcm-j3-target-"));
+  const target = seedDirAt(join(t, "memory"), "glinked", "GLinked", "global junction 目标。");
+  cleanups.push(base, cwdParent, t);
+  mkdirSync(join(base, "global"), { recursive: true });
+  if (!linkDir(target, join(base, "global", "memory"))) {
+    console.log("skip: junction unavailable (P1-A3)");
+  } else {
+    const { ctx, reg } = makeCtx();
+    mod.apply(ctx, { memoriesRoot: base, enabled: true, promptStyle: "native", injectGlobal: true });
+    const s = sessionFor("sess-j3", cwd);
+    ok(!indexText(reg, s).includes("GLinked"), "P1-A3 global junction must not be injected", indexText(reg, s).slice(0, 300));
+    const w = await reg.tools.find((t) => t.name === "memory_save").execute(
+      { title: "G", description: "d", body: "b", scope: "global" },
+      { agent: { session: s } },
+    );
+    ok(w?.ok === false, "P1-A3 save(global) must refuse a junction global dir", w);
+    ok(!existsSync(join(target, "g.md")), "P1-A3 global junction target must stay unchanged");
+    const get = await call(reg, "GET");
+    ok(get.body.counts.total === 0, "P1-A3 settings must not count junction global", get.body.counts);
+  }
+}
+
+// P1-A4. 主根记忆目录内的 junction 指向外部只读库：直写 guard 必须穿透识别并 deny。
+{
+  const base = mkdtempSync(join(tmpdir(), "zcm-j4-"));
+  const cwdParent = mkdtempSync(join(tmpdir(), "zcm-j4-cwd-"));
+  const cwd = join(cwdParent, "proj");
+  mkdirSync(cwd, { recursive: true });
+  const ownMem = seedDirAt(join(base, "projects", `zcode-${hashFor(cwd)}`, "memory"), "own", "Own", "主根自身记忆。");
+  const extBase = mkdtempSync(join(tmpdir(), "zcm-j4-ext-"));
+  const extMem = seedDirAt(join(extBase, "projects", `zcode-${hashFor(cwd)}`, "memory"), "external", "Ext", "外部目标。");
+  cleanups.push(base, cwdParent, extBase);
+  if (!linkDir(extMem, join(ownMem, "subext"))) {
+    console.log("skip: junction unavailable (P1-A4)");
+  } else {
+    const { ctx, reg } = makeCtx();
+    mod.apply(ctx, { memoriesRoot: base, enabled: true, extraReadRoots: [{ root: extBase, cwd }] });
+    const h = reg.handlers.get("tools/pre-execute")?.[0];
+    const decision = await h(
+      { name: "write", arguments: { file_path: join(ownMem, "subext", "x.md"), content: "x" }, agent: { session: sessionFor("sess-j4", cwd) } },
+      async () => ({ kind: "allow" }),
+    );
+    ok(decision?.kind === "deny", "P1-A4 write through an in-root junction to external must be denied", decision);
+  }
+}
+
+// P1-B. 与主根重叠的 extraReadRoots 必须剔除；guard 不能误伤主根写入。
+{
+  const control = makeCtx();
+  mod.apply(control.ctx, { memoriesRoot: mainRoot, enabled: true });
+  const ctlGet = await call(control.reg, "GET");
+  const { ctx, reg } = makeCtx();
+  mod.apply(ctx, {
+    memoriesRoot: mainRoot,
+    enabled: true,
+    extraReadRoots: [
+      { root: mainRoot, cwd: cwdA },
+      { root: dirname(mainRoot), cwd: cwdA },
+    ],
+  });
+  const get = await call(reg, "GET");
+  ok((get.body.extraReadRoots || []).length === 0, "P1-B roots overlapping main root must be dropped", get.body.extraReadRoots);
+  ok(get.body.counts.total === ctlGet.body.counts.total, "P1-B overlapping roots must not change counts", [get.body.counts, ctlGet.body.counts]);
+  const h = reg.handlers.get("tools/pre-execute")?.[0];
+  const decision = await h(
+    { name: "write", arguments: { file_path: join(mainADir, "owned.md"), content: "x" }, agent: { session: sessionFor("sess-b", cwdA) } },
+    async () => ({ kind: "allow" }),
+  );
+  ok(decision?.kind === "allow", "P1-B main-root write must stay allowed", decision);
+}
+
+// P1-C. 别名/junction 路径的直写必须按 canonical 目标判定（外部 deny、只读 deny）。
+{
+  const aliasParent = mkdtempSync(join(tmpdir(), "zcm-alias-"));
+  cleanups.push(aliasParent);
+  const extAlias = join(aliasParent, "ext-alias");
+  if (linkDir(extRoot, extAlias)) {
+    const { ctx, reg } = makeCtx();
+    mod.apply(ctx, { memoriesRoot: mainRoot, enabled: true, extraReadRoots: [{ root: extRoot, cwd: cwdB }] });
+    const rel = extBDir.slice(extRoot.length + 1);
+    const h = reg.handlers.get("tools/pre-execute")?.[0];
+    const decision = await h(
+      { name: "write", arguments: { file_path: join(extAlias, rel, "zcode-b.md"), content: "x" }, agent: { session: sessionFor("sess-alias", cwdA) } },
+      async () => ({ kind: "allow" }),
+    );
+    ok(decision?.kind === "deny", "P1-C alias write into external root must be denied", decision);
+
+    const mainAlias = join(aliasParent, "main-alias");
+    if (linkDir(mainRoot, mainAlias)) {
+      const { ctx: ctx2, reg: reg2 } = makeCtx();
+      mod.apply(ctx2, { memoriesRoot: mainRoot, enabled: true, writeEnabled: false });
+      const h2 = reg2.handlers.get("tools/pre-execute")?.[0];
+      const aliasFile = mainAlias + join(mainADir, "dsh-own.md").slice(mainRoot.length);
+      const d2 = await h2(
+        { name: "write", arguments: { file_path: aliasFile, content: "x" }, agent: { session: sessionFor("sess-alias2", cwdA) } },
+        async () => ({ kind: "allow" }),
+      );
+      ok(d2?.kind === "deny", "P1-C alias write under writeEnabled=false must be denied", d2);
+    }
+  } else {
+    console.log("skip: junction unavailable (P1-C)");
+  }
+}
+
+// P1-D. fallbackCwd 精确名 + 主根近似标题：update/delete 必须拒绝，不得误伤主根。
+{
+  // 独立 cwd：避免与 memory_save 早先建出的 <slug>-<hash> 目录同哈希冲突（同哈希多目录时
+  // findDirByHash 只取第一个有效目录，测试会被旧目录抢走）。
+  const cwdF = join(mkdtempSync(join(tmpdir(), "zcm-extra-wsf-")), "projF");
+  mkdirSync(cwdF, { recursive: true });
+  cleanups.push(dirname(cwdF));
+  seed(mainRoot, cwdF, "zcode-b", "ZCode B", "主根 fallback 库的精确名。");
+  const nearFile = join(mainADir, "zcode-b-migration.md");
+  const before = readFileSync(nearFile, "utf8");
+  const { ctx, reg } = makeCtx();
+  mod.apply(ctx, { memoriesRoot: mainRoot, enabled: true, promptStyle: "native", fallbackCwd: cwdF });
+  const s = sessionFor("sess-fb-exact", cwdA);
+  const ur = await reg.tools.find((t) => t.name === "memory_update").execute({ name: "zcode-b", body: "HIJACKED" }, { agent: { session: s } });
+  ok(ur?.ok === false, "P1-D update of a fallback-only exact name must be rejected", ur);
+  ok(existsSync(nearFile) && readFileSync(nearFile, "utf8") === before, "P1-D fallback guard must not touch the main-root near title");
+  const dr = await reg.tools.find((t) => t.name === "memory_delete").execute({ name: "zcode-b" }, { agent: { session: s } });
+  ok(dr?.ok === false, "P1-D delete of a fallback-only exact name must be rejected", dr);
+  ok(existsSync(nearFile) && readFileSync(nearFile, "utf8") === before, "P1-D fallback guard must not archive the main-root near title");
+
+  // 同一 cwd 的 fallback 只读标记（列表/状态/设置页）也在这里一并验证。
+  const lr = await reg.tools.find((t) => t.name === "memory_list").execute({}, { agent: { session: s } });
+  const fb = (lr.items || []).find((x) => x.name === "zcode-b");
+  ok(fb && fb.readOnly === true, "P1-D fallback list entry must be readOnly:true", fb);
+  const st = await reg.tools.find((t) => t.name === "memory_status").execute({}, { agent: { session: s } });
+  const fbDir = join(mainRoot, "projects", `zcode-${hashFor(cwdF)}`, "memory");
+  ok((st.dirs || []).some((d) => d.dir === fbDir && d.fallback === true && d.readOnly === true), "P1-D fallback status dir must be readOnly", st.dirs);
+  const get = await call(reg, "GET");
+  const item = (get.body.items || []).find((x) => x.slug === "zcode-b" && String(x.workspaceId) === `zcode-${hashFor(cwdF)}`);
+  ok(item && item.readOnly === true, "P1-D fallback settings entry must be readOnly:true", item);
+}
+
+// P1-F. ex.cwd 必须按字面路径哈希查找（ZCode 就是字面哈希）；别名 junction 不能失联。
+{
+  const parent = mkdtempSync(join(tmpdir(), "zcm-fhash-"));
+  const real = join(parent, "realproj");
+  mkdirSync(real, { recursive: true });
+  const alias = join(parent, "aliasproj");
+  cleanups.push(parent);
+  if (!linkDir(real, alias)) {
+    console.log("skip: junction unavailable (P1-F)");
+  } else {
+    const ext3 = mkdtempSync(join(tmpdir(), "zcm-fhash-ext-"));
+    cleanups.push(ext3);
+    seedDirAt(join(ext3, "projects", `zcode-${hashFor(alias)}`, "memory"), "alias-mem", "AliasMem", "用字面别名路径哈希的库。");
+    const { ctx, reg } = makeCtx();
+    mod.apply(ctx, { memoriesRoot: mainRoot, enabled: true, promptStyle: "native", extraReadRoots: [{ root: ext3, cwd: alias }] });
+    const idx = indexText(reg, sessionFor("sess-fhash", cwdA));
+    ok(idx.includes("AliasMem"), "P1-F ex.cwd must hash the literal path (ZCode-compatible)", idx.slice(0, 600));
+  }
+}
+
+// P2-F. 同一根配置两个 cwd：设置页按物理文件去重，counts 不翻倍。
+{
+  const one = makeCtx();
+  mod.apply(one.ctx, { memoriesRoot: mainRoot, enabled: true, extraReadRoots: [{ root: extRoot, cwd: cwdA }] });
+  const g1 = await call(one.reg, "GET");
+  const two = makeCtx();
+  mod.apply(two.ctx, { memoriesRoot: mainRoot, enabled: true, extraReadRoots: [{ root: extRoot, cwd: cwdA }, { root: extRoot, cwd: cwdB }] });
+  const g2 = await call(two.reg, "GET");
+  ok(g2.body.counts.total === g1.body.counts.total, "P2-F duplicate-root scan must dedupe physical files", [g2.body.counts, g1.body.counts]);
+  const keys = (g2.body.items || []).map((x) => `${x.workspaceId}\u0000${x.rel}`);
+  ok(new Set(keys).size === keys.length, "P2-F settings items must be unique", keys.length - new Set(keys).size);
+}
+
+// P2-G. read/recall 优先返回可写主根副本（fallback 只读标记已在 P1-D 验证）。
+{
+  const { ctx, reg } = makeCtx();
+  mod.apply(ctx, { memoriesRoot: mainRoot, enabled: true, extraReadRoots: [{ root: extRoot, cwd: cwdB }] });
+  const s = sessionFor("sess-prefer", cwdA);
+  const rd = await reg.tools.find((t) => t.name === "memory_read").execute({ name: "mirror-mem" }, { agent: { session: s } });
+  ok(rd?.hit === true && rd.matches?.[0]?.readOnly === false, "P2-G memory_read must prefer the writable main copy", rd.matches?.[0]);
+  const rec = await reg.tools.find((t) => t.name === "memory_recall").execute({ query: "镜像正文 identical body", topK: 1 }, { agent: { session: s } });
+  ok(rec?.matches?.[0]?.name === "mirror-mem" && rec.matches[0].readOnly === false, "P2-G recall topK=1 must fold to the writable main copy", rec.matches?.[0]);
+}
+
+for (const l of links) {
+  try {
+    unlinkSync(l);
+  } catch {
+    /* noop */
+  }
+}
 for (const d of cleanups) {
   try {
     rmSync(d, { recursive: true, force: true });

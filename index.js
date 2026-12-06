@@ -56,9 +56,8 @@ const DEFAULTS = {
   injectProject: true,
   indexBudgetChars: 25000,
   // native 风格的**总额**预算：各目录索引仍各自受 indexBudgetChars 限制，但合计不超过
-  // 这个数。默认 50k = 两个 25k 目录，单项目/项目+全局的既有输出不变；外部只读根
-  // 超过两个时不再线性放大 context。0 = 不限制。
-  indexTotalBudgetChars: 50000,
+  // 这个数。默认 0 = 不限制（保持既有输出）；显式设置后才启用，超限会裁剪并打 WARNING。
+  indexTotalBudgetChars: 0,
   // ZCode 的 MEMORY.md 索引上限（条目数）。默认 indexTruncateOrder=newest：超限时按各记忆
   // 文件 mtime 保留最新，不再「只加载前 200 行」（那会让最新条目永远掉出注入）。
   indexMaxLines: 200,
@@ -159,6 +158,13 @@ const WIN = process.platform === "win32";
 const pathKey = (p) =>
   process.platform === "win32" || process.platform === "darwin" ? String(p).toLowerCase() : String(p);
 
+// 目录包含判断：父键已带尾分隔符（盘根 D:\、POSIX /）时不能再拼 sep，否则永远判不中。
+const pathIsUnder = (child, parent) => {
+  const c = String(child);
+  const p = String(parent);
+  return c === p || c.startsWith(p.endsWith(sep) ? p : p + sep);
+};
+
 // 行尾：改写已有文件时沿用原 EOL。混合行尾按多数决定（纯 CRLF 归 CRLF，纯 LF 归 LF），
 // 不能因为出现一个 \r\n 就把整篇归一成 CRLF。
 function detectEol(text) {
@@ -256,27 +262,61 @@ function canonicalPath(p) {
   }
 }
 
+// 写守卫用的路径归一：已存在就 realpath；新建文件用 realpath(父目录)+basename。
+// 候选路径与 roots 两边都走这个函数再比较，别名/junction/8.3 短名才不会绕过判定。
+function canonicalWritePath(p, cwd) {
+  let full;
+  try {
+    full = resolve(cwd || process.cwd(), expandHome(String(p || "")));
+  } catch {
+    return String(p || "");
+  }
+  try {
+    return realpathSync.native(full);
+  } catch {
+    try {
+      return join(realpathSync.native(dirname(full)), basename(full));
+    } catch {
+      return full;
+    }
+  }
+}
+
 // 额外只读根归一化：数组元素可以是字符串（跟随当前 cwd）或 { root, cwd, identity }。
 // 单字符串只按分号/换行拆（Windows 合法路径可含逗号）；非法项静默丢弃。
-// root/cwd 统一 canonicalPath；按 (root, cwd, identity) 去重；没有 cwd 且与主根
-// 完全相同的项没有额外语义，直接丢弃（否则设置页会把同一文件列两次）。
+// root 用 canonicalPath（读/扫同一物理库）；**cwd 保留 resolve 后的字面路径**——
+// ZCode 按字面路径算项目哈希，realpath 别名会改变哈希源、让外部库静默失联。
+// 去重 key 用 canonical cwd（别名同库仍判重）；与主根相等/互相包含的根直接丢弃：
+// 它们是可写主根的一部分，保留只会让直写 guard 把主根写入误判成外部只读。
 function normExtraReadRoots(v, mainRoot) {
   const raw = Array.isArray(v) ? v : typeof v === "string" ? v.split(/[;\n]/) : [];
   const out = [];
   const seen = new Set();
-  const abs = (p) => {
+  const mainK = pathKey(mainRoot);
+  const absRoot = (p) => {
     const s = String(p || "").trim();
     return s ? canonicalPath(s) : "";
   };
+  const literal = (p) => {
+    const s = String(p || "").trim();
+    if (!s) return "";
+    try {
+      return resolve(expandHome(s));
+    } catch {
+      return expandHome(s);
+    }
+  };
   const addItem = (rootRaw, cwdRaw, identityRaw) => {
-    const root = abs(rootRaw);
+    const root = absRoot(rootRaw);
     if (!root) return;
-    const cwd = abs(cwdRaw);
+    const rootK = pathKey(root);
+    // 等于 / 位于主根内 / 包住主根：都不是“外部只读库”。
+    if (pathIsUnder(rootK, mainK) || pathIsUnder(mainK, rootK)) return;
+    const cwd = literal(cwdRaw);
     const identity = String(identityRaw || "").trim();
-    const key = `${pathKey(root)}\u0000${pathKey(cwd ? normalizeCwd(cwd) : "")}\u0000${identity}`;
+    const cwdK = cwd ? pathKey(normalizeCwd(canonicalPath(cwd))) : "";
+    const key = `${rootK}\u0000${cwdK}\u0000${identity}`;
     if (seen.has(key)) return;
-    // 纯重复主根（无 cwd）：读路径 scopes 会去重，但设置页/查看器按目录扫描会重复列出。
-    if (!cwd && pathKey(root) === pathKey(mainRoot)) return;
     seen.add(key);
     out.push({ root, cwd, identity });
   };
@@ -395,6 +435,8 @@ function promptMemoBaseParts(cfg, context) {
     cfg.grantScope,
     cfg.keepIndexLinks ? "l1" : "l0",
     cfg.indexBudgetChars,
+    cfg.indexTotalBudgetChars,
+    cfg.externalLabel,
     cfg.indexMaxLines,
     // 截断策略会改变注入文本（newest 时依赖各记忆文件 mtime，但索引段 key 只 stat
     // MEMORY.md，不 stat 被链接文件）。缓存 TTL 只有 200ms，所以直写某个记忆文件后
@@ -402,7 +444,8 @@ function promptMemoBaseParts(cfg, context) {
     cfg.indexTruncateOrder,
     cfg.fallbackCwd,
     // 外部只读根改变读作用域（注入哪些 MEMORY.md），必须进 key。
-    (cfg.extraReadRoots || []).map((x) => `${x.root}|${x.cwd}`).join("~"),
+    // identity 会改变查找哈希，externalLabel 改变标注文案，一并进 key。
+    (cfg.extraReadRoots || []).map((x) => `${x.root}|${x.cwd}|${x.identity || ""}`).join("~"),
     cfg.workspaceIdentity,
     cfg.ancestorLookup === false ? "al0" : "al1",
     cfg.agentMemoryEnabled ? "am1" : "am0",
@@ -488,8 +531,9 @@ function readText(file) {
   let buf;
   let truncated = false;
   try {
-    const st = statSync(file);
-    if (!st.isFile()) return "";
+    // lstat：拒绝 symlink 本身，别顺着链接读出记忆根外的内容（与 walkMd/写侧口径一致）。
+    const st = lstatSync(file);
+    if (st.isSymbolicLink() || !st.isFile()) return "";
     const len = Math.min(st.size, READ_TEXT_MAX_BYTES);
     truncated = st.size > READ_TEXT_MAX_BYTES;
     if (!len) return "";
@@ -556,6 +600,21 @@ function isPlainDir(p) {
   }
 }
 
+// 目录链（base 到 dir 的每一级）都必须是真实目录：任一级是 symlink/junction 都拒绝。
+// 读侧（注入/read/list/status/设置页/查看器）共用同一判定，避免“工具能读、页面不显示”。
+function isRealDirChain(base, dir) {
+  const b = resolve(base);
+  const d = resolve(dir);
+  if (!pathIsUnder(d, b)) return false;
+  let cur = b;
+  if (!isPlainDir(cur)) return false;
+  for (const seg of d.slice(b.length).split(sep).filter(Boolean)) {
+    cur = join(cur, seg);
+    if (!isPlainDir(cur)) return false;
+  }
+  return true;
+}
+
 // ZCode 目录名 = <项目名 slug>-<hash16>；hash 唯一，按后缀匹配，不依赖前缀
 // （D:\myproj 会是 myproj-<hash>，不是 zcode-<hash>）。
 function findDirByHash(projectsRoot, hash) {
@@ -565,11 +624,14 @@ function findDirByHash(projectsRoot, hash) {
   } catch {
     return null;
   }
-  const hit = names.find((n) => n.endsWith("-" + hash));
-  if (!hit) return null;
-  const dir = join(projectsRoot, hit, "memory");
-  // 项目目录本身是 junction/symlink 时不跟随：读侧会略过，设置页同样拒绝。
-  return isPlainDir(dir) ? dir : null;
+  // 遍历**所有** -hash 候选：首个候选是链接/缺 memory 时不能直接放弃，
+  // 否则 memory_save 分叉出的新目录会让工具侧永远读不到。
+  for (const n of names) {
+    if (!n.endsWith("-" + hash)) continue;
+    const dir = join(projectsRoot, n, "memory");
+    if (isRealDirChain(projectsRoot, dir)) return dir;
+  }
+  return null;
 }
 
 // 从 cwd 向上找最近的、磁盘上存在的项目记忆目录。identity 只作用于当前 cwd 这一层：
@@ -615,7 +677,7 @@ function readScopes(cfg, cwd) {
   };
   if (cfg.injectGlobal) {
     const g = join(base, "global", "memory");
-    if (isPlainDir(g)) push({ scope: "global", dir: g });
+    if (isRealDirChain(base, g)) push({ scope: "global", dir: g });
   }
   if (cfg.injectProject) {
     const lookup = cfg.ancestorLookup === true;
@@ -660,7 +722,7 @@ function readScopes(cfg, cwd) {
     }
     if (cfg.injectGlobal) {
       const g = join(exBase, "global", "memory");
-      if (isPlainDir(g)) push({ scope: "global", dir: g, external: true, root: exBase });
+      if (isRealDirChain(exBase, g)) push({ scope: "global", dir: g, external: true, root: exBase });
     }
   }
   return out;
@@ -677,7 +739,7 @@ function scopesStrict(root, cwd, cfg) {
   const out = [];
   if (cfg.injectGlobal) {
     const g = join(base, "global", "memory");
-    if (existsSync(g)) out.push({ scope: "global", dir: g });
+    if (isRealDirChain(base, g)) out.push({ scope: "global", dir: g });
   }
   if (cfg.injectProject) {
     // 与写路径一致：回溯默认关；开启时才允许把祖先目录当可写项目根。
@@ -1227,7 +1289,7 @@ function parseLinks(body, selfSlug) {
 function collect(root, cwd, cfg, scopeFilter, dirsOverride) {
   const items = [];
   const entries = dirsOverride || scopes(root, cwd, cfg);
-  for (const { scope, dir, external, root: storeRoot } of entries) {
+  for (const { scope, dir, external, fallback, root: storeRoot } of entries) {
     if (scopeFilter && scope !== scopeFilter) continue;
     const titles = indexTitles(readText(join(dir, "MEMORY.md")));
     const files = [];
@@ -1248,8 +1310,10 @@ function collect(root, cwd, cfg, scopeFilter, dirsOverride) {
       items.push({
         ...rec,
         scope,
-        // 来源标记：读工具要能告诉调用方"这条来自外部只读库"，不能只靠绝对路径猜。
+        // 来源标记：读工具要能告诉调用方"这条来自外部只读库/回退库"，不能只靠绝对路径猜。
         external: external === true,
+        fallback: fallback === true,
+        readOnly: external === true || fallback === true,
         root: String(storeRoot || ""),
         _dir: dir,
         rel,
@@ -1486,7 +1550,7 @@ function renderMatches(v) {
     v.matches
       .map(
         (m) =>
-          `### ${m.title || m.name}${m.type && m.type !== "project" ? ` (${m.type})` : ""}${m.scope === "global" ? " · 全局" : " · 项目"}` +
+          `### ${m.title || m.name}${m.type && m.type !== "project" ? ` (${m.type})` : ""}${m.scope === "global" ? " · 全局" : " · 项目"}${m.readOnly ? " · 只读" : ""}` +
           `${m.updated ? ` · ${m.updated}` : ""}${m.stale ? ` · 已 ${m.ageDays} 天未更新` : m.ageDays > 1 ? ` · 记录于 ${m.ageDays} 天前` : ""}` +
           `${m.truncated ? " · 已截断" : ""}${m.score != null ? ` · 匹配 ${m.score}` : ""}\n` +
           // 路径始终给：memory_read 不可用/工具被裁剪的会话可直接用原生 Read 沿此路径读。
@@ -1966,7 +2030,23 @@ async function withLock(dir, fn) {
 function assertInside(base, file) {
   const b = resolve(base);
   const f = resolve(file);
-  if (f !== b && !f.startsWith(b + sep)) throw new Error("path escapes memory root");
+  if (!pathIsUnder(f, b)) throw new Error("path escapes memory root");
+  // 已存在路径 / 父目录经 realpath 后仍必须在根内：防止根内 junction 把写入带出去。
+  const realOf = (p) => {
+    try {
+      return realpathSync.native(p);
+    } catch {
+      return "";
+    }
+  };
+  const realBase = realOf(b) || b;
+  const realFile = realOf(f);
+  if (realFile) {
+    if (!pathIsUnder(realFile, realBase)) throw new Error("path escapes memory root (symlink)");
+  } else {
+    const realParent = realOf(dirname(f));
+    if (realParent && !pathIsUnder(realParent, realBase)) throw new Error("path escapes memory root (symlink)");
+  }
   return f;
 }
 
@@ -2021,6 +2101,21 @@ function fpcName(s) {
     .slice(0, 48);
 }
 
+// 写路径（含将要创建的目录）的每一级已存在部分都必须是真实目录：
+// 防止 projects/<name> 或 global 是 junction 时，mkdir/写入穿到记忆根外。
+// 不存在的那一段交给 mkdir 创建成真实目录。
+function assertWritePathReal(base, dir) {
+  const b = resolve(base);
+  const d = resolve(dir);
+  if (!pathIsUnder(d, b)) throw new Error("path escapes memory root");
+  let cur = b;
+  for (const seg of d.slice(b.length).split(sep).filter(Boolean)) {
+    cur = join(cur, seg);
+    if (!existsSync(cur)) break;
+    if (!isPlainDir(cur)) throw new Error(`记忆目录链路含符号链接/junction，拒绝写入：${cur}`);
+  }
+}
+
 function resolveWriteDir(cfg, cwd, scope) {
   const base = expandHome(cfg.memoriesRoot);
   if (scope === "global") {
@@ -2029,10 +2124,12 @@ function resolveWriteDir(cfg, cwd, scope) {
       throw new Error("global scope 已关闭（injectGlobal=false）；请改用 project scope，或在配置里开启 injectGlobal。");
     }
     const dir = join(base, "global", "memory");
+    assertWritePathReal(base, dir);
     mkdirSync(dir, { recursive: true });
     return dir;
   }
   const dir = projectWriteDirPath(cfg, cwd);
+  assertWritePathReal(base, dir);
   mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -2198,15 +2295,17 @@ function findMemoryFilesExact(dir, name, opts = {}) {
   return [...found.values()];
 }
 
-// 写工具防误伤（审查 P1）：外部只读库里精确命中该名字时，禁止 fallback 到主根的
-// "标题部分匹配"——否则模型按外部索引的标题调用 memory_update/delete，会静默改掉
-// 主根里名字恰好包含该字符串的另一条记忆（写落点没错，但目标是错的）。
+// 写工具防误伤（审查 P1）：**只读来源**（外部根或 fallbackCwd）精确命中该名字时，
+// 禁止 fallback 到主根的"标题部分匹配"——否则模型按只读索引的标题调用
+// memory_update/delete，会静默改掉主根里名字恰好包含该字符串的另一条记忆。
 // 只认精确命中（slug / frontmatter name / 索引标题），不做部分匹配。
-function externalExactMemory(cfg, cwd, name) {
+function readOnlyExactMemory(cfg, cwd, name) {
   for (const entry of readScopes(cfg, cwd)) {
-    if (entry.external !== true) continue;
+    if (entry.external !== true && entry.fallback !== true) continue;
     const hits = findMemoryFilesExact(entry.dir, name);
-    if (hits.length) return { dir: entry.dir, file: hits[0], root: entry.root };
+    if (hits.length) {
+      return { dir: entry.dir, file: hits[0], root: entry.root || "", external: entry.external === true, fallback: entry.fallback === true };
+    }
   }
   return null;
 }
@@ -2235,6 +2334,8 @@ function titleCandidates(dir, name) {
 // 目录本身是 symlink/junction 时拒绝（与 isPlainDir 的读侧口径一致）。
 function listWorkspaceDirs(cfg) {
   const root = join(expandHome(cfg.memoriesRoot), "projects");
+  // projects 本身是 junction 时整个“工作区树”不可信：统一拒绝，与写侧一致。
+  if (!isPlainDir(root)) return [];
   let ents = [];
   try {
     ents = readdirSync(root, { withFileTypes: true });
@@ -2245,7 +2346,7 @@ function listWorkspaceDirs(cfg) {
   for (const ent of ents) {
     if (!ent.isDirectory() || ent.isSymbolicLink()) continue;
     const dir = join(root, ent.name, "memory");
-    if (!isPlainDir(dir)) continue;
+    if (!isRealDirChain(root, dir)) continue;
     out.push({ id: ent.name, label: ent.name.replace(/-[a-f0-9]{16}$/i, "") || ent.name, dir });
   }
   return out;
@@ -2289,16 +2390,26 @@ function rootTag(p) {
 // 这里只兜底历史/外部库里异常大的文件。
 const VIEWER_BODY_CAP = 20000;
 const VIEWER_TOTAL_CAP = 4 * 1024 * 1024;
+// 描述/标题/名字也封顶：100×200KB 的 description 同样能把 HTML 撑到几十 MB。
+const VIEWER_DESC_CAP = 500;
+const VIEWER_TITLE_CAP = 300;
+const VIEWER_NAME_CAP = 200;
 
 function collectForViewer(cfg) {
   const out = [];
   // 同一物理文件只导出一次：重复根/根重叠/根内 junction 不应让查看器翻倍。
   const seenFiles = new Set();
   const label = String(cfg.externalLabel || DEFAULTS.externalLabel);
-  const multiExt = (cfg.extraReadRoots || []).length > 1;
+  const multiExt = new Set((cfg.extraReadRoots || []).map((x) => pathKey(x.root))).size > 1;
+  const base = expandHome(cfg.memoriesRoot);
+  const fallbackKey =
+    cfg.injectProject && cfg.fallbackCwd
+      ? pathKey(findProjectDirInfo(base, cfg.fallbackCwd, cfg.workspaceIdentity, false)?.dir || "")
+      : "";
   let used = 0;
   const addDir = (dir, scope, workspace, readOnly = false) => {
     if (!isPlainDir(dir)) return;
+    const isRo = readOnly || (fallbackKey !== "" && pathKey(dir) === fallbackKey);
     const files = [];
     walkMd(dir, files);
     const titles = indexTitles(readText(join(dir, "MEMORY.md")));
@@ -2323,10 +2434,10 @@ function collectForViewer(cfg) {
       out.push({
         workspace,
         scope,
-        readOnly,
-        title: titles.get(slug.toLowerCase()) || rec.name,
-        name: rec.name,
-        description: rec.description,
+        readOnly: isRo,
+        title: String(titles.get(slug.toLowerCase()) || rec.name || "").slice(0, VIEWER_TITLE_CAP),
+        name: String(rec.name || "").slice(0, VIEWER_NAME_CAP),
+        description: String(rec.description || "").slice(0, VIEWER_DESC_CAP),
         body,
         type: rec.type,
         updated,
@@ -2334,7 +2445,8 @@ function collectForViewer(cfg) {
     }
   };
   for (const ws of listWorkspaceDirs(cfg)) addDir(ws.dir, "project", ws.label);
-  addDir(join(expandHome(cfg.memoriesRoot), "global", "memory"), "global", "全局");
+  const mainGlobal = join(base, "global", "memory");
+  if (isRealDirChain(base, mainGlobal)) addDir(mainGlobal, "global", "全局");
   for (const ex of cfg.extraReadRoots || []) {
     const exBase = expandHome(ex.root);
     if (!exBase) continue;
@@ -2342,7 +2454,8 @@ function collectForViewer(cfg) {
     for (const ws of listWorkspaceDirs({ ...cfg, memoriesRoot: exBase })) {
       addDir(ws.dir, "project", `${ws.label}（${label} 只读${tag}）`, true);
     }
-    addDir(join(exBase, "global", "memory"), "global", `${label} 全局（只读${tag}）`, true);
+    const exGlobal = join(exBase, "global", "memory");
+    if (isRealDirChain(exBase, exGlobal)) addDir(exGlobal, "global", `${label} 全局（只读${tag}）`, true);
   }
   return out;
 }
@@ -2481,8 +2594,16 @@ function scanSettingsIndex(cfg) {
   let readOnly = 0;
   // 同一物理文件只统计一次：重复根/根重叠/根内 junction 仍会出现在目录枚举里。
   const seenFiles = new Set();
+  const base = expandHome(cfg.memoriesRoot);
+  // fallbackCwd 是只读次级 scope：它也是主根下的一个工作区目录，但可写性不同，
+  // 设置页必须同样标 readOnly，否则用户会以为能在这里改。
+  const fallbackKey =
+    cfg.injectProject && cfg.fallbackCwd
+      ? pathKey(findProjectDirInfo(base, cfg.fallbackCwd, cfg.workspaceIdentity, false)?.dir || "")
+      : "";
   const addDir = (dir, scope, workspace, workspaceId, ro = false) => {
     if (!isPlainDir(dir)) return;
+    const isRo = ro || (fallbackKey !== "" && pathKey(dir) === fallbackKey);
     const files = [];
     walkMd(dir, files);
     const indexText = readText(join(dir, "MEMORY.md"));
@@ -2499,19 +2620,20 @@ function scanSettingsIndex(cfg) {
       const fk = pathKey(resolve(full));
       if (seenFiles.has(fk)) continue;
       seenFiles.add(fk);
-      entries.push({ full, dir, scope, workspace, workspaceId, readOnly: ro, mtimeMs: st.mtimeMs, titles, titlesRel });
-      if (ro) readOnly += 1;
+      entries.push({ full, dir, scope, workspace, workspaceId, readOnly: isRo, mtimeMs: st.mtimeMs, titles, titlesRel });
+      if (isRo) readOnly += 1;
       if (scope === "global") global += 1;
       else project += 1;
     }
   };
   for (const ws of listWorkspaceDirs(cfg)) addDir(ws.dir, "project", ws.label, ws.id);
-  addDir(join(expandHome(cfg.memoriesRoot), "global", "memory"), "global", "", "global");
+  const mainGlobal = join(base, "global", "memory");
+  if (isRealDirChain(base, mainGlobal)) addDir(mainGlobal, "global", "", "global");
   // 额外只读根（如 ZCode 的 memoriesRoot）：设置页照常展示，但工作区名带「只读」标记，
   // 且 POST/写工具永远不会落到这些目录。workspaceId 带根短标识，避免两个外部库同名
-  // 工作区/同名 rel 在客户端撞 key；多个外部根时显示名也带短标识，避免肉眼分不清。
+  // 工作区/同名 rel 在客户端撞 key；多个**不同**外部根时显示名也带短标识。
   const label = String(cfg.externalLabel || DEFAULTS.externalLabel);
-  const multiExt = (cfg.extraReadRoots || []).length > 1;
+  const multiExt = new Set((cfg.extraReadRoots || []).map((x) => pathKey(x.root))).size > 1;
   for (const ex of cfg.extraReadRoots || []) {
     const exBase = expandHome(ex.root);
     if (!exBase) continue;
@@ -2520,7 +2642,8 @@ function scanSettingsIndex(cfg) {
     for (const ws of listWorkspaceDirs({ ...cfg, memoriesRoot: exBase })) {
       addDir(ws.dir, "project", `${ws.label}（${label} 只读${tagSuffix}）`, `ex:${rt}:${ws.id}`, true);
     }
-    addDir(join(exBase, "global", "memory"), "global", `${label} 全局（只读${tagSuffix}）`, `ex:${rt}:global`, true);
+    const exGlobal = join(exBase, "global", "memory");
+    if (isRealDirChain(exBase, exGlobal)) addDir(exGlobal, "global", `${label} 全局（只读${tagSuffix}）`, `ex:${rt}:global`, true);
   }
   entries.sort((a, b) => b.mtimeMs - a.mtimeMs || a.full.localeCompare(b.full));
   return { entries, total: entries.length, project, global, readOnly, writable: entries.length - readOnly };
@@ -2578,7 +2701,17 @@ function parseSettingsPage(query) {
 // 都会改 MEMORY.md，所以常见写入能立即失效；正文被外部直接改写但索引没动时由 TTL 兜底。
 // 只做 readdir + stat，不 walk 文件，成本远低于全量扫描。
 function settingsScanKey(cfg) {
-  const parts = [pathKey(expandHome(cfg.memoriesRoot))];
+  // 影响条目内容/标注的配置也进 key：热改 externalLabel、fallbackCwd、identity 后
+  // 不能再命中 3 秒内的旧快照。
+  const parts = [
+    pathKey(expandHome(cfg.memoriesRoot)),
+    String(cfg.externalLabel || ""),
+    cfg.injectProject ? "p1" : "p0",
+    cfg.injectGlobal ? "g1" : "g0",
+    String(cfg.fallbackCwd || ""),
+    String(cfg.workspaceIdentity || ""),
+    new Set((cfg.extraReadRoots || []).map((x) => pathKey(x.root))).size > 1 ? "m1" : "m0",
+  ];
   const addDir = (dir) => {
     let sig = "-";
     try {
@@ -2589,13 +2722,16 @@ function settingsScanKey(cfg) {
     }
     parts.push(pathKey(dir), sig);
   };
+  const base = expandHome(cfg.memoriesRoot);
   for (const ws of listWorkspaceDirs(cfg)) addDir(ws.dir);
-  addDir(join(expandHome(cfg.memoriesRoot), "global", "memory"));
+  const mainGlobal = join(base, "global", "memory");
+  if (isRealDirChain(base, mainGlobal)) addDir(mainGlobal);
   for (const ex of cfg.extraReadRoots || []) {
     const exBase = expandHome(ex.root);
     if (!exBase) continue;
     for (const ws of listWorkspaceDirs({ ...cfg, memoriesRoot: exBase })) addDir(ws.dir);
-    addDir(join(exBase, "global", "memory"));
+    const exGlobal = join(exBase, "global", "memory");
+    if (isRealDirChain(exBase, exGlobal)) addDir(exGlobal);
   }
   return parts.join("\u0000");
 }
@@ -3223,13 +3359,15 @@ function registerWriteTools(ctx, readCfg) {
               message: `"${name}" 匹配到 ${exact.length} 条记忆：${rels.join("、")}；请用 rel 参数指定其中一条（或更精确的 name）。`,
             };
           }
-          // 主根没有精确同名、但外部只读库精确命中：拒绝，别 fallback 到主根的部分标题匹配。
+          // 主根没有精确同名、但只读来源（外部库/fallbackCwd）精确命中：拒绝，
+          // 别 fallback 到主根的部分标题匹配。
           if (!exact.length) {
-            const ext = externalExactMemory(c, cwd, name);
+            const ext = readOnlyExactMemory(c, cwd, name);
             if (ext) {
+              const where = ext.fallback ? `fallbackCwd 只读库（${ext.dir}）` : `外部只读记忆库（${ext.dir}）`;
               return {
                 ok: false,
-                message: `"${name}" 位于外部只读记忆库（${ext.dir}），不能通过 memory_update/memory_delete 修改或删除；主根里没有同名记忆，已拒绝标题模糊匹配。`,
+                message: `"${name}" 位于${where}，不能通过 memory_update/memory_delete 修改或删除；主根里没有同名记忆，已拒绝标题模糊匹配。`,
               };
             }
           }
@@ -3364,13 +3502,15 @@ function registerWriteTools(ctx, readCfg) {
               message: `"${name}" 匹配到 ${exact.length} 条记忆：${rels.join("、")}；请用 rel 参数指定其中一条（或更精确的 name）。`,
             };
           }
-          // 主根没有精确同名、但外部只读库精确命中：拒绝，别 fallback 到主根的部分标题匹配。
+          // 主根没有精确同名、但只读来源（外部库/fallbackCwd）精确命中：拒绝，
+          // 别 fallback 到主根的部分标题匹配。
           if (!exact.length) {
-            const ext = externalExactMemory(c, cwd, name);
+            const ext = readOnlyExactMemory(c, cwd, name);
             if (ext) {
+              const where = ext.fallback ? `fallbackCwd 只读库（${ext.dir}）` : `外部只读记忆库（${ext.dir}）`;
               return {
                 ok: false,
-                message: `"${name}" 位于外部只读记忆库（${ext.dir}），不能通过 memory_update/memory_delete 修改或删除；主根里没有同名记忆，已拒绝标题模糊匹配。`,
+                message: `"${name}" 位于${where}，不能通过 memory_update/memory_delete 修改或删除；主根里没有同名记忆，已拒绝标题模糊匹配。`,
               };
             }
           }
@@ -3473,7 +3613,7 @@ function registerWriteTools(ctx, readCfg) {
         type: x.type,
         scope: x.scope,
         updated: x.updated,
-        readOnly: x.external === true,
+        readOnly: x.readOnly === true,
         file: x.file,
       }));
       return { ok: true, message: `${items.length} 条`, items };
@@ -3627,7 +3767,8 @@ function registerWriteTools(ctx, readCfg) {
         dirs: dirs.map((d) => ({
           dir: d.dir,
           scope: d.scope,
-          readOnly: d.external === true,
+          // fallbackCwd 同样是只读来源：不能只给 external 打标。
+          readOnly: d.external === true || d.fallback === true,
           external: d.external === true,
           fallback: d.fallback === true,
           anchor: String(d.anchor || ""),
@@ -4055,11 +4196,11 @@ function isMemoryWriteCall(name, args, root, cwd) {
   // 按文本兜底会把它们当成本轮写过记忆，导致整轮静默跳过抽取。
   if (!["write", "edit", "apply_patch"].includes(n)) return false;
   const text = String(args || "");
-  const rootAbs = pathKey(resolve(root));
+  const rootAbs = pathKey(canonicalPath(root));
   const inside = (p) => {
     if (!p) return false;
-    const full = pathKey(resolve(cwd || process.cwd(), expandHome(String(p))));
-    return full === rootAbs || full.startsWith(rootAbs + sep);
+    const full = pathKey(canonicalWritePath(p, cwd));
+    return pathIsUnder(full, rootAbs);
   };
   try {
     const a = JSON.parse(text);
@@ -4121,13 +4262,14 @@ function collectCandidatePaths(value, out, depth = 0, allowPatch = true) {
 
 // opts.includeIndex=true 时把 MEMORY.md 也算进来（子代理守卫用；补戳不能改索引，默认排除）。
 function memoryWritePaths(exec, root, cwd, opts = {}) {
-  const rootAbs = pathKey(resolve(root));
+  const rootAbs = pathKey(canonicalPath(root));
   const inside = (p) => {
     if (!p || !/\.md$/i.test(p)) return null;
     // 工具会展开 ~，插件也要展开，否则 ~/.zcode/... 会被解析到进程 cwd 下而漏判。
-    const full = resolve(cwd || process.cwd(), expandHome(String(p)));
+    // canonicalWritePath：别名路径与真实落点两边归一后再做包含判断。
+    const full = canonicalWritePath(p, cwd);
     const key = pathKey(full);
-    if (!(key === rootAbs || key.startsWith(rootAbs + sep))) return null;
+    if (!pathIsUnder(key, rootAbs)) return null;
     // MEMORY.md 是索引，补戳会把索引行当正文改坏（守卫模式例外）。
     if (!opts.includeIndex && basename(full).toLowerCase() === "memory.md") return null;
     return full;
@@ -4418,19 +4560,19 @@ function registerSubagentGuard(ctx, readCfg) {
     }
     const cwd = exec?.agent?.session?.header?.cwd;
     try {
-      const roots = [expandHome(c.memoriesRoot)];
+      const roots = [canonicalPath(expandHome(c.memoriesRoot))];
       // 外部只读根也进 roots：memoryWritePaths 只按 roots 过滤，不进就完全看不到直写目标。
-      for (const ex of c.extraReadRoots || []) roots.push(expandHome(ex.root));
+      for (const ex of c.extraReadRoots || []) roots.push(canonicalPath(expandHome(ex.root)));
       // 开关状态文件不是记忆，但它在（grantScope=root 时的）可写根里；模型不能改它。
       // memoryWritePaths 只看 .md，这里单独按落点路径检查。
       try {
         // 必须 resolve：memoriesRoot 可以是相对路径/含 ..，不解析会与候选绝对路径判不中。
-        const settingsFile = resolve(settingsStatePath(c));
+        const settingsFile = pathKey(canonicalPath(settingsStatePath(c)));
         let rawArgs = exec?.arguments;
         if (typeof rawArgs === "string") rawArgs = JSON.parse(rawArgs);
         for (const p of collectCandidatePaths(rawArgs, new Set(), 0, name === "apply_patch")) {
-          const full = resolve(cwd || process.cwd(), expandHome(String(p)));
-          if (pathKey(full) === pathKey(settingsFile)) {
+          const full = canonicalWritePath(p, cwd);
+          if (pathKey(full) === settingsFile) {
             debugLog("deny write to settings state file", full);
             return { kind: "deny", reason: "开关状态文件由设置页管理，拒绝直接写入。" };
           }
@@ -4441,7 +4583,7 @@ function registerSubagentGuard(ctx, readCfg) {
       // agent memory 可能落在仓库 .zcode 或 storageRoot：writeEnabled=false 同样要拦。
       if (c.agentMemoryEnabled && c.agentMemoryScope) {
         const preset = String(exec?.agent?.session?.header?.agentPreset || "");
-        roots.push(agentMemoryRoot(c, cwd, c.agentMemoryName || preset || "unknown"));
+        roots.push(canonicalPath(agentMemoryRoot(c, cwd, c.agentMemoryName || preset || "unknown")));
       }
       const paths = roots.flatMap((root) =>
         memoryWritePaths(exec, root, cwd, { includeIndex: true, patchLines: name === "apply_patch" }),
@@ -4449,10 +4591,13 @@ function registerSubagentGuard(ctx, readCfg) {
       if (!paths.length) return decision;
       // 额外只读根（ZCode 记忆）：memory_* 工具不会写，但 Write/Edit/apply_patch 可以绕过——
       // 即使 writeEnabled 正常、即使是主代理，也一律拒绝直写外部根。
-      const externalRoots = (c.extraReadRoots || []).map((x) => pathKey(resolve(expandHome(x.root))));
+      // 主根优先：归一化已剔除与主根重叠的外部根，这里再兜一层，避免残余配置误伤主根写入。
+      const mainK = pathKey(canonicalPath(expandHome(c.memoriesRoot)));
+      const externalRoots = (c.extraReadRoots || []).map((x) => pathKey(canonicalPath(expandHome(x.root))));
       for (const p of paths) {
-        const pk = pathKey(resolve(p));
-        if (externalRoots.some((r) => pk === r || pk.startsWith(r + sep))) {
+        const pk = pathKey(canonicalWritePath(p, cwd));
+        if (pathIsUnder(pk, mainK)) continue;
+        if (externalRoots.some((r) => pathIsUnder(pk, r))) {
           debugLog("deny write to external read-only root", p);
           return { kind: "deny", reason: "该记忆位于外部只读库（extraReadRoots），不能直接写入。" };
         }
@@ -5692,7 +5837,7 @@ function strictProjectPool(cfg, cwd) {
   // 也让抽取路径间接看到外部内容）。
   return collect(cfg.memoriesRoot, cwd, cfg, null, strictDirs.map((d) => ({ ...d, external: false }))).filter((it) => {
     const k = pathKey(it.file);
-    return dirs.some((d) => k === d || k.startsWith(d + sep));
+    return dirs.some((d) => pathIsUnder(k, d));
   });
 }
 
@@ -6702,8 +6847,8 @@ function buildNativeMemoryIndex(c, dirs) {
   const parts = [];
   const extLabel = String(c.externalLabel || DEFAULTS.externalLabel);
   // 总额预算：各目录仍各自受 indexBudgetChars 限制，但合计不超过 indexTotalBudgetChars。
-  // 默认 50k（= 两个 25k 目录）：单项目/项目+全局的既有输出不变；外部只读根多时
-  // 不再让 context 随根数线性放大。0 = 不限制。
+  // 默认 0 = 不限制（既有输出不变）；显式设置后启用。启用时按「主根项目→主根 global→
+  // 外部项目→外部 global」排序，避免外部块或 global 先占额度把主根项目索引裁掉。
   const totalCap = Number(c.indexTotalBudgetChars) > 0 ? Math.floor(Number(c.indexTotalBudgetChars)) : 0;
   let remaining = totalCap;
   let dropped = 0;
@@ -6730,7 +6875,10 @@ function buildNativeMemoryIndex(c, dirs) {
     maxLines: c.indexMaxLines,
     maxChars: c.indexBudgetChars,
   });
-  for (const entry of dirs) {
+  // 仅启用总额时重排（默认 0 时保持原有顺序，保证既有输出逐字节不变）。
+  const rank = (d) => (d.external === true ? 2 : 0) + (d.scope === "project" ? 0 : 1);
+  const ordered = totalCap > 0 ? [...dirs].sort((a, b) => rank(a) - rank(b)) : dirs;
+  for (const entry of ordered) {
     const { dir, scope } = entry;
     // 原生只有一个项目记忆根，没有 global 层。但 injectGlobal:true 时插件允许读写 global：
     // 再“只写不可见”就是黑洞（G6）。此时按配置直觉注入，并明确标注它来自 global scope。
@@ -7023,7 +7171,10 @@ function buildPluginMemoryIndex(c, dirs) {
     remaining -= chunk.length;
     if (!unlimited && remaining <= 100) {
       // 预算耗尽时明确告诉模型还有几段没注入：静默丢主根 global 比丢细节更难排查。
-      const rest = ordered.slice(ordered.indexOf(entry) + 1);
+      // 只数真正有索引内容的目录：空目录不该让“未注入段数”虚高。
+      const rest = ordered
+        .slice(ordered.indexOf(entry) + 1)
+        .filter((d) => readText(join(d.dir, "MEMORY.md")).trim() !== "");
       if (rest.length) {
         const kinds = rest.map((d) => (d.scope === "global" ? "全局" : "项目")).join("、");
         parts.push(`> WARNING: 索引预算已用完，${rest.length} 段索引未注入（${kinds}）。`);
@@ -7406,7 +7557,18 @@ export function apply(ctx, config) {
         };
       }
 
-      const pool = collect(c.memoriesRoot, cwd, c, scope === "all" ? null : scope);
+      const all = collect(c.memoriesRoot, cwd, c, scope === "all" ? null : scope);
+      // 同一事实在主根与只读来源（外部/fallback）各存一份时只返回一份，且优先可写主根。
+      // 必须在 pick(topK) **之前**折叠：否则 recallTopK=1 时唯一名额可能被只读副本占掉，
+      // 后面的按分去重再精细也补不回主根副本。
+      const fpOf = (it) => `${it.name}\u0000${it.body}`;
+      const byFp = new Map();
+      for (const it of all) {
+        const fp = fpOf(it);
+        const prev = byFp.get(fp);
+        if (!prev || (prev.readOnly === true && it.readOnly !== true)) byFp.set(fp, it);
+      }
+      const pool = [...byFp.values()];
       const hits = pick(query, pool, topK, { minScore: c.minScore, minRatio: c.minMatchRatio });
       if (!hits.length) {
         return { ok: true, hit: false, message: `没有匹配到记忆（query=${query}，scope=${scope}）。`, matches: [] };
@@ -7414,19 +7576,9 @@ export function apply(ctx, config) {
 
       let remainingTotal = c.recallTotalChars;
       const matches = [];
-      // 同一事实在主根与外部只读根各存一份时只返回一份，且**优先可写主根**：
-      // 外部副本的 mtime 往往更新（迁移/镜像写入更晚），pick() 的时效加成会让它排在
-      // 主根前面——不能因此把只读副本留给模型。先收集主根同内容指纹，外部命中直接跳过。
-      const fpOf = (it) => `${it.name}\u0000${it.body}`;
-      const writableFps = new Set(hits.filter(({ it }) => it.external !== true).map(({ it }) => fpOf(it)));
-      const seenCrossRoot = new Set();
       for (const { it, tokens, score } of hits) {
         // 第一条无论如何返回，避免 total 配小了直接吞掉全部结果。
         if (matches.length > 0 && remainingTotal <= 200) break;
-        const fp = fpOf(it);
-        if (seenCrossRoot.has(fp)) continue;
-        if (it.external === true && writableFps.has(fp)) continue;
-        seenCrossRoot.add(fp);
         const per = Math.min(c.recallBodyChars, Math.max(200, remainingTotal));
         const { body, truncated } = clipBody(it.body, per, tokens);
         // 显式挑字段：originSessionId 不进输出（schema 未声明，且不该泄露给模型）。
@@ -7441,7 +7593,7 @@ export function apply(ctx, config) {
           updated,
           ageDays,
           stale,
-          readOnly: it.external === true,
+          readOnly: it.readOnly === true,
           related,
           file,
           rel,
@@ -7537,20 +7689,24 @@ export function apply(ctx, config) {
       let remaining = unlimited ? Infinity : Math.max(c.recallTotalChars, 12000);
       const tokens = tokenize(want);
       const matches = [];
+      // 同一事实在主根与只读来源各存一份时只返回一份，且优先可写主根（与 recall 一致）。
+      const fpOf = (it) => `${it.name}\u0000${it.body}`;
+      const writableFps = new Set(ranked.filter(({ it }) => it.readOnly !== true).map(({ it }) => fpOf(it)));
       const seenBodies = new Set();
       let consumed = 0;
       for (const { it } of ranked.slice(0, topTier === 4 ? 3 : 2)) {
         consumed++;
         if (matches.length > 0 && remaining <= 200) break;
         // 全局/项目各有一份完全相同的同名条目时只返回一份，省 token。
-        const fp = `${it.rel}\u0000${it.body}`;
+        const fp = fpOf(it);
         if (seenBodies.has(fp)) continue;
+        if (it.readOnly === true && writableFps.has(fp)) continue;
         seenBodies.add(fp);
         const cap = Math.min(per, Math.max(500, remaining));
         const { body, truncated } = Number.isFinite(cap) ? clipBody(it.body, cap, tokens) : { body: it.body, truncated: false };
         const { name, title, description, type, scope: sc, updated, related, file, rel } = it;
         const { ageDays, stale } = ageOf(it.mtimeMs);
-        matches.push({ name, title, description, type, scope: sc, updated, ageDays, stale, readOnly: it.external === true, related, file, rel, body, truncated });
+        matches.push({ name, title, description, type, scope: sc, updated, ageDays, stale, readOnly: it.readOnly === true, related, file, rel, body, truncated });
         remaining -= body.length;
       }
       const next = ranked[consumed];
