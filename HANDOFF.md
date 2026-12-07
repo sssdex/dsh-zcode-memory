@@ -1254,4 +1254,50 @@ P2 快修：read/recall 可写主根优先（recall 在 pick 前折叠）、fall
 
 **没碰**
 
-`stash@{0}`（injectExternal 设置页开关）仍然挂着。调研文档 `HANDOFF-research-2026-12-06.md` 的 §6.4 判定它「值 3.55% 注入量 + 让 ZCode 记忆变成仅工具可见，别按原样续」；本仓库没有 §6.4，别去找。
+`stash@{0}`（injectExternal 设置页开关）**2026-12-07 复核时已不存在**（`git stash list` 为空）；调研文档 `HANDOFF-research-2026-12-06.md` 的 §6.4 判定它「值 3.55% 注入量 + 让 ZCode 记忆变成仅工具可见，别按原样续」；本仓库没有 §6.4，别去找。
+
+> 2026-12-07 复核：`git stash list` 为空，`stash@{0}` 已不存在（被清理或应用后丢弃）。§33 末尾这句作废。
+
+## 34. v1.4.0：自动召回（ZCode semantic recall）2026-12-07
+
+**需求**：用户问「ZCode 那个机制能不能给插件加上，让 DSH 也能避免记忆过多」。调研结论（见记忆 `zcode-memory-overflow-and-external-toggle`）：ZCode 靠四层——薄索引、语义召回、后台整理、提示词纪律；插件已有 1/3/4，缺的是**自动召回**。本版补这一层。
+
+**实现（`registerAutoRecall`）**
+
+- 触发：`session/event` → `user/message` 且 `source.kind === "user"`。跳过：总开关/`autoRecall` 关、子代理、无 sid、文本 < `autoRecallMinChars`、`/` 开头、`<system-reminder>`、预算耗尽、索引为空、拿不到 agent。
+- 清单：`collect()` → 按 mtime 倒序前 200 条；行格式对齐 ZCode `zCe`（`- [type] rel (ISO): desc`）。
+- 选择器：`streamLlmText`（已有超时/abort 包装），system 要求只回 `{"selected_memories":[...]}`；按 rel/name/name.md/basename 映射；失败/超时退回 `pick()` 关键词。
+- 注入：手工构造 `{ id: randomUUID(), role:"user", content:[{type:"text",text}], source:{kind:"runtime-context", form:"recall"} }`，`agent.inbox.prepend("next-step", message)`。零依赖下不能 import `createUserMessage`；`runtime-context` + `recall` 在 DSH `MessageSourceMap`/`ContextFormed` 里是声明过的形状，UI 走 `contextProducer` 的 inject 分支，抽取器按 `source.kind === "user"` 过滤时不会把它当真人输入。
+- 时机：选择器在后台跑；完成时复查开关、`st.turn`、`agent` 同一实例、`agent.status !== "idle"`。因此**单步回答的回合通常来不及用上召回**——与 ZCode 相同（它也是下一步才消费 prefetch）。
+- 生命周期：`agent/turn-stopping` abort 在途选择器并 `inbox.remove` 尚未领取的消息（避免漏到下一轮）；`agent/inbox/claimed` 清 pending id；每会话状态（已召回路径集合、累计字符、inflight、pendingIds）上限 16 个会话。
+- 预算：`autoRecallTotalChars`（默认 61,440）按**实际注入文本**计（含年龄头与截断提示，比 ZCode 只数正文更保守）；`autoRecallPerFileChars` 按整行裁，首行超限才硬切（不切代理对）。
+- 路由：`autoRecallProvider/Model` → `autoExtractProvider/Model` → `agent.model.current()`。
+
+**设置**
+
+- `_settings.json` 从 `{version, enabled}` 扩成 `{version, enabled, autoRecall}`；`readSettingsState` 返回两个偏好，`writeSettingsState(cfg, patch)` 只写传入字段、保留其它字段。
+- `readCfg()`：`c.configAutoRecall = c.autoRecall`，`toggle.autoRecall === false` 时有效值置 false（与 master 的「profile 硬关 + 页面只能再关」同构）。
+- 1s 跨进程刷新同时同步 `autoRecall`；关闭时 `abortActiveRecalls()`；`afterToggle(false)` 也 abort 两类在途任务。
+- `GET/POST /dsh-zcode-memory-api`：POST 接受 `{enabled?}` / `{autoRecall?}`，至少一个布尔，类型错误 400；light/full 快照带 `autoRecall` / `configAutoRecall` / `stateAutoRecall`。
+- client：第二张卡「自动召回（ZCode 式）」，`recall.*` 中英文案；主开关关闭时仍可保存偏好但显示「不会运行」；`configAutoRecall:false` 时开关置灰。
+
+**测试**
+
+- `tests/auto-recall.mjs`（12 组）：注入形状与 next-step、预算/去重、短输入/斜杠/子代理跳过、换轮后返回丢弃、turn-stopping 撤回、选择器失败关键词兜底、设置页双字段互不覆盖 + 400 校验；审查补测：跨根同名（裸名冲突不猜、唯一键精确命中）、清单字符预算、claimed 后不再撤回、跨进程关 autoRecall abort、跨根镜像折叠。
+- **外部审查收口（2026-12-07）**：A 清单体积（`autoRecallManifestChars` 默认 16k，描述截 160）、B 跨 scope 同名（清单键 `main:<scope>:<rel>` / `ext-<tag>:<scope>:<rel>`，裸名仅无冲突时兜底）、D 跨根镜像折叠、E1 compaction 清 `recalled`、E2 `maxTokens` 800、E3 测试两条、E4 README 隐私口径。
+- `client-bundle` 增加「渲染两个开关、第二个是 recall」断言。
+- `npm test` 29 套全绿（symlink 能力缺失那套 skip）。默认 `autoRecall:false`，既有测试行为不变。
+
+**本机验收（2026-12-07）**
+
+- profile `D:\DeepSeek-DSH\profiles\desktop\cordis.patch.yml` 已加 `autoRecall: true`。
+- headless 隔离根实测（`D:\DeepSeek-Workspace\_recall-e2e`，已清理）：选择器走 magpie `apikeyfan/deepseek-flash`（input 243 tok），日志 `auto recall injected { files:['net-tools.md'], chars:160 }`，模型答案用上了召回正文。
+- 桌面重启两次（第二次为加载 freeze/清单缓存等收尾改动；restart-button 只按版本号判 pending，同版本改动需手动再重启）：`GET /dsh-zcode-memory-api` 返回 `autoRecall:true, configAutoRecall:true, stateAutoRecall:null, counts.total:107 (75 read-only / 32 writable), extraReadRoots:1`。
+- 注意：`_harness.mjs` 的端口发现偶尔在重启后 2 分钟内失败（`GET /` 探测不到 200），但宿主其实已起（`restart-button.log` + 具体端口可用）。临时脚本已删。
+
+**未做（有意）**
+
+- 不做「每根外部库独立召回开关」（当前只有一个 ZCode 根）。
+- 不做后台「Dream」全库合并：插件的 autoExtract 已有 create/update/replace/forget 与清单去重，够用；全库扫描合并需要单独的调度与预算，另起版本。
+- 不把召回塞进 `systemPrompt.context`：那会让每轮上下文快照变化、把其他段的快照一起重发；inbox 追加消息只增长历史，保留前缀。
+

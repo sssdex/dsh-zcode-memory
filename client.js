@@ -73,7 +73,7 @@ window.__ModuleLoader__.load({
       'page.title': 'ZCode 记忆',
       'page.repoTitle': '在 GitHub 上查看 dsh-zcode-memory',
       'page.repoHint': '喜欢就点个 Star ⭐',
-      'page.intro': '这里展示 ZCode / WorkBuddy 的文件式长期记忆：索引常驻上下文，正文按需读取，回合结束后自动抽取。下面的开关控制整套记忆功能。',
+      'page.intro': '这里展示 ZCode / WorkBuddy 的文件式长期记忆：索引常驻上下文，正文按需读取，回合结束后自动抽取；可选的自动召回会在每轮输入后挑几条相关记忆推进上下文。下面的开关控制整套记忆功能。',
       'page.loading': '读取记忆…',
       'page.retry': '重试',
       'page.failed': '读取失败：{message}',
@@ -87,6 +87,15 @@ window.__ModuleLoader__.load({
       'toggle.stateOn': '当前：已开启',
       'toggle.stateOff': '当前：已关闭',
       'toggle.preferenceOnBlocked': '偏好：开；但 profile 配置把记忆功能硬关闭了，改回 profile 后生效。',
+
+      'recall.label': '自动召回（ZCode 式）',
+      'recall.hint': '开启时：每轮输入后用一个轻量模型调用，从索引里挑最多 5 条明确相关的记忆，把正文作为只读上下文推进下一步；单会话累计最多 61,440 字符，已注入过的不会重复。模型调用失败时退回本地关键词打分。',
+      'recall.configDisabled': 'profile 配置里写的是 autoRecall: false，设置页无法开启自动召回。要恢复请改 DSH profile 配置。',
+      'recall.stateOn': '当前：已开启',
+      'recall.stateOff': '当前：已关闭',
+      'recall.pending': '保存中…',
+      'recall.masterOff': '总开关关闭时自动召回不会运行。',
+      'recall.preferenceOnBlocked': '偏好：开；但 profile 配置把自动召回硬关闭了，改回 profile 后生效。',
 
       'list.title': '记忆清单',
       'list.hint': '这里列出所有工作区和全局的记忆，按更新时间倒序；模型注入只覆盖当前工作区（以及按配置开启的全局），所以页面条数可能多于模型可见条数。默认显示最新 200 条，可「加载更多」；点一行展开正文。',
@@ -130,7 +139,7 @@ window.__ModuleLoader__.load({
       'page.title': 'ZCode Memory',
       'page.repoTitle': 'View dsh-zcode-memory on GitHub',
       'page.repoHint': 'Star it on GitHub if you like it',
-      'page.intro': 'File-based long-term memory shared with ZCode / WorkBuddy: the index stays in context, bodies are read on demand, and facts are extracted after a turn. The switch below controls the whole feature.',
+      'page.intro': 'File-based long-term memory shared with ZCode / WorkBuddy: the index stays in context, bodies are read on demand, and facts are extracted after a turn. Optional auto-recall picks a few relevant memories after each input. The switches below control the feature.',
       'page.loading': 'Reading memories…',
       'page.retry': 'Retry',
       'page.failed': 'Could not load: {message}',
@@ -144,6 +153,15 @@ window.__ModuleLoader__.load({
       'toggle.stateOn': 'Now: on',
       'toggle.stateOff': 'Now: off',
       'toggle.preferenceOnBlocked': 'Preference: on; the profile config hard-disables memory. It takes effect once the profile is restored.',
+
+      'recall.label': 'Auto-recall (ZCode-style)',
+      'recall.hint': 'When on: after each input a lightweight model call picks up to 5 clearly relevant memories from the index and pushes their bodies into the next step as read-only context. Up to 61,440 characters per session; already recalled files are not repeated. If the model call fails it falls back to local keyword scoring.',
+      'recall.configDisabled': 'The profile config sets autoRecall: false, so this page cannot turn auto-recall on. Edit the DSH profile config to restore it.',
+      'recall.stateOn': 'Now: on',
+      'recall.stateOff': 'Now: off',
+      'recall.pending': 'Saving…',
+      'recall.masterOff': 'Auto-recall does not run while memory is off.',
+      'recall.preferenceOnBlocked': 'Preference: on; the profile config hard-disables auto-recall. It takes effect once the profile is restored.',
 
       'list.title': 'Memories',
       'list.hint': 'Lists workspace and global memories across all workspaces, newest first. Model injection only covers the current workspace (and global when enabled), so this page can show more than the model sees. The newest 200 load first; use “Load more” for older ones. Click a row to read the body.',
@@ -458,6 +476,28 @@ window.__ModuleLoader__.load({
         })
       }
 
+      const toggleRecall = () => {
+        if (pending || view === null || view.configAutoRecall === false) return
+        const id = (reqRef.current += 1)
+        const next = view.autoRecall !== true
+        setPending(true)
+        setSaved(false)
+        setFailure('')
+        postState({ autoRecall: next }).then((body) => {
+          if (!mounted.current || id !== reqRef.current) return
+          setView((prev) => (prev ? { ...prev, ...body } : prev))
+          setSaved(true)
+        }, (error) => {
+          if (!mounted.current || id !== reqRef.current) return
+          setFailure(t('page.saveFailed', { message: errorText(error, t) }))
+        }).finally(() => {
+          if (mounted.current) {
+            setPending(false)
+            setLoadingMore(false)
+          }
+        })
+      }
+
       if (failure !== '' && view === null) {
         return h('div', { className: 'dsh-zmem-page' }, [
           h('div', { key: 'banner', className: 'dsh-zmem-banner' }, [
@@ -489,6 +529,15 @@ window.__ModuleLoader__.load({
           : view.configEnabled === false && view.stateEnabled === true
             ? t('toggle.preferenceOnBlocked')
             : t('toggle.stateOff')
+      const recallStateLine = pending
+        ? t('recall.pending')
+        : view.enabled !== true && view.autoRecall === true
+          ? t('recall.masterOff')
+          : view.autoRecall === true
+            ? t('recall.stateOn')
+            : view.configAutoRecall === false && view.stateAutoRecall === true
+              ? t('recall.preferenceOnBlocked')
+              : t('recall.stateOff')
 
       return h('div', { className: 'dsh-zmem-page' }, [
         h('div', { key: 'head', className: 'dsh-zmem-pageHead' }, [
@@ -544,6 +593,34 @@ window.__ModuleLoader__.load({
             }, h('span', { key: 'thumb', className: 'dsh-zmem-thumb', 'aria-hidden': 'true' })),
           ]),
           h('p', { key: 'state', className: 'dsh-zmem-cardHint' }, stateLine),
+        ]),
+
+        // ---- 自动召回（ZCode 式）----
+        h('section', { key: 'recall', className: 'dsh-zmem-card' }, [
+          h('div', { key: 'head', className: 'dsh-zmem-cardHead' }, [
+            h('div', { key: 'copy' }, [
+              h('div', { key: 'title', className: 'dsh-zmem-cardTitle' }, t('recall.label')),
+              h('p', { key: 'hint', className: 'dsh-zmem-cardHint' }, t('recall.hint')),
+              view.configAutoRecall === false
+                ? h('p', { key: 'cfg', className: 'dsh-zmem-cardHint dsh-zmem-error' }, t('recall.configDisabled'))
+                : null,
+              view.enabled !== true
+                ? h('p', { key: 'masterOff', className: 'dsh-zmem-cardHint' }, t('recall.masterOff'))
+                : null,
+            ]),
+            h('button', {
+              key: 'switch',
+              type: 'button',
+              role: 'switch',
+              'aria-checked': view.autoRecall === true ? 'true' : 'false',
+              'aria-label': t('recall.label'),
+              className: 'dsh-zmem-switch',
+              // 主开关关闭时仍允许保存偏好（重新打开记忆后生效）；只有 profile 硬关才禁用。
+              disabled: pending || view.configAutoRecall === false,
+              onClick: toggleRecall,
+            }, h('span', { key: 'thumb', className: 'dsh-zmem-thumb', 'aria-hidden': 'true' })),
+          ]),
+          h('p', { key: 'state', className: 'dsh-zmem-cardHint' }, recallStateLine),
         ]),
 
         // ---- 记忆清单 ----

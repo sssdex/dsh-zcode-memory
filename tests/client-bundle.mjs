@@ -246,6 +246,10 @@ if (captured) {
       };
       try {
         const loadedTree = renderWith(view);
+        const switchNodes = findAllClass(loadedTree, "dsh-zmem-switch");
+        ok(switchNodes.length === 2, "loaded view must render the master and auto-recall switches", switchNodes.length);
+        ok(switchNodes[1] && switchNodes[1].props["aria-label"] === "recall.label", "second switch must be auto-recall",
+          switchNodes[1] && switchNodes[1].props["aria-label"]);
         ok(!!findClass(loadedTree, "dsh-zmem-switch"), "loaded view must render the switch");
         // 页首 GitHub 仓库链接：图标 + 小字提示。
         const repo = findClass(loadedTree, "dsh-zmem-repo");
