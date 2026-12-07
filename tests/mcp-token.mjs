@@ -38,10 +38,10 @@ function writeMemory(dir, slug, title, body, extraFront = "") {
 }
 
 function startServer(args) {
-  // 隔离宿主的 ZCODE_* 环境：开发者 shell 里若有 EXTRA_ROOTS/TOTP 会让严格的条数/工具断言假红。
+  // 隔离宿主的 ZCODE_* 环境：开发者 shell 里若有 EXTRA_ROOTS 会让严格的条数/工具断言假红。
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
-    if (key.startsWith("ZCODE_MEMORY_") || key.startsWith("ZCODE_NPM_TOTP")) delete env[key];
+    if (key.startsWith("ZCODE_MEMORY_")) delete env[key];
   }
   const child = spawn(process.execPath, [server, ...args], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env });
   let stderr = "";
