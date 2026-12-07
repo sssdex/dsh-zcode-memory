@@ -165,8 +165,17 @@ try {
   ok(String(limited?.message || "").includes("显示前 1 条"), "limit 截断时 message 说明", limited?.message);
   const badLimit = (await s1.call("memory_list", { limit: -5 })).value;
   ok(badLimit?.items?.length === 3, "非法 limit 回退默认 50", badLimit);
+  const fracLimit = (await s1.call("memory_list", { limit: 0.5 })).value;
+  ok(fracLimit?.items?.length === 1, "小数 limit 至少回 1 条", fracLimit?.items?.length);
+  const hugeLimit = (await s1.call("memory_list", { limit: 1e9 })).value;
+  ok(hugeLimit?.items?.length === 3, "超大 limit 不报错且不超过库大小", hugeLimit?.items?.length);
   const strLimit = (await s1.call("memory_list", { limit: "2" })).value;
   ok(strLimit?.items?.length === 2, "字符串 limit 可解析", strLimit);
+  ok(
+    (v?.items || []).every((x) => x.readOnly === false),
+    "项目条目 readOnly=false",
+    (v?.items || []).map((x) => x.readOnly),
+  );
 
   // ---------- brief:false 回完整字段 ----------
   const full = (await s1.call("memory_list", { brief: false })).value;
@@ -249,7 +258,68 @@ try {
   await s3.close();
 }
 
-for (const dir of [rootA, cwdA, rootB, cwdB]) {
+// ---------- readOnly 值：fallback 来源必须是 true ----------
+const rootF = mk("zcm-tok-fb-root-");
+const cwdF = mk("zcm-tok-fb-cwd-");
+const fbCwd = mk("zcm-tok-fb-alt-");
+const dirF = projectDir(rootF, cwdF);
+const dirFB = projectDir(rootF, fbCwd);
+mkdirSync(dirF, { recursive: true });
+mkdirSync(dirFB, { recursive: true });
+writeMemory(dirF, "main-one", "Main", "主项目");
+writeMemory(dirFB, "fb-one", "Fallback", "回退项目");
+const s4 = startServer(["--root", rootF, "--cwd", cwdF, "--fallback-cwd", fbCwd]);
+try {
+  await s4.request("initialize", { protocolVersion: "2024-11-05" });
+  const items = (await s4.call("memory_list", {})).value?.items || [];
+  ok(items.some((x) => x.name === "main-one" && x.readOnly === false), "项目条目 readOnly=false", items);
+  ok(items.some((x) => x.name === "fb-one" && x.readOnly === true), "fallback 条目 readOnly=true", items);
+} finally {
+  await s4.close();
+}
+
+// ---------- 空索引：0 字节 / 只有 BOM 都算合法空文本 ----------
+const rootE = mk("zcm-tok-empty-root-");
+const cwdE = mk("zcm-tok-empty-cwd-");
+const dirE = projectDir(rootE, cwdE);
+mkdirSync(dirE, { recursive: true });
+writeFileSync(join(dirE, "MEMORY.md"), "");
+const s5 = startServer(["--root", rootE, "--cwd", cwdE]);
+try {
+  await s5.request("initialize", { protocolVersion: "2024-11-05" });
+  const res = ((await s5.request("resources/list", {})).result?.resources || []).find(
+    (r) => r.description === join(dirE, "MEMORY.md"),
+  );
+  ok(!!res, "0 字节索引被列出", null);
+  if (res) {
+    const read = await s5.request("resources/read", { uri: res.uri });
+    ok(read?.result?.contents?.[0]?.text === "" && !read?.error, "0 字节索引返回空文本且不报错", read);
+  }
+} finally {
+  await s5.close();
+}
+
+const rootG = mk("zcm-tok-bom-root-");
+const cwdG = mk("zcm-tok-bom-cwd-");
+const dirG = projectDir(rootG, cwdG);
+mkdirSync(dirG, { recursive: true });
+writeFileSync(join(dirG, "MEMORY.md"), Buffer.from([0xef, 0xbb, 0xbf]));
+const s6 = startServer(["--root", rootG, "--cwd", cwdG]);
+try {
+  await s6.request("initialize", { protocolVersion: "2024-11-05" });
+  const res = ((await s6.request("resources/list", {})).result?.resources || []).find(
+    (r) => r.description === join(dirG, "MEMORY.md"),
+  );
+  ok(!!res, "BOM-only 索引被列出", null);
+  if (res) {
+    const read = await s6.request("resources/read", { uri: res.uri });
+    ok(read?.result?.contents?.[0]?.text === "" && !read?.error, "BOM-only 索引返回空文本且不报错", read);
+  }
+} finally {
+  await s6.close();
+}
+
+for (const dir of [rootA, cwdA, rootB, cwdB, rootF, cwdF, fbCwd, rootE, cwdE, rootG, cwdG]) {
   try {
     rmSync(dir, { recursive: true, force: true });
   } catch {

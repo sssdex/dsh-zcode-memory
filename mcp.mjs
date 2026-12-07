@@ -23,10 +23,11 @@ import { createInterface } from "node:readline";
 import { randomUUID, createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join, resolve, dirname, basename, relative, isAbsolute, sep } from "node:path";
-import { readFileSync, lstatSync, mkdirSync, writeFileSync } from "node:fs";
+import { readFileSync, lstatSync, mkdirSync, writeFileSync, openSync, readSync, closeSync } from "node:fs";
 
 import * as plugin from "./index.js";
 import { expandHome, normCfg, readScopes, readText, safeSliceChars } from "./lib/base.mjs";
+import { NATIVE_INDEX_MAX_CHARS } from "./lib/index-render.mjs";
 import { readSettingsState, settingsStatePath } from "./lib/settings-state.mjs";
 import { normalizeTotpSecret, remainingSeconds, totp } from "./lib/totp.mjs";
 
@@ -271,8 +272,8 @@ const MCP_LIST_DEFAULT_LIMIT = 50;
 const MCP_LIST_MAX_LIMIT = 200;
 const MCP_STATUS_LINK_PREVIEW = 5;
 const MCP_STATUS_EXTRACT_FIELDS = ["lastOutcome", "lastError", "backlogCount", "consecutiveFailures"];
-// MEMORY.md 是索引不是正文：与 NATIVE_INDEX_MAX_CHARS 同口径封顶，避免手写大文件整段回灌。
-const MCP_RESOURCE_MAX_CHARS = 25000;
+// MEMORY.md 是索引不是正文：与注入预算同口径封顶，避免手写大文件整段回灌。
+const MCP_RESOURCE_MAX_CHARS = NATIVE_INDEX_MAX_CHARS;
 
 // 记忆条目的绝对路径换成相对所属记忆目录的 path：省掉每条 ~90 字符的公共前缀，
 // 又保留「同名消歧 / 传给 memory_update|delete 的 rel」的用途。
@@ -290,7 +291,8 @@ function mcpListLimit(raw) {
   if (raw === undefined || raw === null || raw === "") return MCP_LIST_DEFAULT_LIMIT;
   const n = Number(raw);
   if (!Number.isFinite(n) || n <= 0) return MCP_LIST_DEFAULT_LIMIT;
-  return Math.min(Math.floor(n), MCP_LIST_MAX_LIMIT);
+  // 0.5 这类小数向下取整会变 0 条：至少给 1 条，上限 200。
+  return Math.max(1, Math.min(Math.floor(n), MCP_LIST_MAX_LIMIT));
 }
 
 function projectList(value, args) {
@@ -369,6 +371,17 @@ const MCP_PARAM_PATCH = {
     detail: { type: "boolean", description: "true 时返回完整诊断（全部断链与 extract 全字段）。默认 false。" },
   },
 };
+
+// 工具级描述在 MCP 层补一句默认行为：共享 description 由插件与抽取代理共用，不能在那里改。
+const MCP_DESCRIPTION_SUFFIX = {
+  memory_list: " Returns brief rows (no absolute path) by default; pass brief:false for full fields and limit for page size.",
+  memory_status: " Returns a summary by default; pass detail:true for full diagnostics.",
+};
+
+function mcpToolDescription(tool) {
+  const suffix = MCP_DESCRIPTION_SUFFIX[tool.name];
+  return suffix ? `${tool.description || ""}${suffix}` : tool.description || "";
+}
 
 function mcpInputSchema(tool) {
   const base = tool.parameters || { type: "object", properties: {}, additionalProperties: false };
@@ -471,6 +484,28 @@ function listResources() {
   }));
 }
 
+// readText 对 UTF-16/32 BOM、首字节 NUL、二进制统一返回空串；但「只有 BOM/空白」的文件
+// 是合法的空索引（新建项目还没写条目），不能当成不可读。
+function emptyIndexIsLegit(file, size) {
+  if (size === 0) return true;
+  let buf;
+  try {
+    const fd = openSync(file, "r");
+    try {
+      buf = Buffer.alloc(Math.min(size, 64));
+      readSync(fd, buf, 0, buf.length, 0);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+  if (buf[0] === 0x00) return false; // 首字节 NUL：UTF-16BE/32 或二进制
+  if (buf[0] === 0xff && buf[1] === 0xfe) return false; // UTF-16LE BOM
+  if (buf[0] === 0xfe && buf[1] === 0xff) return false; // UTF-16BE BOM
+  return buf.toString("utf8").replace(/^\uFEFF/, "").trim() === "";
+}
+
 function readResource(uri) {
   const hit = buildResources().get(uri);
   if (!hit) return { error: `资源不存在或记忆功能已关闭：${uri}` };
@@ -483,8 +518,11 @@ function readResource(uri) {
   if (st.isSymbolicLink() || !st.isFile()) return { error: `资源不是普通文件：${uri}` };
   // 与 memory_read 共用 readText：GBK 回退、剥 BOM、UTF-16/NUL 拒绝、8MB 上限。
   const text = readText(hit.file);
-  // readText 对 UTF-16 / 首字节 NUL / 读取失败统一返回空串；非空文件读出空串必须报错，不能假装成功。
-  if (text === "" && st.size > 0) return { error: `资源无法按文本读取（可能不是 UTF-8/GBK）：${uri}` };
+  // readText 对 UTF-16 / 首字节 NUL / 读取失败统一返回空串；非空文件读出空串必须报错，
+  // 不能假装成功——但纯 BOM/空白的空索引例外。
+  if (text === "" && st.size > 0 && !emptyIndexIsLegit(hit.file, st.size)) {
+    return { error: `资源无法按文本读取（可能不是 UTF-8/GBK）：${uri}` };
+  }
   // 8MB 字节上限对 token 不够（2MB 的 MEMORY.md 仍有上百万字符）：按索引口径再封字符数。
   if (text.length > MCP_RESOURCE_MAX_CHARS) {
     const original = text.length;
@@ -558,7 +596,7 @@ async function handle(message) {
           response = rpcOk(id, {
             tools: [...tools.values()].map((t) => ({
               name: t.name,
-              description: t.description || "",
+              description: mcpToolDescription(t),
               inputSchema: mcpInputSchema(t),
             })),
           });
