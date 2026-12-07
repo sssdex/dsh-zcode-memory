@@ -3,16 +3,67 @@
 [![npm](https://img.shields.io/npm/v/dsh-zcode-memory)](https://www.npmjs.com/package/dsh-zcode-memory)
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![dsh](https://img.shields.io/badge/dsh-%3E%3D0.2.2--rc.3-4B32C3)](https://github.com/deepseek-ai)
+[![tests](https://github.com/sssdex/dsh-zcode-memory/actions/workflows/ci.yml/badge.svg)](https://github.com/sssdex/dsh-zcode-memory/actions/workflows/ci.yml)
 
-在 DeepSeek Harness 里**读写** ZCode / WorkBuddy 的文件式长期记忆（零依赖、无构建）。
+**给所有 AI harness 用的本机 Markdown 长期记忆。**
+一个目录，DSH 插件和 MCP 客户端共用；可独立运行，不绑定 ZCode。
 
-> v1.7.1：npm 重新发布（v1.7.0 的 npm 包含已撤下的 TOTP 生成器；本版不含）；v1.7.0：MCP 加固（协议错误处理、resources 唯一 URI/设置开关/GBK、`--extra-root`、只读与 UNC 写守卫）、索引/召回修复；v1.6.0：新增 **MCP stdio 服务器**（`mcp.mjs`，同一引擎给 ZCode/Claude Desktop 用）；v1.5.0：单文件拆成 `lib/` 多模块（零依赖不变）、GitHub Actions CI（Node 20/22/24 × Linux/Windows + c8 覆盖率）、索引行按原生「约 200 字符」封顶、自动召回新增 `keyword` 选择器模式与命中计数。旧版变更见 [docs/VERIFICATION.md](https://github.com/sssdex/dsh-zcode-memory/blob/main/docs/VERIFICATION.md)。
+> 不是向量数据库，不是云服务，不是又一个「记忆桥」——就是你能打开、能 grep、能 git、能备份的 Markdown 文件，加上让它自动工作的索引、召回和写入引擎。
+
+## 为什么值得装
+
+- **记忆归你**：一条记忆一个 `.md`，`MEMORY.md` 是索引。人类可读、可编辑、可 git diff、可丢进任何同步盘；换工具不迁移，复制目录就行。
+- **一个引擎，两个出口**：同一份代码既是 DSH 插件（注入/抽取/召回/设置页），也是标准 **MCP stdio 服务器**（ZCode、Claude Desktop、Cursor 等任何 MCP 客户端直接调 8 个工具）。不是桥接、不是同步——两边读写的是同一个目录、同一份实现。
+- **不绑定某个 harness**：`memoriesRoot` 只是参数，`--root D:/xxx/memories` 指向哪都行；DSH/ZCode/WorkBuddy 只是消费者。没有安装 ZCode 也能独立跑。
+- **token 花在刀刃上**：索引常驻、正文按需；索引按会话冻结，写记忆不会在会话中途重发 prompt 前缀；自动召回的选择器只回行号（约 10–30 token）。
+- **写入有边界**：UNC/LAN IP 别名、junction、symlink、敏感段、控制面文件、子代理、只读模式都被守卫；GBK/BOM/CRLF 不会被静默重编码。
+- **能自愈**：`memory_reindex` 补缺行、删悬空行、报近重复；与 ZCode 并发写同一库时用乐观并发检查，不丢外部追加的行。
+
+## 它到底能做什么
+
+| 能力 | 说明 |
+|---|---|
+| 索引常驻上下文 | `MEMORY.md` 注入 system/context，默认 200 行 / 25k 字符，超限按 mtime 保留最新 |
+| 按名打开 | `memory_read`：索引里看到哪条读哪条，支持部分匹配与近似建议 |
+| 关键词召回 | `memory_recall`：分词 + 同义词 + IDF + 时效，不是向量检索 |
+| 自动抽取 | 回合结束后台整理事实（真 tool-calling 记忆代理，5 分钟合并窗口） |
+| 自动召回 | 每轮输入后用轻量选择器挑 ≤5 条正文推进下一步；可切纯本地关键词模式 |
+| 原地写入 | save/update/delete，一个事实一个 `.md` + 索引行；删除只归档不硬删 |
+| 多 scope | project / global / fallbackCwd（只读次级）/ extraReadRoots（外部只读）/ agent memory |
+| 设置页 | 桌面版「设置 → ZCode 记忆」：总开关、自动召回、全库清单、搜索、展开正文 |
+| `/memory` 命令 | 不经过模型、不花 token：list/search/read/projects/export/status |
+| MCP 出口 | 8 个工具 + `memory://…/MEMORY.md` 资源；`--extra-root`/`--read-only`/`--pretty` |
+| 可观测 | `memory_status`、`_extract-state.json`：抽取/召回/断链/跳过原因 |
+| 自愈 | `memory_reindex` 默认 dry-run；索引与正文不一致可一键修复 |
+
+## 和常见的记忆插件有什么不同
+
+| | 向量库类记忆 | 云端记忆服务 | 本插件 |
+|---|---|---|---|
+| 存储 | 向量库/DB，黑盒 | 云端账号 | **Markdown 文件 + 索引** |
+| 可读/可改/git | 难 | 否 | **是** |
+| 运行面 | 通常只绑一个宿主 | HTTP API | **DSH 插件 + 任意 MCP 客户端** |
+| 依赖 | SDK / 数据库 / 模型 | 网络 | **零依赖 ESM** |
+| 离线 | 部分 | 否 | **是**（除可选的抽取/选择器调用） |
+| 迁移 | 导入导出 | 供应商锁定 | **复制目录** |
+
+具体到实现，这几件事是大多数记忆插件没有做的：
+
+1. **同一目录、同一份代码，插件与 MCP 双出口**——不需要额外的同步服务，也不会出现「插件里存了、MCP 里看不到」。
+2. **与 ZCode/WorkBuddy 的原生目录、frontmatter、索引格式逐字符兼容**（`promptStyle:"native"`），已有记忆零迁移；也能反过来把 DSH 记忆以只读根挂给 ZCode。
+3. **索引按会话冻结**：会话中途写记忆只刷新下一次求值，不会因为索引微变重发整条 prompt 前缀（缓存友好）。
+4. **写守卫到文件系统别名层**：`\\localhost\C$`、LAN IP、junction、`\\?\Volume` 等别名先归一；关闭/只读/子代理态对 UNC 管理共享 fail-closed；`_settings.json`/`_extract-state.json` 任何状态都拒绝直写。
+5. **索引自愈 + 乐观并发**：ZCode 或其他进程同时追加索引行时，插件不会用旧快照覆盖；缺行/悬空行可 reindex 补齐。
+
+> 它不是向量检索：召回是关键词/同义词/IDF 打分，索引标题辨认 + `memory_read` 仍是主通路。需要语义检索时可以开自动召回的模型选择器，但这会多一次模型调用。
 
 
 ## 快速开始
 
+### 1) 作为 DSH 插件
+
 ```bash
-# npm（v1.6.0+）
+# npm（推荐；当前 1.7.1）
 dsh plugin --profile <profile> add dsh-zcode-memory
 
 # 或 GitHub 默认分支 HEAD
@@ -28,20 +79,46 @@ dsh plugin --profile <profile> add D:/DeepSeek-Workspace/dsh-zcode-memory
 - id: zcode-memory
   name: dsh-zcode-memory
   config:
-    memoriesRoot: ~/.zcode/cli/memories   # ZCode 记忆根
+    memoriesRoot: ~/.zcode/cli/memories   # 记忆根（可指向任意目录）
     autoRecall: true                       # 可选：每轮自动召回（多一次选择器调用）
 ```
 
-装好并重启 DSH 后：
+重启 DSH 后：索引常驻上下文（默认 200 行 / 25,000 字符），模型按标题直接 `memory_read`；8 个 `memory_*` 工具 + `/memory` 命令；回合后台抽取；桌面版设置页可开关与查看全库。
 
-- 记忆索引常驻上下文（默认 200 行 / 25,000 字符，超限按 mtime 保留最新），模型按标题直接 `memory_read`；
-- 8 个 `memory_*` 工具 + `/memory` 命令；
-- 回合结束后台抽取（默认 5 分钟合并一次，真 tool-calling）；`autoRecall` 开启后每轮先选最多 5 条相关记忆注入下一步；
-- 桌面版「设置 → ZCode 记忆」：总开关 + 自动召回开关 + 全库清单，切换不需要重启。
+### 2) 作为 MCP 服务器（ZCode / Claude Desktop / Cursor）
 
-**成本**：自动抽取每回合一次模型调用（工具路径最多 5 轮）；自动召回每轮一次选择器调用（清单 ≤16k 字符，钱主要在输入）。想压成本：`autoExtractProvider/Model` 指到便宜路由、`autoExtractToolAgent:false` 改单次 JSON、`autoRecallSelector:"keyword"` 完全跳过选择器。详见 [docs/CONFIG.md](https://github.com/sssdex/dsh-zcode-memory/blob/main/docs/CONFIG.md#成本与取舍)。
+```bash
+# 从 npm（bin 只有一个，npx 会自动选中）
+npx -y dsh-zcode-memory --root D:/DeepSeek-DSH/memories --cwd D:/zcode文件
 
-**限制速览**：索引一行 ≤200 字符（25k 预算约 120 条）；会话内后台新抽取的条目不进索引（下个会话可见）；外部只读根永不可写；是关键词/语义打分，不是向量检索。完整清单见 [docs/LIMITS.md](https://github.com/sssdex/dsh-zcode-memory/blob/main/docs/LIMITS.md)。
+# 或仓库内直接跑
+node mcp.mjs --root D:/DeepSeek-DSH/memories --cwd D:/zcode文件
+```
+
+ZCode（`~/.zcode/cli/config.json` 的 `mcp.servers`）：
+
+```json
+{
+  "zcode-memory": {
+    "command": "node",
+    "args": ["D:/DeepSeek-Workspace/dsh-zcode-memory/mcp.mjs", "--root", "D:/DeepSeek-DSH/memories", "--cwd", "D:/zcode文件"]
+  }
+}
+```
+
+Claude Desktop / Cursor 等把 `command` 换成 `npx`、`args` 换成 `["-y", "dsh-zcode-memory", "--root", "...", "--cwd", "..."]` 即可。MCP 进程只响应显式工具调用，不做后台抽取/召回（没有宿主 LLM 路由）。
+
+### 3) 独立运行 / 迁移
+
+```bash
+dsh-zcode-memory-mcp --root ./memories --cwd .   # 不装 ZCode，也不装 DSH
+```
+
+已有 ZCode/WorkBuddy 记忆：把 `memoriesRoot` 指到原目录即可；也可以把它作为 `extraReadRoots` 只读挂进来（写入永远不落外部根）。目录布局与 frontmatter 逐字符兼容，见 [docs/CONFIG.md](https://github.com/sssdex/dsh-zcode-memory/blob/main/docs/CONFIG.md#与-zcode-原生对齐度)。
+
+**成本**：自动抽取默认 5 分钟合并一次；自动召回每轮一次选择器调用（清单 ≤16k 字符，钱主要在输入）。想压成本：`autoExtractProvider/Model` 指到便宜路由、`autoExtractToolAgent:false` 改单次 JSON、`autoRecallSelector:"keyword"` 完全跳过选择器。详见 [docs/CONFIG.md](https://github.com/sssdex/dsh-zcode-memory/blob/main/docs/CONFIG.md#成本与取舍)。
+
+**限制速览**：索引一行 ≤200 字符（25k 预算约 120 条）；会话内后台新抽取的条目不进索引（下个会话可见）；不是向量检索；外部只读根永不可写。完整清单见 [docs/LIMITS.md](https://github.com/sssdex/dsh-zcode-memory/blob/main/docs/LIMITS.md)。
 
 ## 机制
 
@@ -200,6 +277,11 @@ dsh plugin --profile <profile> add D:/DeepSeek-Workspace/dsh-zcode-memory
 - **自动抽取会漏细节**：只取最近一窗对话，合并窗口内的中间细节可能不落盘；重要事实请直接让模型 `memory_save`。
 - **外部只读根永不写入**；嵌套 junction/symlink 不支持；与 ZCode 并发写同一库时是最后写入者生效。
 
+
+## 版本
+
+- **v1.7.1**（当前 npm）：MCP 加固、写守卫与索引修复；npm 1.7.0 因含已撤下的 TOTP 生成器被 deprecate，默认安装已切到 1.7.1。
+- 变更记录与下载：[GitHub Releases](https://github.com/sssdex/dsh-zcode-memory/releases) · [npm](https://www.npmjs.com/package/dsh-zcode-memory)
 
 ## 交接
 
