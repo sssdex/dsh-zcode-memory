@@ -9,7 +9,7 @@
   - 资源：各 scope 的 `MEMORY.md` 以 `memory://<scope>/MEMORY.md` 暴露（`resources/list` / `resources/read`）。
   - 实现方式是 `plugin.apply(mockCtx, cfg)` 后捕获注册的工具再转发调用——**行为与 DSH 插件同一份代码**，不做第二套实现；mock 宿主下 settings API / sandbox / 抽取都不会运行。
   - 参数：`--root` / `--cwd` / `--extra-root`（可重复）/ `--global` / `--read-only`；环境变量 `ZCODE_MEMORY_ROOT` / `ZCODE_MEMORY_CWD` / `ZCODE_MEMORY_EXTRA_ROOTS`（JSON）/ `ZCODE_MEMORY_READ_ONLY=1`。
-  - `package.json` 新增 `bin.dsh-zcode-memory-mcp` 与 `exports["./mcp"]`，可用 `npx -y dsh-zcode-memory-mcp`。
+  - `package.json` 新增 `bin.dsh-zcode-memory-mcp` 与 `exports["./mcp"]`；包只有一个 bin，`npx -y dsh-zcode-memory` 会自动选中（也可 `npx -p dsh-zcode-memory dsh-zcode-memory-mcp`）。
 - README 新增「MCP 服务器」一节，含 ZCode `mcp.servers` 与 Claude Desktop/Cursor 的配置示例。
 
 ## 测试 / CI

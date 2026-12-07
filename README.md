@@ -83,7 +83,7 @@ dsh plugin --profile <profile> add D:/DeepSeek-Workspace/dsh-zcode-memory
 node mcp.mjs --root D:/DeepSeek-DSH/memories --cwd D:/zcode文件
 
 # 或从 npm（需 ≥ v1.6.0；bin: dsh-zcode-memory-mcp）
-npx -y dsh-zcode-memory-mcp --root D:/DeepSeek-DSH/memories --cwd D:/zcode文件
+npx -y dsh-zcode-memory --root D:/DeepSeek-DSH/memories --cwd D:/zcode文件
 ```
 
 - 工具与插件完全一致：`memory_read / memory_recall / memory_save / memory_update / memory_delete / memory_list / memory_status / memory_reindex`；
@@ -102,7 +102,7 @@ ZCode（`~/.zcode/cli/config.json` 的 `mcp.servers`）：
 }
 ```
 
-Claude Desktop / Cursor 等客户端把 `command` 换成 `npx`、`args` 换成 `["-y", "dsh-zcode-memory-mcp", "--root", "...", "--cwd", "..."]` 即可。MCP 进程不做后台抽取/召回（没有宿主 LLM 路由），只响应显式工具调用。
+Claude Desktop / Cursor 等客户端把 `command` 换成 `npx`、`args` 换成 `["-y", "dsh-zcode-memory", "--root", "...", "--cwd", "..."]` 即可（包只有一个 bin，npx 会自动选中；也可用 `npx -p dsh-zcode-memory dsh-zcode-memory-mcp`）。MCP 进程不做后台抽取/召回（没有宿主 LLM 路由），只响应显式工具调用。
 
 ## 命令
 
