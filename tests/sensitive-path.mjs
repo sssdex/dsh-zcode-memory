@@ -96,7 +96,7 @@ try {
     ".git./x.md",
     "skills:stream/x.md",
     ".GiT/x.md",
-    "C:/x.md",
+    process.platform === "win32" ? "C:/x.md" : "/etc/x.md",
     "../escape.md",
     "sub/../x.md",
   ];
