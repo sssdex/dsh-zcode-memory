@@ -1400,16 +1400,11 @@ v1.4.0 的选择器让模型**抄唯一键**（`main:project:net-tools.md`），
 - resources：URI 带目录哈希（cwd/fallback/external 不再撞 URI）；每次读 `_settings.json`（关闭/坏文件 → 空列表，read → -32002）；读取改用 `readText`（GBK/BOM/symlink/8MB）。
 - 新增 `tests/mcp-hardening.mjs`。
 
-**TOTP**
-
-- `base32Decode` 拒绝残留 bit、短密钥（<10 字节）、非 ASCII 折叠；`normalizeTotpSecret` 只接受 totp+SHA1+6+30，参数名大小写不敏感，兼容省略 `//`；`--set-npm-totp` 处理 stdin EOF。
-- 恢复 `tests/totp.mjs`（先前的并发会话删掉了）并接入 `npm test`。
-
 **写/读守卫**
 
 - Windows UNC 别名（`\\localhost\C$\…`、`\\?\C:\…`、`\\.\C:\…`）先归一成盘符路径再 realpath；关闭态/只读/子代理的 UNC 直写不再因 `paths.length===0` 被放行。
 - `memory_delete` 补 `assertInside` + lstat 拒绝 symlink/junction（update 早就有）。
-- description 写侧/读侧统一 500 字符上限，recall/read 计入预算。
+- description 写侧/读侧统一 500 字符上限（读侧不挤正文预算）。
 
 **索引/召回**
 
@@ -1428,7 +1423,6 @@ v1.4.0 的选择器让模型**抄唯一键**（`main:project:net-tools.md`），
 
 **四路复核后的追加修复（同日）**
 
-- TOTP：base32 只拒绝**非零** padding（合法的 16 字节密钥 = 26 字符不再被误拒），padded base32 可解析；补 11/16/32 字节正向断言。
 - settings：`readSettingsState` 把「字段存在但非布尔」（`"false"`/0/null）判为 `invalid`，MCP 与启动都 fail-closed；`boolFlag` 支持 `--global=false` 等。
 - MCP：resources list/read 同口径 lstat（目录/symlink 不再列出）；无 id 的结构无效请求也回 -32600；`settingsDisabled` 用 `scopedCfg.memoriesRoot`。
 - UNC：`isLocalHostName` 认 `networkInterfaces()` 的本机 LAN IP/IPv6，且不再用 host 第一段（`\\127.evil.com` 不再误映射）；guards 对未映射的 admin-share UNC 在关闭/只读/子代理态 fail-closed，控制面文件任何状态拒绝；`_extract-state.json` 纳入控制面比较。
@@ -1436,4 +1430,11 @@ v1.4.0 的选择器让模型**抄唯一键**（`main:project:net-tools.md`），
 - description：读侧 cap 但**不计入正文预算**（注释与实现统一）；`memory_update` 省略 description 时也 cap 旧值。
 - check：`import("x",)`/`import("x", {...})`、动态 require、`createRequire` 标识符均能拦住；非 g 正则避免 lastIndex。
 - 测试：guard-hardening 增加 LAN IP/writeEnabled/子代理 UNC、root-as-UNC、读侧 legacy description；mcp-hardening 增加 settings 类型与 id:null；index-budget 增加长 slug；index-truncate 增加 char-only；CI 标签改 34 套。
-- 复核结论：四路均无 P0；原 P0/P1 全部确认修复，复核新发现的 P1（base32 误拒、UNC LAN IP）已修并补测试。剩余为已知旧 P2（autoRecall 缓存/LRU/stats/inbox、`--export` tmp、stateSig/readUtf8Strict 无上限、`createRequire` 别名等 check 极端变体）。
+- 复核结论：四路均无 P0；原 P0/P1 全部确认修复，复核新发现的 P1（UNC LAN IP）已修并补测试。剩余为已知旧 P2（autoRecall 缓存/LRU/stats/inbox、`--export` tmp、stateSig/readUtf8Strict 无上限、`createRequire` 别名等 check 极端变体）。
+
+**TOTP 移除（2026-12-07 晚，安全审查）**
+
+- `npm_totp` / `--set-npm-totp` / `lib/totp.mjs` / `tests/totp.mjs` 已全部移除，`mcp.mjs` 回到只暴露 8 个 `memory_*` 工具。
+- 理由：TOTP secret 一旦配在本机，任何能调用 MCP 的 agent 都能拿到 npm 账号的 6 位码；与 npm token 组合等于把「发布」交给模型，绕过 2FA 的「人必须在场」。密钥文件在 Windows 上也拿不到 0600。
+- npm 发布改为人工 `--otp`，或仅在 CI secret 里配置；记忆插件不持有 2FA 材料。
+- 版本仍为 v1.7.0（npm 未发布，已改写 tag/release 到移除后的 commit）。

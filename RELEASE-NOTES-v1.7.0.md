@@ -1,6 +1,8 @@
 # v1.7.0（2026-12-07）
 
-MCP 加固 + `npm_totp` + 写守卫/索引修复。零依赖不变；`npm test` 34 套全绿、`npm run check` 51 文件通过。
+MCP 加固 + 写守卫/索引修复。零依赖不变；`npm test` 34 套全绿、`npm run check` 51 文件通过。
+
+> 2026-12-07 安全审查后移除：不在记忆插件里提供 npm TOTP 生成器（`npm_totp` / `--set-npm-totp` / `lib/totp.mjs` 已删除）。2FA 第二因素不应交给任何能调用 MCP 的 agent；npm 发布请人工 `--otp`，或只在 CI 的 secret 里配置。
 
 ## MCP（`mcp.mjs`）
 
@@ -9,7 +11,6 @@ MCP 加固 + `npm_totp` + 写守卫/索引修复。零依赖不变；`npm test` 
 - 未知工具 / `arguments` 非对象 → `-32602`；未知参数/缺值 exit 2；支持 `--flag=value` 与 `--global=false`。
 - `--extra-root` 真正实现（可重复、与 `ZCODE_MEMORY_EXTRA_ROOTS` 合并）。
 - resources：URI 带目录哈希（cwd/fallback/external 不再撞 URI）；遵守 `<root>/_settings.json`（关闭或字段类型非法时 fail-closed）；读取复用 `readText`（GBK/BOM/symlink/8MB）。
-- 新增 `npm_totp` 工具与 `--set-npm-totp`：密钥只存本机文件，不回显到日志/包内。
 
 ## 写 / 读守卫
 
@@ -27,9 +28,9 @@ MCP 加固 + `npm_totp` + 写守卫/索引修复。零依赖不变；`npm test` 
 ## 工程
 
 - `tools/check.mjs`：覆盖 `require`/`createRequire`/动态 import/模板/拼接变体；新增 files + bin + `cordis.patch.yml` 与 `tests/*.mjs` 必须接入 `npm test` 的校验。
-- 新增 `tests/mcp-hardening.mjs`、`tests/guard-hardening.mjs`、`tests/totp.mjs`；测试 31 → 34 套。
+- 新增 `tests/mcp-hardening.mjs`、`tests/guard-hardening.mjs`；测试 31 → 34 套。
 - CI 标签更新为 34 套。
 
 ## 已知未修（P2）
 
-autoRecall 的 items 60s 缓存、LRU 活跃判定、stats 撤回回滚、`inbox.remove` 返回值、compaction+inflight；`--export` 固定临时路径；`stateSig`/`readUtf8Strict` 无大小上限；Windows 下 TOTP 密钥文件权限（`mode:0o600` 实际为 666）。
+autoRecall 的 items 60s 缓存、LRU 活跃判定、stats 撤回回滚、`inbox.remove` 返回值、compaction+inflight；`--export` 固定临时路径；`stateSig`/`readUtf8Strict` 无大小上限。

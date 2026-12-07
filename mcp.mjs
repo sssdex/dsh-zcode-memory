@@ -21,15 +21,13 @@
 
 import { createInterface } from "node:readline";
 import { randomUUID, createHash } from "node:crypto";
-import { homedir } from "node:os";
-import { join, resolve, dirname, basename, relative, isAbsolute, sep } from "node:path";
-import { readFileSync, lstatSync, mkdirSync, writeFileSync, openSync, readSync, closeSync } from "node:fs";
+import { join, resolve, basename, relative, isAbsolute, sep } from "node:path";
+import { readFileSync, lstatSync, openSync, readSync, closeSync } from "node:fs";
 
 import * as plugin from "./index.js";
 import { expandHome, normCfg, readScopes, readText, safeSliceChars } from "./lib/base.mjs";
 import { NATIVE_INDEX_MAX_CHARS } from "./lib/index-render.mjs";
 import { readSettingsState, settingsStatePath } from "./lib/settings-state.mjs";
-import { normalizeTotpSecret, remainingSeconds, totp } from "./lib/totp.mjs";
 
 const PKG = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
 const VERSION = PKG.version;
@@ -42,7 +40,7 @@ function die(message) {
 // 严格解析：支持 `--flag value` 与 `--flag=value`；--extra-root 可重复；
 // 未知参数/缺值直接退出（拼错 `--readonly` 不能静默退化成可写模式）。
 function parseArgs(list) {
-  const opts = { extraRoots: [], global: false, readOnly: false, pretty: false, help: false, version: false, setNpmTotp: false };
+  const opts = { extraRoots: [], global: false, readOnly: false, pretty: false, help: false, version: false };
   for (let i = 0; i < list.length; i += 1) {
     const raw = list[i];
     if (raw === "-h" || raw === "--help") {
@@ -96,9 +94,6 @@ function parseArgs(list) {
       case "--pretty":
         opts.pretty = boolFlag();
         break;
-      case "--set-npm-totp":
-        opts.setNpmTotp = boolFlag();
-        break;
       default:
         die(`未知参数：${name}（--help 查看用法）`);
     }
@@ -114,12 +109,9 @@ if (OPTS.help) {
       "dsh-zcode-memory MCP server",
       "",
       "用法: node mcp.mjs [--root DIR] [--cwd DIR] [--fallback-cwd DIR] [--extra-root DIR]... [--global] [--read-only] [--pretty]",
-      "      node mcp.mjs --set-npm-totp    # 从 stdin 读 otpauth:// 或 base32，写入本机 npm-totp.json",
       "",
       "环境变量: ZCODE_MEMORY_ROOT / ZCODE_MEMORY_CWD / ZCODE_MEMORY_FALLBACK_CWD / ZCODE_MEMORY_EXTRA_ROOTS(JSON) / ZCODE_MEMORY_READ_ONLY=1",
-      "          ZCODE_NPM_TOTP_SECRET（otpauth:// 或 base32）/ ZCODE_NPM_TOTP_FILE（覆盖密钥文件路径）",
       "工具: memory_read / memory_recall / memory_save / memory_update / memory_delete / memory_list / memory_status / memory_reindex",
-      "      （配置了 npm TOTP 密钥时另有 npm_totp）",
       "",
     ].join("\n"),
   );
@@ -128,41 +120,6 @@ if (OPTS.help) {
 if (OPTS.version) {
   process.stdout.write(VERSION + "\n");
   process.exit(0);
-}
-
-// npm TOTP 密钥只存本机（默认 ~/.zcode/mcp/zcode-memory/npm-totp.json），不进仓库/npm 包。
-// 测试可用 ZCODE_NPM_TOTP_FILE 指到临时文件，避免碰真实配置。
-const TOTP_FILE = process.env.ZCODE_NPM_TOTP_FILE || join(homedir(), ".zcode", "mcp", "zcode-memory", "npm-totp.json");
-
-if (OPTS.setNpmTotp) {
-  process.stderr.write(`把 npm 的 otpauth:// 链接或 base32 密钥粘贴进来，回车结束（写入 ${TOTP_FILE}）: `);
-  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  let gotLine = false;
-  input.once("line", (line) => {
-    gotLine = true;
-    try {
-      const secret = normalizeTotpSecret(line);
-      totp(secret); // 先验证能解码（严格校验见 lib/totp.mjs）
-      mkdirSync(dirname(TOTP_FILE), { recursive: true });
-      writeFileSync(TOTP_FILE, JSON.stringify({ secret, updatedAt: new Date().toISOString() }, null, 2) + "\n", {
-        mode: 0o600,
-      });
-      const now = Date.now();
-      process.stderr.write(`\n已写入 ${TOTP_FILE}\n当前验证码：${totp(secret, { time: now })}（${remainingSeconds(now)} 秒后轮换）\n`);
-      process.exit(0);
-    } catch (error) {
-      process.stderr.write(`\n失败：${error?.message || error}\n`);
-      process.exit(1);
-    }
-  });
-  // stdin 直接 EOF（无输入）时不能永远挂起：readline 的 line 永远不会触发。
-  input.once("close", () => {
-    if (gotLine) return;
-    process.stderr.write("\n失败：没有读到密钥（stdin 已关闭）\n");
-    process.exit(1);
-  });
-  // 顶层 await 保持进程存活，等 stdin 一行后由 handler 退出。
-  await new Promise(() => {});
 }
 
 function parseExtraRoots(cliRoots) {
@@ -223,39 +180,6 @@ plugin.apply(mockCtx, cfg);
 const scopedCfg = normCfg(cfg);
 
 const tools = new Map(registry.tools.filter((t) => t && typeof t.name === "string").map((t) => [t.name, t]));
-
-// npm 2FA 便利工具：密钥优先环境变量，其次本机文件；只暴露 npm_totp，不回显密钥。
-function loadNpmTotpSecret() {
-  const env = process.env.ZCODE_NPM_TOTP_SECRET;
-  if (env) {
-    try {
-      return normalizeTotpSecret(env);
-    } catch (error) {
-      process.stderr.write(`[zcode-memory-mcp] 忽略非法 ZCODE_NPM_TOTP_SECRET: ${error.message}\n`);
-    }
-  }
-  try {
-    const raw = JSON.parse(readFileSync(TOTP_FILE, "utf8"));
-    if (raw && typeof raw.secret === "string" && raw.secret.trim()) return normalizeTotpSecret(raw.secret);
-  } catch {
-    /* 未配置或不可读：不启用 npm_totp */
-  }
-  return "";
-}
-const npmTotpSecret = loadNpmTotpSecret();
-if (npmTotpSecret) {
-  tools.set("npm_totp", {
-    name: "npm_totp",
-    description:
-      "生成 npm 发布用的 6 位 TOTP 验证码（30 秒轮换，返回剩余秒数）。仅在配置了本机 npm TOTP 密钥时可用。" +
-      "验证码等同第二因素，只应用于本机 npm 发布，不要转发给不可信的第三方。",
-    parameters: { type: "object", properties: {}, additionalProperties: false },
-    async execute() {
-      const now = Date.now();
-      return { ok: true, code: totp(npmTotpSecret, { time: now }), remaining: remainingSeconds(now) };
-    },
-  });
-}
 
 function makeSession() {
   return {
@@ -714,5 +638,5 @@ rl.on("close", () => {
 });
 
 process.stderr.write(
-  `[zcode-memory-mcp] v${VERSION} root=${root} cwd=${cwd}${readOnly ? " read-only" : ""} npmTotp=${npmTotpSecret ? "on" : "off"}\n`,
+  `[zcode-memory-mcp] v${VERSION} root=${root} cwd=${cwd}${readOnly ? " read-only" : ""}\n`,
 );

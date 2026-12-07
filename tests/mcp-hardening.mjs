@@ -48,8 +48,6 @@ function startServer(args, env = {}) {
     "ZCODE_MEMORY_FALLBACK_CWD",
     "ZCODE_MEMORY_EXTRA_ROOTS",
     "ZCODE_MEMORY_READ_ONLY",
-    "ZCODE_NPM_TOTP_SECRET",
-    "ZCODE_NPM_TOTP_FILE",
   ]) {
     if (!(k in env)) delete merged[k];
   }
