@@ -1437,4 +1437,4 @@ v1.4.0 的选择器让模型**抄唯一键**（`main:project:net-tools.md`），
 - `npm_totp` / `--set-npm-totp` / `lib/totp.mjs` / `tests/totp.mjs` 已全部移除，`mcp.mjs` 回到只暴露 8 个 `memory_*` 工具。
 - 理由：TOTP secret 一旦配在本机，任何能调用 MCP 的 agent 都能拿到 npm 账号的 6 位码；与 npm token 组合等于把「发布」交给模型，绕过 2FA 的「人必须在场」。密钥文件在 Windows 上也拿不到 0600。
 - npm 发布改为人工 `--otp`，或仅在 CI secret 里配置；记忆插件不持有 2FA 材料。
-- 版本仍为 v1.7.0（npm 未发布，已改写 tag/release 到移除后的 commit）。
+- GitHub tag/release v1.7.0 已改写到移除后的 commit；npm 1.7.0 是发布中断后异步补齐的包（仍含 TOTP），已撤回并改发 **v1.7.1**（npm 不允许撤下后 24h 内重发同版本）。

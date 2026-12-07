@@ -6,7 +6,7 @@
 
 在 DeepSeek Harness 里**读写** ZCode / WorkBuddy 的文件式长期记忆（零依赖、无构建）。
 
-> v1.7.0：MCP 加固（协议错误处理、resources 唯一 URI/设置开关/GBK、`--extra-root`、只读与 UNC 写守卫）、索引/召回修复；v1.6.0：新增 **MCP stdio 服务器**（`mcp.mjs`，同一引擎给 ZCode/Claude Desktop 用）；v1.5.0：单文件拆成 `lib/` 多模块（零依赖不变）、GitHub Actions CI（Node 20/22/24 × Linux/Windows + c8 覆盖率）、索引行按原生「约 200 字符」封顶、自动召回新增 `keyword` 选择器模式与命中计数。旧版变更见 [docs/VERIFICATION.md](https://github.com/sssdex/dsh-zcode-memory/blob/main/docs/VERIFICATION.md)。
+> v1.7.1：npm 重新发布（v1.7.0 的 npm 包含已撤下的 TOTP 生成器；本版不含）；v1.7.0：MCP 加固（协议错误处理、resources 唯一 URI/设置开关/GBK、`--extra-root`、只读与 UNC 写守卫）、索引/召回修复；v1.6.0：新增 **MCP stdio 服务器**（`mcp.mjs`，同一引擎给 ZCode/Claude Desktop 用）；v1.5.0：单文件拆成 `lib/` 多模块（零依赖不变）、GitHub Actions CI（Node 20/22/24 × Linux/Windows + c8 覆盖率）、索引行按原生「约 200 字符」封顶、自动召回新增 `keyword` 选择器模式与命中计数。旧版变更见 [docs/VERIFICATION.md](https://github.com/sssdex/dsh-zcode-memory/blob/main/docs/VERIFICATION.md)。
 
 
 ## 快速开始
