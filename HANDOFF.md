@@ -1301,3 +1301,13 @@ P2 快修：read/recall 可写主根优先（recall 在 pick 前折叠）、fall
 - 不做后台「Dream」全库合并：插件的 autoExtract 已有 create/update/replace/forget 与清单去重，够用；全库扫描合并需要单独的调度与预算，另起版本。
 - 不把召回塞进 `systemPrompt.context`：那会让每轮上下文快照变化、把其他段的快照一起重发；inbox 追加消息只增长历史，保留前缀。
 
+## 35. v1.4.1：跨根镜像折叠收口（2026-12-07）
+
+v1.4.0 发布后复查指出 D 项的落地版本仍**顺序相关**：自动召回里自写的 `seenFp` 依赖 `readScopes()` 的目录顺序（主 global → 主 project → fallback → 外部），而 `memory_recall` 的现成实现是无序的（`if (!prev || (prev.readOnly && !it.readOnly)) byFp.set(...)`）。
+
+- 抽出模块级 `foldMirrorCopies(items)`（name + 正文指纹；可写副本一定替换只读副本，两个可写副本相同则留第一个），`memory_recall` 与 `autoRecall` 共用；删除自动召回里顺序相关的重复实现。
+- E4 措辞补全：README 明说默认回退链 `autoRecallProvider/Model → autoExtractProvider/Model → 当前会话模型`，不配路由也会把清单发给会话模型；只有关 `autoRecall` 才不外发。
+- 测试不变（`tests/auto-recall.mjs` 12 组 + `npm test` 29 套全绿）；版本 1.4.1，`RELEASE-NOTES-v1.4.1.md`。
+- 发布：commit → push main（2080 代理）→ tag `v1.4.1` → `gh release create`；桌面重启加载。
+
+

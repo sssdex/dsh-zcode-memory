@@ -1341,6 +1341,20 @@ function parseLinks(body, selfSlug) {
   return [...out];
 }
 
+// 同名 + 正文指纹折叠：同一事实在主根与只读来源（外部/fallback）各存一份时只留一份。
+// 结果与遍历顺序无关——可写主根副本一定会替换先到的只读副本；两个可写副本内容相同
+// 时只留第一个（注入两份同样的正文没有意义）。memory_recall / 自动召回共用这一份口径。
+function foldMirrorCopies(items) {
+  const fpOf = (it) => `${it.name}\u0000${it.body}`;
+  const byFp = new Map();
+  for (const it of items) {
+    const fp = fpOf(it);
+    const prev = byFp.get(fp);
+    if (!prev || (prev.readOnly === true && it.readOnly !== true)) byFp.set(fp, it);
+  }
+  return [...byFp.values()];
+}
+
 function collect(root, cwd, cfg, scopeFilter, dirsOverride) {
   const items = [];
   const entries = dirsOverride || scopes(root, cwd, cfg);
@@ -6937,16 +6951,9 @@ function registerAutoRecall(ctx, readCfg) {
       st.itemsAt = nowMs;
       st.itemsKey = scopeKey;
     }
-    // 跨根镜像折叠：同名 + 正文相同的只读副本（ZCode 根/fallback）只保留先出现的
-    // 可写主根副本，避免同一事实注入两遍（与 memory_recall 的口径一致）。
-    const seenFp = new Set();
-    const items = [];
-    for (const it of st.items) {
-      const fp = `${it.name}\u0000${it.body}`;
-      if (it.readOnly === true && seenFp.has(fp)) continue;
-      if (!seenFp.has(fp)) seenFp.add(fp);
-      items.push(it);
-    }
+    // 跨根镜像折叠：与 memory_recall 共用 foldMirrorCopies（无序、可写副本优先），
+    // 避免同一事实注入两遍，也不依赖 readScopes() 的目录顺序。
+    const items = foldMirrorCopies(st.items);
     const fresh = items.filter((it) => !st.recalled.has(pathKey(it.file)));
     if (!fresh.length) return;
     // 清单：mtime 倒序，最多 200 条，并受 autoRecallManifestChars 字符预算约束。
@@ -8163,14 +8170,7 @@ export function apply(ctx, config) {
       // 同一事实在主根与只读来源（外部/fallback）各存一份时只返回一份，且优先可写主根。
       // 必须在 pick(topK) **之前**折叠：否则 recallTopK=1 时唯一名额可能被只读副本占掉，
       // 后面的按分去重再精细也补不回主根副本。
-      const fpOf = (it) => `${it.name}\u0000${it.body}`;
-      const byFp = new Map();
-      for (const it of all) {
-        const fp = fpOf(it);
-        const prev = byFp.get(fp);
-        if (!prev || (prev.readOnly === true && it.readOnly !== true)) byFp.set(fp, it);
-      }
-      const pool = [...byFp.values()];
+      const pool = foldMirrorCopies(all);
       const hits = pick(query, pool, topK, { minScore: c.minScore, minRatio: c.minMatchRatio });
       if (!hits.length) {
         return { ok: true, hit: false, message: `没有匹配到记忆（query=${query}，scope=${scope}）。`, matches: [] };
