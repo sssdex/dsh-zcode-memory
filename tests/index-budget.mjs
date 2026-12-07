@@ -3,7 +3,7 @@
 //   0 = 不限（与 plugin 风格语义一致）。
 // 用法: node index-budget.mjs [index.js 路径]
 import { pathToFileURL } from "node:url";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, utimesSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, utimesSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -16,8 +16,8 @@ const check = (cond, msg, extra) => {
 };
 
 async function render(cfg, md) {
-  const root = mkdtempSync(join(tmpdir(), "zcm-bud-"));
-  const cwd = mkdtempSync(join(tmpdir(), "zcm-bud-cwd-"));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "zcm-bud-")));
+  const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), "zcm-bud-cwd-")));
   const reg = { sections: [], contexts: [], tools: [], commands: [], handlers: new Map() };
   const ctx = {
     systemPrompt: { section: (o) => reg.sections.push(o), context: (o) => reg.contexts.push(o) },
@@ -177,8 +177,8 @@ const bodyOf = (text) => {
 // --- 10. 索引行总长 ≤ 200 字符：标题更长时压缩描述，而不是整行超预算 ---
 // 25k 字符预算下，单行长度直接决定能装多少条（原生提示词要求「一行约 200 字符」）。
 {
-  const root = mkdtempSync(join(tmpdir(), "zcm-bud-line-"));
-  const cwd = mkdtempSync(join(tmpdir(), "zcm-bud-line-cwd-"));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "zcm-bud-line-")));
+  const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), "zcm-bud-line-cwd-")));
   const reg = { sections: [], contexts: [], tools: [], commands: [], handlers: new Map() };
   const ctx = {
     systemPrompt: { section: (o) => reg.sections.push(o), context: (o) => reg.contexts.push(o) },
