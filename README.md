@@ -79,7 +79,7 @@ dsh plugin --profile <profile> add D:/DeepSeek-Workspace/dsh-zcode-memory
 # 仓库内直接跑
 node mcp.mjs --root D:/DeepSeek-DSH/memories --cwd D:/zcode文件
 
-# 或从 npm（bin: dsh-zcode-memory-mcp）
+# 或从 npm（需 ≥ v1.6.0；bin: dsh-zcode-memory-mcp）
 npx -y dsh-zcode-memory-mcp --root D:/DeepSeek-DSH/memories --cwd D:/zcode文件
 ```
 
