@@ -6,7 +6,7 @@
 
 在 DeepSeek Harness 里**读写** ZCode / WorkBuddy 的文件式长期记忆（零依赖、无构建）。
 
-> v1.5.0：单文件拆成 `lib/` 多模块（零依赖不变）、GitHub Actions CI（Node 20/22/24 × Linux/Windows + c8 覆盖率）、索引行按原生「约 200 字符」封顶、自动召回新增 `keyword` 选择器模式与命中计数。旧版变更见 [docs/VERIFICATION.md](./docs/VERIFICATION.md)。
+> v1.5.0：单文件拆成 `lib/` 多模块（零依赖不变）、GitHub Actions CI（Node 20/22/24 × Linux/Windows + c8 覆盖率）、索引行按原生「约 200 字符」封顶、自动召回新增 `keyword` 选择器模式与命中计数。旧版变更见 [docs/VERIFICATION.md](https://github.com/sssdex/dsh-zcode-memory/blob/main/docs/VERIFICATION.md)。
 
 
 ## 快速开始
@@ -36,9 +36,9 @@ dsh plugin --profile <profile> add D:/DeepSeek-Workspace/dsh-zcode-memory
 - 回合结束后台抽取（默认 5 分钟合并一次，真 tool-calling）；`autoRecall` 开启后每轮先选最多 5 条相关记忆注入下一步；
 - 桌面版「设置 → ZCode 记忆」：总开关 + 自动召回开关 + 全库清单，切换不需要重启。
 
-**成本**：自动抽取每回合一次模型调用（工具路径最多 5 轮）；自动召回每轮一次选择器调用（清单 ≤16k 字符，钱主要在输入）。想压成本：`autoExtractProvider/Model` 指到便宜路由、`autoExtractToolAgent:false` 改单次 JSON、`autoRecallSelector:"keyword"` 完全跳过选择器。详见 [docs/CONFIG.md](docs/CONFIG.md#成本与取舍)。
+**成本**：自动抽取每回合一次模型调用（工具路径最多 5 轮）；自动召回每轮一次选择器调用（清单 ≤16k 字符，钱主要在输入）。想压成本：`autoExtractProvider/Model` 指到便宜路由、`autoExtractToolAgent:false` 改单次 JSON、`autoRecallSelector:"keyword"` 完全跳过选择器。详见 [docs/CONFIG.md](https://github.com/sssdex/dsh-zcode-memory/blob/main/docs/CONFIG.md#成本与取舍)。
 
-**限制速览**：索引一行 ≤200 字符（25k 预算约 120 条）；会话内后台新抽取的条目不进索引（下个会话可见）；外部只读根永不可写；是关键词/语义打分，不是向量检索。完整清单见 [docs/LIMITS.md](docs/LIMITS.md)。
+**限制速览**：索引一行 ≤200 字符（25k 预算约 120 条）；会话内后台新抽取的条目不进索引（下个会话可见）；外部只读根永不可写；是关键词/语义打分，不是向量检索。完整清单见 [docs/LIMITS.md](https://github.com/sssdex/dsh-zcode-memory/blob/main/docs/LIMITS.md)。
 
 ## 机制
 
@@ -127,7 +127,7 @@ dsh plugin --profile <profile> add D:/DeepSeek-Workspace/dsh-zcode-memory
 
 ## 常用配置
 
-完整配置表（50+ 键）、对齐度与独立运行方式见 **[docs/CONFIG.md](docs/CONFIG.md)**。
+完整配置表（50+ 键）、对齐度与独立运行方式见 **[docs/CONFIG.md](https://github.com/sssdex/dsh-zcode-memory/blob/main/docs/CONFIG.md)**。
 
 | 键 | 默认 | 说明 |
 |---|---|---|
@@ -157,7 +157,7 @@ dsh plugin --profile <profile> add D:/DeepSeek-Workspace/dsh-zcode-memory
 
 ## 限制
 
-完整边界（抽取/召回成本、编码、锁、授权、升级注意等）见 **[docs/LIMITS.md](docs/LIMITS.md)**。最常被问到的几条：
+完整边界（抽取/召回成本、编码、锁、授权、升级注意等）见 **[docs/LIMITS.md](https://github.com/sssdex/dsh-zcode-memory/blob/main/docs/LIMITS.md)**。最常被问到的几条：
 
 - **不是向量检索**：召回是关键词 + 同义词 + IDF 打分，口语直查 top-3 约 70–85%；索引标题辨认 + `memory_read` 仍是主通路。
 - **索引有天花板**：一行 ≤200 字符、默认 200 行 / 25k 字符；超限按 mtime 保留最新，旧条目从索引消失（正文仍可 `memory_recall` 搜到）。
