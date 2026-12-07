@@ -30,11 +30,6 @@ jobs:
         shell: bash
     env:
       TZ: ${{ matrix.tz }}
-      # Windows runner 的 %TEMP% 默认是 8.3 短名（RUNNER~1），插件路径会 realpath 成长名；
-      # 统一指到 runner.temp，减少「同一目录两种写法」导致的精确比较失败。
-      TMP: ${{ runner.temp }}
-      TEMP: ${{ runner.temp }}
-      TMPDIR: ${{ runner.temp }}
       # DSH 宿主不参与测试；插件是零依赖 ESM，直接 node 跑。
       ZCODE_MEMORY_DEBUG: ""
     steps:
@@ -46,6 +41,12 @@ jobs:
         run: node tools/check.mjs
       - name: 31 套测试
         run: npm test
+        env:
+          # Windows runner 的 %TEMP% 默认是 8.3 短名（RUNNER~1），插件路径会 realpath 成长名；
+          # runner context 只能在 step 级使用，这里统一指到 runner.temp。
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+          TMPDIR: ${{ runner.temp }}
       - name: npm 包内容审计
         run: npm pack --dry-run
 
