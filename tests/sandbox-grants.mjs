@@ -2,15 +2,19 @@
 // 插件卸载撤销全部授权、sandboxPolicy 缺失静默。
 // 用法: node sandbox-grants.mjs [index.js 路径]
 import { pathToFileURL } from "node:url";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+// Windows CI 的 %TEMP% 可能带 8.3 短名（RUNNER~1）；插件授权路径会 realpath 成长名，
+// 测试比较的路径也必须先归一，否则同一目录会因为写法不同而 FAIL。
+const tmpd = (prefix) => realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
 
 const modUrl = process.argv[2] ? pathToFileURL(process.argv[2]).href : new URL("../index.js", import.meta.url).href;
 const mod = await import(modUrl);
 
-const root1 = mkdtempSync(join(tmpdir(), "zcm-grant1-"));
-const root2 = mkdtempSync(join(tmpdir(), "zcm-grant2-"));
+const root1 = tmpd("zcm-grant1-");
+const root2 = tmpd("zcm-grant2-");
 const log = [];
 const cleanups = [];
 const policy = {
@@ -114,8 +118,8 @@ check(log[log.length - 1] === `dispose ${root2}`, "plugin unload disposes live g
 // 8. C（v0.11）：agent memory 的多目录授权、scope 切换、关开关、卸载撤权。
 //    以及 restricted preset（没有 Write/Edit）时不再注入「用 Write 直接写」的提示。
 {
-  const tempCwd = mkdtempSync(join(tmpdir(), "zcm-agentcwd-"));
-  const userStore = mkdtempSync(join(tmpdir(), "zcm-agentstore-"));
+  const tempCwd = tmpd("zcm-agentcwd-");
+  const userStore = tmpd("zcm-agentstore-");
   const log3 = [];
   const policy3 = {
     registerWritableRoot(_session, dir) {
@@ -241,8 +245,8 @@ check(log[log.length - 1] === `dispose ${root2}`, "plugin unload disposes live g
 // 9. 多目录授权「部分失败」后，下一次 agent 事件必须重试失败的那个目录
 //    （v0.11 第一版会把请求 key 记成已完成，失败目录整个会话都不补授）。
 {
-  const failCwd = mkdtempSync(join(tmpdir(), "zcm-failcwd-"));
-  const store = mkdtempSync(join(tmpdir(), "zcm-failstore-"));
+  const failCwd = tmpd("zcm-failcwd-");
+  const store = tmpd("zcm-failstore-");
   const log9 = [];
   const policy9 = {
     registerWritableRoot(_s, dir) {
@@ -302,7 +306,7 @@ check(log[log.length - 1] === `dispose ${root2}`, "plugin unload disposes live g
 // 10. standard preset（且未配 agentMemoryName）永远不会注入 persistent memory：
 //     不得为它创建 .zcode/agent-memory/standard，也不得扩权。
 {
-  const stdCwd = mkdtempSync(join(tmpdir(), "zcm-stdcwd-"));
+  const stdCwd = tmpd("zcm-stdcwd-");
   const log10 = [];
   const policy10 = {
     registerWritableRoot(_s, dir) {
@@ -347,7 +351,7 @@ check(log[log.length - 1] === `dispose ${root2}`, "plugin unload disposes live g
 
 // 11. G7（v0.12）：默认收窄授权——只授实际 memory 目录，不授整个 memoriesRoot。
 {
-  const cwd11 = mkdtempSync(join(tmpdir(), "zcm-narrowcwd-"));
+  const cwd11 = tmpd("zcm-narrowcwd-");
   const log11 = [];
   const policy11 = {
     registerWritableRoot(_s, dir) {
@@ -394,7 +398,7 @@ check(log[log.length - 1] === `dispose ${root2}`, "plugin unload disposes live g
   const gdir = join(root1, "global", "memory");
   mkdirSync(gdir, { recursive: true });
   writeFileSync(join(gdir, "MEMORY.md"), "- [G](g.md) — g\n");
-  const cwd12 = mkdtempSync(join(tmpdir(), "zcm-narrowcwd2-"));
+  const cwd12 = tmpd("zcm-narrowcwd2-");
   const log12 = [];
   const policy12 = {
     registerWritableRoot(_s, dir) {
@@ -431,7 +435,7 @@ check(log[log.length - 1] === `dispose ${root2}`, "plugin unload disposes live g
 // 12. P2-3（v0.12）：新项目目录还不存在 → 先不授；memory_save 建出目录后必须立即补授，
 //     不能等到下一个 agent/status（规则段提示「save 后即可直写」必须是真的）。
 {
-  const cwd13 = mkdtempSync(join(tmpdir(), "zcm-fresh-"));
+  const cwd13 = tmpd("zcm-fresh-");
   const log13 = [];
   const policy13 = {
     registerWritableRoot(_s, dir) {
