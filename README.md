@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/dsh-zcode-memory)](https://www.npmjs.com/package/dsh-zcode-memory)
 [![tests](https://github.com/sssdex/dsh-zcode-memory/actions/workflows/ci.yml/badge.svg)](https://github.com/sssdex/dsh-zcode-memory/actions/workflows/ci.yml)
-[![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
+[![license](https://img.shields.io/badge/license-MIT-blue)](https://github.com/sssdex/dsh-zcode-memory/blob/main/LICENSE)
 [![dsh](https://img.shields.io/badge/dsh-%3E%3D0.2.2--rc.3-4B32C3)](https://github.com/deepseek-ai)
 
 **给 AI harness 用的本机 Markdown 长期记忆。**
