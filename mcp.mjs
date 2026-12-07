@@ -14,6 +14,7 @@
 //   --extra-root <dir> 额外只读根，可重复；或 ZCODE_MEMORY_EXTRA_ROOTS（JSON 数组）
 //   --global           注入/允许 global scope
 //   --read-only        禁止写入（memory_save/update/delete/reindex 拒绝）
+//   --pretty           工具结果用 2 空格缩进（默认关闭：minify 省 18% 左右字符）
 //   --version / --help
 //
 // stdout 只写协议消息；日志一律走 stderr。
@@ -21,11 +22,11 @@
 import { createInterface } from "node:readline";
 import { randomUUID, createHash } from "node:crypto";
 import { homedir } from "node:os";
-import { join, resolve, dirname } from "node:path";
+import { join, resolve, dirname, basename, relative, isAbsolute, sep } from "node:path";
 import { readFileSync, lstatSync, mkdirSync, writeFileSync } from "node:fs";
 
 import * as plugin from "./index.js";
-import { expandHome, normCfg, readScopes, readText } from "./lib/base.mjs";
+import { expandHome, normCfg, readScopes, readText, safeSliceChars } from "./lib/base.mjs";
 import { readSettingsState, settingsStatePath } from "./lib/settings-state.mjs";
 import { normalizeTotpSecret, remainingSeconds, totp } from "./lib/totp.mjs";
 
@@ -40,7 +41,7 @@ function die(message) {
 // 严格解析：支持 `--flag value` 与 `--flag=value`；--extra-root 可重复；
 // 未知参数/缺值直接退出（拼错 `--readonly` 不能静默退化成可写模式）。
 function parseArgs(list) {
-  const opts = { extraRoots: [], global: false, readOnly: false, help: false, version: false, setNpmTotp: false };
+  const opts = { extraRoots: [], global: false, readOnly: false, pretty: false, help: false, version: false, setNpmTotp: false };
   for (let i = 0; i < list.length; i += 1) {
     const raw = list[i];
     if (raw === "-h" || raw === "--help") {
@@ -91,6 +92,9 @@ function parseArgs(list) {
       case "--read-only":
         opts.readOnly = boolFlag();
         break;
+      case "--pretty":
+        opts.pretty = boolFlag();
+        break;
       case "--set-npm-totp":
         opts.setNpmTotp = boolFlag();
         break;
@@ -108,7 +112,7 @@ if (OPTS.help) {
     [
       "dsh-zcode-memory MCP server",
       "",
-      "用法: node mcp.mjs [--root DIR] [--cwd DIR] [--fallback-cwd DIR] [--extra-root DIR]... [--global] [--read-only]",
+      "用法: node mcp.mjs [--root DIR] [--cwd DIR] [--fallback-cwd DIR] [--extra-root DIR]... [--global] [--read-only] [--pretty]",
       "      node mcp.mjs --set-npm-totp    # 从 stdin 读 otpauth:// 或 base32，写入本机 npm-totp.json",
       "",
       "环境变量: ZCODE_MEMORY_ROOT / ZCODE_MEMORY_CWD / ZCODE_MEMORY_FALLBACK_CWD / ZCODE_MEMORY_EXTRA_ROOTS(JSON) / ZCODE_MEMORY_READ_ONLY=1",
@@ -259,12 +263,135 @@ function makeSession() {
   };
 }
 
+// ---------- MCP 层的输出整形（省 token） ----------
+// 工具实现（lib/tools.mjs）与插件本体、自动抽取子代理共用同一份定义和返回值，
+// 改那边的默认值会同时改变插件行为并打红既有断言。所以裁剪只放在这里：
+// 工具照旧执行，MCP 在回包前按 name 投影。
+const MCP_LIST_DEFAULT_LIMIT = 50;
+const MCP_LIST_MAX_LIMIT = 200;
+const MCP_STATUS_LINK_PREVIEW = 5;
+const MCP_STATUS_EXTRACT_FIELDS = ["lastOutcome", "lastError", "backlogCount", "consecutiveFailures"];
+// MEMORY.md 是索引不是正文：与 NATIVE_INDEX_MAX_CHARS 同口径封顶，避免手写大文件整段回灌。
+const MCP_RESOURCE_MAX_CHARS = 25000;
+
+// 记忆条目的绝对路径换成相对所属记忆目录的 path：省掉每条 ~90 字符的公共前缀，
+// 又保留「同名消歧 / 传给 memory_update|delete 的 rel」的用途。
+function relFromScopes(file, dirs) {
+  if (typeof file !== "string" || !file) return "";
+  const abs = resolve(file);
+  for (const entry of dirs) {
+    const rel = relative(resolve(entry.dir), abs);
+    if (rel && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) return rel.split(sep).join("/");
+  }
+  return basename(abs);
+}
+
+function mcpListLimit(raw) {
+  if (raw === undefined || raw === null || raw === "") return MCP_LIST_DEFAULT_LIMIT;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return MCP_LIST_DEFAULT_LIMIT;
+  return Math.min(Math.floor(n), MCP_LIST_MAX_LIMIT);
+}
+
+function projectList(value, args) {
+  if (!value || typeof value !== "object" || value.ok === false) return value;
+  const all = Array.isArray(value.items) ? value.items : [];
+  const brief = args?.brief !== false; // 默认 brief；brief:false 回完整字段（含 file）
+  let items = all;
+  if (brief) {
+    const dirs = readScopes(scopedCfg, cwd);
+    items = all.map((x) => {
+      // updated 只到天（localDate 返回 YYYY-MM-DD）：排序用精确 mtime，输出仍只给日期。
+      let mtimeMs = 0;
+      try {
+        mtimeMs = lstatSync(x.file).mtimeMs;
+      } catch {
+        /* 文件刚被删：按 0 排到最后 */
+      }
+      return {
+        name: x.name,
+        title: x.title,
+        type: x.type,
+        scope: x.scope,
+        updated: x.updated,
+        readOnly: x.readOnly === true,
+        rel: relFromScopes(x.file, dirs),
+        _mtimeMs: mtimeMs,
+      };
+    });
+    // 按 mtime 降序、同日按 name：否则 limit 截出来的「前 N 条」只是任意子集。
+    items = items
+      .slice()
+      .sort((a, b) => b._mtimeMs - a._mtimeMs || String(a.name).localeCompare(String(b.name)))
+      .map(({ _mtimeMs, ...rest }) => rest);
+  }
+  const limit = mcpListLimit(args?.limit);
+  const page = items.slice(0, limit);
+  return {
+    ok: true,
+    message: `${all.length} 条${page.length < all.length ? `（显示前 ${page.length} 条）` : ""}`,
+    total: all.length,
+    hasMore: page.length < all.length,
+    items: page,
+  };
+}
+
+function projectStatus(value, args) {
+  if (!value || typeof value !== "object" || value.ok === false) return value;
+  if (args?.detail === true) return value; // 排障要全量：19 条断链全名 + extract 16 字段
+  const links = Array.isArray(value.brokenLinks) ? value.brokenLinks : [];
+  const extract = value.extract && typeof value.extract === "object" ? value.extract : {};
+  const preview = {};
+  for (const key of MCP_STATUS_EXTRACT_FIELDS) if (extract[key] !== undefined) preview[key] = extract[key];
+  return {
+    ok: true,
+    message: value.message,
+    dirs: value.dirs,
+    files: value.files,
+    indexLines: value.indexLines,
+    brokenLinkCount: links.length,
+    brokenLinks: links.slice(0, MCP_STATUS_LINK_PREVIEW),
+    ...(links.length > MCP_STATUS_LINK_PREVIEW ? { brokenLinksMore: links.length - MCP_STATUS_LINK_PREVIEW } : {}),
+    extract: preview,
+  };
+}
+
+// 仅供 MCP 暴露的参数：不在共享工具定义里，避免影响插件/抽取代理的 schema 与选择行为。
+const MCP_PARAM_PATCH = {
+  memory_list: {
+    limit: { type: "number", description: "最多返回条数（默认 50，最大 200）。" },
+    brief: {
+      type: "boolean",
+      description: "默认 true：只回 name/title/type/scope/updated/readOnly/rel；false 回完整字段（含 file 绝对路径）。",
+    },
+  },
+  memory_status: {
+    detail: { type: "boolean", description: "true 时返回完整诊断（全部断链与 extract 全字段）。默认 false。" },
+  },
+};
+
+function mcpInputSchema(tool) {
+  const base = tool.parameters || { type: "object", properties: {}, additionalProperties: false };
+  const patch = MCP_PARAM_PATCH[tool.name];
+  // 必须新建对象：t.parameters 与插件注册面共享，原地改会污染其它调用路径。
+  return patch
+    ? { ...base, properties: { ...(base.properties || {}), ...patch } }
+    : { ...base, properties: { ...(base.properties || {}) } };
+}
+
+function projectToolValue(name, value, args) {
+  if (name === "memory_list") return projectList(value, args);
+  if (name === "memory_status") return projectStatus(value, args);
+  return value;
+}
+
 function toolResult(value) {
   let text;
   if (typeof value === "string") text = value;
   else {
     try {
-      text = JSON.stringify(value, null, 2);
+      // 默认 minify：缩进对模型无信息增益，占 10–19% 字符（memory_list/status 尤其明显）。
+      text = JSON.stringify(value, null, OPTS.pretty ? 2 : undefined);
     } catch {
       text = String(value);
     }
@@ -281,7 +408,7 @@ async function callTool(name, args) {
       toolName: name,
       toolCallId: randomUUID(),
     });
-    return toolResult(value);
+    return toolResult(projectToolValue(name, value, args));
   } catch (error) {
     return { content: [{ type: "text", text: `工具执行失败：${error?.message || String(error)}` }], isError: true };
   }
@@ -346,15 +473,27 @@ function listResources() {
 
 function readResource(uri) {
   const hit = buildResources().get(uri);
-  if (!hit) return null;
+  if (!hit) return { error: `资源不存在或记忆功能已关闭：${uri}` };
+  let st;
   try {
-    const st = lstatSync(hit.file);
-    if (st.isSymbolicLink() || !st.isFile()) return null;
+    st = lstatSync(hit.file);
   } catch {
-    return null;
+    return { error: `资源已不存在：${uri}` };
   }
+  if (st.isSymbolicLink() || !st.isFile()) return { error: `资源不是普通文件：${uri}` };
   // 与 memory_read 共用 readText：GBK 回退、剥 BOM、UTF-16/NUL 拒绝、8MB 上限。
-  return { uri, mimeType: "text/markdown", text: readText(hit.file) };
+  const text = readText(hit.file);
+  // readText 对 UTF-16 / 首字节 NUL / 读取失败统一返回空串；非空文件读出空串必须报错，不能假装成功。
+  if (text === "" && st.size > 0) return { error: `资源无法按文本读取（可能不是 UTF-8/GBK）：${uri}` };
+  // 8MB 字节上限对 token 不够（2MB 的 MEMORY.md 仍有上百万字符）：按索引口径再封字符数。
+  if (text.length > MCP_RESOURCE_MAX_CHARS) {
+    const original = text.length;
+    const capped =
+      safeSliceChars(text, MCP_RESOURCE_MAX_CHARS) +
+      `\n\n…（已截断：原 ${original} 字符，仅返回前 ${MCP_RESOURCE_MAX_CHARS} 字符）`;
+    return { uri, mimeType: "text/markdown", text: capped };
+  }
+  return { uri, mimeType: "text/markdown", text };
 }
 
 function send(message) {
@@ -420,7 +559,7 @@ async function handle(message) {
             tools: [...tools.values()].map((t) => ({
               name: t.name,
               description: t.description || "",
-              inputSchema: t.parameters || { type: "object", properties: {}, additionalProperties: false },
+              inputSchema: mcpInputSchema(t),
             })),
           });
           break;
@@ -447,10 +586,11 @@ async function handle(message) {
           break;
         case "resources/read": {
           const uri = message.params?.uri;
-          const resource = typeof uri === "string" ? readResource(uri) : null;
-          response = resource
-            ? rpcOk(id, { contents: [resource] })
-            : rpcError(id, -32002, `资源不存在或记忆功能已关闭：${uri ?? ""}`);
+          const resource = typeof uri === "string" && uri ? readResource(uri) : null;
+          response =
+            resource && !resource.error
+              ? rpcOk(id, { contents: [resource] })
+              : rpcError(id, -32002, resource?.error || `资源不存在或记忆功能已关闭：${uri ?? ""}`);
           break;
         }
         case "resources/templates/list":
