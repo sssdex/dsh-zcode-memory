@@ -5161,7 +5161,12 @@ async function streamLlmTurn(ctx, options, timeoutMs, signal) {
     // 否则会静默丢掉这一轮。
     const kind = finish?.kind;
     if (finish && kind !== "stop" && kind !== "tool-calls") {
-      throw new Error(`llm finish=${kind}${finish.failure?.code ? `:${finish.failure.code}` : ""}`);
+      const error = new Error(`llm finish=${kind}${finish.failure?.code ? `:${finish.failure.code}` : ""}`);
+      // 带上已收到的正文：调用方可以从中抢救半截 JSON（max-tokens 截断时尤其有用），
+      // 而不是只能整段丢弃。property 只增不改，其它调用方照旧只看 message。
+      error.partial = text;
+      error.finish = kind;
+      throw error;
     }
     // finish=tool-calls 却没有组装出 block：协议故障，不能当成「无需保存」。
     if (kind === "tool-calls" && !calls.length) throw new Error("llm finish=tool-calls but no tool-call block");
@@ -6710,9 +6715,9 @@ function registerAutoExtract(ctx, readCfg) {
 // inbox；选择失败时退回插件本地的关键词打分，保证没有模型路由也能工作。
 const RECALL_SELECTOR_SYSTEM = [
   "You are selecting memories that will be useful to the coding agent as it processes a user's query.",
-  "The first message lists the available memory files with a unique identifier (scope + filename), type, age and description.",
-  'Return a JSON object {"selected_memories":["<identifier>", ...]} naming only memories that are clearly useful for the query (up to 5).',
-  "Copy the identifier exactly as shown after the [type] tag, e.g. main:project:net-tools.md or ext-1a2b3c4d:project:foo.md.",
+  "The first message lists the available memory files. Each line starts with a number (#12), followed by type, scope-qualified path, age and description.",
+  'Return a JSON object {"selected":[<number>, ...]} with the numbers of memories that are clearly useful for the query (up to 5).',
+  "Use the leading #number of the line, not the path: if line #7 matches, return 7.",
   "Only include memories you are certain will be helpful based on the name and description. If unsure, leave it out.",
   "Be especially conservative with [user] and [project] overview memories: match on what the query IS ABOUT, not on surface keyword overlap.",
   "Do not select memories that were already recalled earlier in this conversation.",
@@ -6731,7 +6736,10 @@ function recallKeyOf(it) {
   return `main:${scope}:${it.rel}`;
 }
 
-function recallManifestLine(it) {
+function recallManifestLine(it, index) {
+  // 行号放最前面：选择器只需回收 `#n` 里的数字，输出与路径深度、条目数无关
+  //（v1.4.2 起主格式；旧版让模型抄 identifier，长路径/多条目下容易超预算或被截断）。
+  const tag = Number(index) > 0 ? `#${Number(index)} ` : "";
   const type = it.type ? `[${it.type}] ` : "";
   let when = "";
   try {
@@ -6741,7 +6749,7 @@ function recallManifestLine(it) {
   }
   // description 截 160：对齐「索引行约 200 字符」的口径，也把清单体积压下来。
   const desc = it.description ? `: ${String(it.description).replace(/\s+/g, " ").slice(0, 160)}` : "";
-  return `- ${type}${recallKeyOf(it)} (${when})${desc}`;
+  return `- ${tag}${type}${recallKeyOf(it)} (${when})${desc}`;
 }
 
 // 按整行裁到 cap 字符；首行本身超限时按字符硬切（不切半个代理对）。
@@ -6803,37 +6811,40 @@ function buildRecallText(picked, nowMs, budget, perFileCap) {
   return { text: entries.join("\n\n"), used };
 }
 
-async function pickRecallWithLlm(ctx, c, selection, items, query, signal) {
-  const manifest = items.map(recallManifestLine).join("\n");
-  const raw = await streamLlmText(
-    ctx,
-    {
-      provider: selection.provider,
-      model: selection.model,
-      system: RECALL_SELECTOR_SYSTEM,
-      messages: [
-        {
-          role: "user",
-          content: [
-            {
-              type: "text",
-              text: `Available memories:\n${manifest}\n\nSelect memories relevant to:\n${query}`,
-            },
-          ],
-        },
-      ],
-      // 选择器只回一两个 identifier：小预算即可；800 给推理模型留出空间，
-      // 避免它把预算吃在 reasoning 上导致 JSON 为空、白白退回关键词。
-      maxTokens: 800,
-      temperature: 0,
-    },
-    c.autoRecallTimeoutMs,
-    signal,
-  );
+// 选择器回答解析：首选 {"selected":[3,17]}（清单行号），兼容旧格式
+// {"selected_memories":["<key>"]}（存量测试/模型自行改回字符串时仍能解析）。
+// 返回 { ok, tokens }：ok=true 表示拿到了完整 JSON（空数组也算明确回答「都不要」）；
+// ok=false 时 tokens 是从**截断**正文里抢救出的完整元素，可能为空。
+function recallSelectionOf(raw) {
   const parsed = jsonObjectOf(raw);
-  const list = Array.isArray(parsed?.selected_memories) ? parsed.selected_memories : [];
-  // 唯一键优先；裸文件名只在**没有同名冲突**时兜底。冲突键直接删掉，
-  // 宁可少注入一条，也不能把 global/ZCode 库里的同名文件当成项目记忆。
+  if (parsed) {
+    const list = Array.isArray(parsed.selected)
+      ? parsed.selected
+      : Array.isArray(parsed.selected_memories)
+        ? parsed.selected_memories
+        : null;
+    return list ? { ok: true, tokens: list } : { ok: false, tokens: [] };
+  }
+  const s = String(raw || "");
+  const at = s.search(/"(?:selected|selected_memories)"\s*:\s*\[/);
+  if (at < 0) return { ok: false, tokens: [] };
+  const body = s.slice(at).replace(/^[^[]*\[/, "");
+  // 只认完整元素：数组已闭合时取括号内，否则只取最后一个逗号之前的部分。
+  // 截断在数字/字符串中间（"1" 原本可能是 17、"net" 原本是 net-tools.md）时宁可丢掉：
+  // 指错记忆比少注入一条更糟。
+  const close = body.indexOf("]");
+  const keepTo = close >= 0 ? close : body.lastIndexOf(",");
+  if (keepTo < 0) return { ok: false, tokens: [] };
+  const tokens = [];
+  const safe = body.slice(0, keepTo);
+  const re = /"((?:[^"\\]|\\.)*)"|(-?\d+)/g;
+  for (let m; (m = re.exec(safe)); ) tokens.push(m[1] !== undefined ? m[1] : Number(m[2]));
+  return { ok: false, tokens };
+}
+
+// token → 条目：整数按清单行号（1-based），字符串按唯一键优先、裸名仅在无冲突时兜底。
+// 裸名冲突的键直接删掉：宁可少注入一条，也不能把 global/ZCode 库里的同名文件当成项目记忆。
+function recallPicker(items, c) {
   const byKey = new Map();
   const ambiguous = new Set();
   const add = (rawKey, it) => {
@@ -6855,17 +6866,81 @@ async function pickRecallWithLlm(ctx, c, selection, items, query, signal) {
     add(`${it.name}.md`, it);
     add(basename(String(it.rel || "")), it);
   }
-  const out = [];
-  const seen = new Set();
-  for (const name of list) {
-    const key = String(name || "").trim().replace(/^\.\//, "").toLowerCase();
-    const it = byKey.get(key);
-    if (!it || seen.has(it.file)) continue;
-    seen.add(it.file);
-    out.push(it);
-    if (out.length >= c.autoRecallMaxFiles) break;
+  return (tokens) => {
+    const out = [];
+    const seen = new Set();
+    for (const token of tokens) {
+      let it;
+      const raw = String(token ?? "").trim();
+      const n = typeof token === "number" ? token : /^#?\d+$/.test(raw) ? Number(raw.replace("#", "")) : NaN;
+      if (Number.isFinite(n)) it = n >= 1 && n <= items.length ? items[n - 1] : undefined;
+      else it = byKey.get(raw.replace(/^\.\//, "").toLowerCase());
+      if (!it || seen.has(it.file)) continue;
+      seen.add(it.file);
+      out.push(it);
+      if (out.length >= c.autoRecallMaxFiles) break;
+    }
+    return out;
+  };
+}
+
+// 序号回答约 10–30 token；800 是给思考型模型留的余量（预算与 reasoning 共用）。
+const RECALL_SELECTOR_MAX_TOKENS = 800;
+
+async function pickRecallWithLlm(ctx, c, selection, items, query, signal) {
+  const manifest = items.map((it, i) => recallManifestLine(it, i + 1)).join("\n");
+  const pick = recallPicker(items, c);
+  const ask = (maxTokens) =>
+    streamLlmText(
+      ctx,
+      {
+        provider: selection.provider,
+        model: selection.model,
+        system: RECALL_SELECTOR_SYSTEM,
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: `Available memories:\n${manifest}\n\nSelect memories relevant to:\n${query}`,
+              },
+            ],
+          },
+        ],
+        maxTokens,
+        temperature: 0,
+      },
+      c.autoRecallTimeoutMs,
+      signal,
+    );
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let raw = "";
+    try {
+      raw = await ask(RECALL_SELECTOR_MAX_TOKENS * (attempt + 1));
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      // finish=max-tokens：预算被 reasoning/啰嗦吃光。先看截断正文里有没有抢救出完整选择，
+      // 有就直接用（省一次调用），没有才用双倍预算重试一次；其它错误直接抛给关键词兜底。
+      const partial = recallSelectionOf(error?.partial || "");
+      if (partial.ok || partial.tokens.length) {
+        debugLog("auto recall selector salvaged on error", { tokens: partial.tokens.length });
+        return pick(partial.tokens);
+      }
+      if (!/max-tokens/.test(String(error?.message || "")) || attempt === 1) throw error;
+      debugLog("auto recall selector retry", { maxTokens: RECALL_SELECTOR_MAX_TOKENS * 2 });
+      continue;
+    }
+    const parsed = recallSelectionOf(raw);
+    if (parsed.ok) return pick(parsed.tokens); // 空数组 = 模型明确说「都不相关」
+    if (parsed.tokens.length) {
+      debugLog("auto recall selector salvaged", { tokens: parsed.tokens.length });
+      return pick(parsed.tokens);
+    }
+    // 输出不是 JSON：换更大预算也不会变，抛出去让调用方走关键词兜底。
+    throw new Error("recall selector returned no JSON");
   }
-  return out;
+  return [];
 }
 
 function pickRecallByKeywords(c, items, query) {
@@ -6964,7 +7039,7 @@ function registerAutoRecall(ctx, readCfg) {
     let manifestUsed = 0;
     for (const it of sorted) {
       if (manifestItems.length >= 200) break;
-      const line = recallManifestLine(it);
+      const line = recallManifestLine(it, manifestItems.length + 1);
       if (manifestCap && manifestUsed + line.length + 1 > manifestCap) break;
       manifestItems.push(it);
       manifestUsed += line.length + 1;

@@ -1311,3 +1311,15 @@ v1.4.0 发布后复查指出 D 项的落地版本仍**顺序相关**：自动召
 - 发布：commit → push main（2080 代理）→ tag `v1.4.1` → `gh release create`；桌面重启加载。
 
 
+
+## 36. v1.4.2：选择器改行号回答 + 截断抢救/重试（2026-12-07）
+
+v1.4.0 的选择器让模型**抄唯一键**（`main:project:net-tools.md`），复查指出两条脆弱点：输出长度随路径深度/条目数增长；预算被思考模型（reasoning 与正文共用 `max_tokens`）吃光时 `finish=max-tokens` 会抛错、整段丢弃，静默退回关键词。
+
+- **清单带行号**：`recallManifestLine(it, index)` 输出 `- #7 [project] main:project:net-tools.md (…)`；system 要求只回 `{"selected":[3,17]}`。输出从 60–100 token 降到 10–30，且与路径长度无关。
+- **解析兼容两种**：`{"selected":[n]}`（行号，1-based）优先，`{"selected_memories":["<key>"]}` 仍可解析（旧格式/模型自行改回字符串时）；整数越界直接丢弃（不猜），字符串走原「唯一键优先、裸名仅无冲突兜底」。
+- **截断抢救**：`streamLlmTurn` 在 `finish` 非 stop/tool-calls 抛错时给 error 附 `partial`（已收到的正文，property 只增不改）。`recallSelectionOf` 从半截 JSON 里只取**完整**元素——数组已闭合取括号内，否则取最后一个逗号之前；截断在数字中间（`{"selected":[1` 可能是 1 或 17）不采信，宁可少注入。
+- **重试**：抢救出 ≥1 条直接用，不再花第二次调用；`finish=max-tokens` 且抢救为空时用双倍预算（800 → 1600）重试一次；其它错误直接抛给关键词兜底。输出不是 JSON 也抛错走兜底（原来会静默不注入）。
+- 测试：`tests/auto-recall.mjs` 新增 L（行号命中 + 越界不猜）、M（partial 抢救不重试）、N（无 partial 双倍重试）、O（数字中间截断不猜）4 组，共 16 组；`npm test` 29 套全绿。
+- 版本 1.4.2，`RELEASE-NOTES-v1.4.2.md`；README 机制/成本段补行号口径与「极端情况每轮最多两次调用」。
+- 已知未做（本轮刻意）：清单输入侧的 provider 前缀缓存优化（按 key 稳定排序 + 已召回条目不删行），前提是确认网关透传 cache 指标。

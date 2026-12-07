@@ -1,7 +1,8 @@
 // 自动召回（ZCode semantic recall）：每轮真人输入后用一次选择器挑最多 5 条记忆，
 // 把正文作为 runtime-context/form=recall 消息推进 next-step inbox。
 // 覆盖：注入形状、已召回去重、字符预算、短输入/斜杠命令跳过、换轮丢弃、
-// 回合结束撤回、选择器失败退回关键词、设置页 autoRecall 开关。
+// 回合结束撤回、选择器失败退回关键词、设置页 autoRecall 开关、
+// 行号回答（v1.4.2）、max-tokens 截断抢救与双倍重试。
 // 用法: node tests/auto-recall.mjs [index.js 路径]
 import { pathToFileURL } from "node:url";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
@@ -413,6 +414,130 @@ function selectorLlm(names, calls) {
   const hits = (manifest.match(/net-tools\.md/g) || []).length;
   eq(hits, 1, "mirror copy must be folded to one manifest line", hits);
   ok(manifest.includes("main:project:net-tools.md"), "fold keeps the writable main copy", manifest.slice(0, 300));
+}
+
+// ---- L. 行号回答：清单带 #n，模型只回数字也能精确命中 ----
+{
+  const calls = [];
+  const session = sessionOf("sess-index");
+  const agent = agentOf(session);
+  const agents = { get: () => agent, list: () => [agent] };
+  const llm = async function* (options) {
+    calls.push(options);
+    const text = options.messages[0].content[0].text;
+    const line = text.split("\n").find((l) => l.includes("android-build.md"));
+    const n = Number((line.match(/^-\s+#(\d+)/) || [])[1]);
+    yield { type: "text-delta", text: JSON.stringify({ selected: [n] }) };
+    yield { type: "finish", reason: { kind: "stop" } };
+  };
+  const { ctx, emit } = makeCtx({ llm, agents });
+  mod.apply(ctx, { memoriesRoot: root, enabled: true, autoRecall: true });
+  emit("session/event", session, { type: "turn/start", seq: 1, data: { turn: 1 } });
+  // 查询与任何条目都没有关键词重叠：命中只能来自行号解析，不可能是关键词兜底。
+  emit("session/event", session, { type: "user/message", seq: 2, data: { source: { kind: "user" }, content: [{ type: "text", text: "zzzqqq" }] } });
+  await tick();
+  eq(calls.length, 1, "numbered selector should be called once");
+  const manifest = calls[0]?.messages?.[0]?.content?.[0]?.text || "";
+  ok(/- #1 /.test(manifest), "manifest lines must carry 1-based numbers", manifest.split("\n")[1]);
+  ok(String(calls[0]?.system || "").includes('"selected"'), "system prompt must ask for the selected array");
+  eq(agent._state.inserted.length, 1, "numbered answer must resolve to a memory");
+  const text = agent._state.inserted[0]?.message?.content?.[0]?.text || "";
+  ok(text.includes("Memory: android-build.md:"), "number must map to the matching line", text.slice(0, 200));
+  ok(!text.includes("net-tools.md"), "must not inject an unrelated numbered line");
+
+  // 越界行号：明确回答但解析不到条目 → 不注入，也不再走关键词兜底。
+  const session2 = sessionOf("sess-index-oob");
+  const agent2 = agentOf(session2);
+  const agents2 = { get: () => agent2, list: () => [agent2] };
+  const calls2 = [];
+  const llm2 = async function* (options) {
+    calls2.push(options);
+    yield { type: "text-delta", text: JSON.stringify({ selected: [99] }) };
+    yield { type: "finish", reason: { kind: "stop" } };
+  };
+  const { ctx: ctx2, emit: emit2 } = makeCtx({ llm: llm2, agents: agents2 });
+  mod.apply(ctx2, { memoriesRoot: root, enabled: true, autoRecall: true });
+  emit2("session/event", session2, { type: "turn/start", seq: 1, data: { turn: 1 } });
+  emit2("session/event", session2, { type: "user/message", seq: 2, data: { source: { kind: "user" }, content: [{ type: "text", text: "zzzqqq" }] } });
+  await tick();
+  eq(calls2.length, 1, "out-of-range answer must not be retried");
+  eq(agent2._state.inserted.length, 0, "out-of-range line number must not guess a memory");
+}
+
+// ---- M. 截断但可抢救：max-tokens 的 partial 里完整元素直接用，不重试 ----
+{
+  const calls = [];
+  const session = sessionOf("sess-salvage");
+  const agent = agentOf(session);
+  const agents = { get: () => agent, list: () => [agent] };
+  const llm = async function* (options) {
+    calls.push(options);
+    const text = options.messages[0].content[0].text;
+    const line = text.split("\n").find((l) => l.includes("net-tools.md"));
+    const n = Number((line.match(/^-\s+#(\d+)/) || [])[1]);
+    const error = new Error("llm finish=max-tokens");
+    error.partial = `{"selected":[${n},`; // 逗号在，但数组没闭合
+    throw error;
+  };
+  const { ctx, emit } = makeCtx({ llm, agents });
+  mod.apply(ctx, { memoriesRoot: root, enabled: true, autoRecall: true });
+  emit("session/event", session, { type: "turn/start", seq: 1, data: { turn: 1 } });
+  emit("session/event", session, { type: "user/message", seq: 2, data: { source: { kind: "user" }, content: [{ type: "text", text: "zzzqqq" }] } });
+  await tick();
+  eq(calls.length, 1, "salvaged selection must not trigger a retry");
+  eq(agent._state.inserted.length, 1, "salvaged partial answer must still inject");
+  const text = agent._state.inserted[0]?.message?.content?.[0]?.text || "";
+  ok(text.includes("Memory: net-tools.md:"), "salvage must resolve the complete element");
+}
+
+// ---- N. 预算被思考吃光：无 partial 时双倍预算重试一次 ----
+{
+  const calls = [];
+  const session = sessionOf("sess-retry");
+  const agent = agentOf(session);
+  const agents = { get: () => agent, list: () => [agent] };
+  let n = 0;
+  const llm = async function* (options) {
+    calls.push(options);
+    const text = options.messages[0].content[0].text;
+    const line = text.split("\n").find((l) => l.includes("android-build.md"));
+    n = Number((line.match(/^-\s+#(\d+)/) || [])[1]);
+    if (calls.length === 1) throw new Error("llm finish=max-tokens");
+    yield { type: "text-delta", text: JSON.stringify({ selected: [n] }) };
+    yield { type: "finish", reason: { kind: "stop" } };
+  };
+  const { ctx, emit } = makeCtx({ llm, agents });
+  mod.apply(ctx, { memoriesRoot: root, enabled: true, autoRecall: true });
+  emit("session/event", session, { type: "turn/start", seq: 1, data: { turn: 1 } });
+  emit("session/event", session, { type: "user/message", seq: 2, data: { source: { kind: "user" }, content: [{ type: "text", text: "zzzqqq" }] } });
+  await tick(160);
+  eq(calls.length, 2, "max-tokens without salvage must retry exactly once");
+  eq(calls[0]?.maxTokens, 800, "first attempt budget");
+  eq(calls[1]?.maxTokens, 1600, "retry must double the budget");
+  eq(agent._state.inserted.length, 1, "retry success must inject");
+  const text = agent._state.inserted[0]?.message?.content?.[0]?.text || "";
+  ok(text.includes("Memory: android-build.md:"), "retried answer must resolve", text.slice(0, 200));
+}
+
+// ---- O. 截断在数字中间：不猜行号，交给关键词兜底（此处关键词也命中不到） ----
+{
+  const calls = [];
+  const session = sessionOf("sess-truncated-num");
+  const agent = agentOf(session);
+  const agents = { get: () => agent, list: () => [agent] };
+  const llm = async function* (options) {
+    calls.push(options);
+    const error = new Error("llm finish=max-tokens");
+    error.partial = '{"selected":[1'; // 数字只有一半：可能是 1，也可能是 17
+    throw error;
+  };
+  const { ctx, emit } = makeCtx({ llm, agents });
+  mod.apply(ctx, { memoriesRoot: root, enabled: true, autoRecall: true });
+  emit("session/event", session, { type: "turn/start", seq: 1, data: { turn: 1 } });
+  emit("session/event", session, { type: "user/message", seq: 2, data: { source: { kind: "user" }, content: [{ type: "text", text: "zzzqqq" }] } });
+  await tick(160);
+  eq(calls.length, 2, "unparseable truncation must use the retry budget");
+  eq(agent._state.inserted.length, 0, "half-written index must never be guessed into a memory");
 }
 
 console.log(fails.length ? `FAIL ${fails.length}:\n - ` + fails.join("\n - ") : "ALL PASS");
