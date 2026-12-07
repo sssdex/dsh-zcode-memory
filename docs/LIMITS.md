@@ -53,8 +53,8 @@
 - **设置页 offset 翻页在库实时变化时仍可能重复/漏条**：客户端按 `workspaceId+rel` 去重能压住重复，但页间新增/删除可能让某条暂时看不到；刷新即可看到最新快照（GET 有 3 秒指纹缓存）。
 
 - **MCP 的 token 口径**：`mcp.mjs` 与插件共用工具实现，但结果在 MCP 层单独整形，插件本体与自动抽取子代理的输出不变。
-  - 工具结果默认 **minify**（无缩进）：`memory_list` 省约 19%、`memory_status` 约 18%、`memory_read` 约 9%（正文占大头）；调试用 `--pretty` 恢复 2 空格缩进。
-  - `memory_list` 默认 `brief:true` + `limit:50`（最大 200）：每条只回 `name/title/type/scope/updated/readOnly/rel`，不再回 `file` 绝对路径（本机 42 条实测 14,918 → 8,629 字符；`limit:20` 为 4,241）。结果带 `total`/`hasMore`，`brief` 模式下按文件 mtime 降序（mtime 相同按 name）再截断。要 `file`（交给宿主原生 Read 打开）用 `brief:false`（仍受同一 `limit` 约束）。
-  - `memory_status` 默认只回摘要：`message`/`dirs`/`files`/`indexLines`/断链总数 + 前 5 条 + `extract` 的 4 个关键字段（本机实测 1,738 → 739 字符）。排障要全量（19 条断链全名、`lastWrites`/`lastPoison`）用 `detail:true`。
-  - `resources/read` 按 25,000 字符封顶（与索引预算同口径）并带截断标记；UTF-16/二进制等非文本索引返回 `-32002`，不再回空串假装成功；0 字节与只有 BOM/空白的空索引仍返回空文本。
-  - `tools/list` 的常驻成本取决于客户端，不是每轮都发：ZCode 的 `toolSearchMode:"local"`（默认）会把 MCP 工具延迟加载，每个模型请求只带工具名（8 个约 260 字符），完整 schema 只在 `LocalToolSearch` 加载某个工具时进入上下文；只有 `toolSearchMode:"off"` 或给该 server 设 `alwaysLoad:true` 时完整 schema 才每请求常驻（当前约 5.8k 字符）。
+  - 工具结果默认 **minify**（无缩进）：`memory_list` 省约 18%、`memory_status` 约 18%、`memory_read` 约 5–9%（样本相关，正文占大头）；启动参数 `--pretty` 恢复 2 空格缩进（不是工具参数）。
+  - `memory_list` 默认 `brief:true` + `limit:50`（最大 200，且整页不超过 45,000 字节——ZCode 对 MCP 工具结果的模型预算是 50,000 字节，超了会截断成非法 JSON）。brief 每条只回 `name/title/type/scope/updated/readOnly/rel`，不再回 `file` 绝对路径（本机 42 条实测约 14.9k → 8,629 字符；`limit:20` 为 4,241）。结果带 `total`/`hasMore`；两种模式都按文件 mtime 降序（相同按 name）再分页。要 `file`（交给宿主原生 Read 打开）用 `brief:false`（仍受同一 `limit`/字节预算约束）。`readOnly` 条目的 `rel` 相对其来源目录，不能直接用于 `memory_update/delete`（写工具按当前项目目录解析）；超过单次上限的库请用 `memory_recall`/`memory_read`。
+  - `memory_status` 默认只回摘要：`message`/`dirs`/`files`/`indexLines`/断链总数 + 前 5 条 + `brokenLinksMore`（超出时）+ `extract` 的 4 个关键字段（本机实测 1,738 → 739 字符）。排障要全量（19 条断链全名、`lastWrites`/`lastPoison`）用 `detail:true`。`brief`/`detail` 接受 true/false 与 `"true"`/`"false"`/1/0，其余回退默认。
+  - `resources/read` 按 25,000 字符且不超过 45,000 字节封顶（与索引预算同口径）并带截断标记；UTF-16/二进制等非文本索引返回 `-32002`，不再回空串假装成功；0 字节或只有 BOM 的空索引返回空文本，纯空白索引原样返回空白。
+  - `tools/list` 的常驻成本取决于客户端，不是每轮都发：本机 ZCode 设为 `toolSearchMode:"local"`（客户端默认是 `"off"`，本机为显式设置）时 MCP 工具延迟加载，每个模型请求只带工具名（8 个约 260 字符），完整 schema 只在 `LocalToolSearch` 加载某个工具时进入上下文；`toolSearchMode:"off"` 或给该 server 设 `alwaysLoad:true` 时完整 schema 每请求常驻（当前约 6k 字符）。MCP 层给 `memory_list`/`memory_status` 的描述补了默认行为一句，共享工具描述未改。

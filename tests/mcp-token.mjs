@@ -38,7 +38,12 @@ function writeMemory(dir, slug, title, body, extraFront = "") {
 }
 
 function startServer(args) {
-  const child = spawn(process.execPath, [server, ...args], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  // 隔离宿主的 ZCODE_* 环境：开发者 shell 里若有 EXTRA_ROOTS/TOTP 会让严格的条数/工具断言假红。
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("ZCODE_MEMORY_") || key.startsWith("ZCODE_NPM_TOTP")) delete env[key];
+  }
+  const child = spawn(process.execPath, [server, ...args], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env });
   let stderr = "";
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (d) => (stderr += d));
@@ -181,6 +186,18 @@ try {
   const full = (await s1.call("memory_list", { brief: false })).value;
   ok(full?.items?.every((x) => typeof x.file === "string" && x.file.endsWith(".md")), "brief:false 仍带 file", full?.items?.[0]);
   ok(full?.items?.every((x) => typeof x.rel === "undefined"), "brief:false 不额外加 rel", full?.items?.[0]);
+  const fullLimit = (await s1.call("memory_list", { brief: false, limit: 1 })).value;
+  ok(fullLimit?.items?.[0]?.name === "beta", "brief:false 与 brief 用同一排序", fullLimit?.items?.[0]?.name);
+
+  // ---------- 字符串布尔：LLM 常把 "false"/"true" 当字符串发 ----------
+  const strBrief = (await s1.call("memory_list", { brief: "false" })).value;
+  ok(typeof strBrief?.items?.[0]?.file === "string", "brief:'false' 识别为 false", strBrief?.items?.[0]);
+  const strBriefOn = (await s1.call("memory_list", { brief: "true" })).value;
+  ok(typeof strBriefOn?.items?.[0]?.file === "undefined", "brief:'true' 识别为 true", strBriefOn?.items?.[0]);
+  const strDetail = (await s1.call("memory_status", { detail: "true" })).value;
+  ok(strDetail?.brokenLinks?.length === 8, "detail:'true' 识别为 true", strDetail?.brokenLinks);
+  const strDetailOff = (await s1.call("memory_status", { detail: "false" })).value;
+  ok(strDetailOff?.brokenLinks?.length === 5, "detail:'false' 识别为 false", strDetailOff?.brokenLinks);
 
   // ---------- memory_status 默认精简 ----------
   const status = await s1.call("memory_status", {});
@@ -319,7 +336,55 @@ try {
   await s6.close();
 }
 
-for (const dir of [rootA, cwdA, rootB, cwdB, rootF, cwdF, fbCwd, rootE, cwdE, rootG, cwdG]) {
+// ---------- 索引缺失时 brief 的 title 回退到 name ----------
+const rootH = mk("zcm-tok-orphan-root-");
+const cwdH = mk("zcm-tok-orphan-cwd-");
+const dirH = projectDir(rootH, cwdH);
+mkdirSync(dirH, { recursive: true });
+writeMemory(dirH, "orphan-one", "Orphan", "不在 MEMORY.md 索引里的记忆");
+const s7 = startServer(["--root", rootH, "--cwd", cwdH]);
+try {
+  await s7.request("initialize", { protocolVersion: "2024-11-05" });
+  const items = (await s7.call("memory_list", {})).value?.items || [];
+  ok(
+    items.some((x) => x.name === "orphan-one" && x.title === "orphan-one"),
+    "索引缺失时 title 回退为 name",
+    items,
+  );
+} finally {
+  await s7.close();
+}
+
+// ---------- 列表分页的字节预算：200 条中文长标题不能超过 ZCode 的 5 万字节 ----------
+const rootI = mk("zcm-tok-big-root-");
+const cwdI = mk("zcm-tok-big-cwd-");
+const dirI = projectDir(rootI, cwdI);
+mkdirSync(dirI, { recursive: true });
+const indexLines = [];
+for (let i = 0; i < 120; i += 1) {
+  const slug = `item-${String(i).padStart(3, "0")}`;
+  const title = `长标题${String(i).padStart(3, "0")}-${"很".repeat(140)}`;
+  writeMemory(dirI, slug, title, "正文");
+  indexLines.push(`- [${title}](${slug}.md) — hook`);
+}
+writeFileSync(join(dirI, "MEMORY.md"), indexLines.join("\n") + "\n");
+const s8 = startServer(["--root", rootI, "--cwd", cwdI]);
+try {
+  await s8.request("initialize", { protocolVersion: "2024-11-05" });
+  const big = (await s8.call("memory_list", { limit: 200 })).value;
+  ok(big?.total === 120, "大库 total 正确", big?.total);
+  ok(big?.items?.length < 120 && big?.hasMore === true, "字节预算先于 200 条触顶", {
+    shown: big?.items?.length,
+    total: big?.total,
+  });
+  ok(Buffer.byteLength(JSON.stringify(big?.items || [])) <= 45000, "列表页不超过 45,000 字节", {
+    bytes: Buffer.byteLength(JSON.stringify(big?.items || [])),
+  });
+} finally {
+  await s8.close();
+}
+
+for (const dir of [rootA, cwdA, rootB, cwdB, rootF, cwdF, fbCwd, rootE, cwdE, rootG, cwdG, rootH, cwdH, rootI, cwdI]) {
   try {
     rmSync(dir, { recursive: true, force: true });
   } catch {

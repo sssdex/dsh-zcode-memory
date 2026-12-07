@@ -270,10 +270,23 @@ function makeSession() {
 // 工具照旧执行，MCP 在回包前按 name 投影。
 const MCP_LIST_DEFAULT_LIMIT = 50;
 const MCP_LIST_MAX_LIMIT = 200;
+// ZCode 对 MCP 工具结果有 50,000 字节的模型预算（resultBudget.maxModelBytes），超了会截断成
+// 非法 JSON。列表分页同时受条数与序列化字节数约束，留 5k 余量。
+const MCP_LIST_MAX_BYTES = 45000;
 const MCP_STATUS_LINK_PREVIEW = 5;
 const MCP_STATUS_EXTRACT_FIELDS = ["lastOutcome", "lastError", "backlogCount", "consecutiveFailures"];
 // MEMORY.md 是索引不是正文：与注入预算同口径封顶，避免手写大文件整段回灌。
 const MCP_RESOURCE_MAX_CHARS = NATIVE_INDEX_MAX_CHARS;
+const MCP_RESOURCE_MAX_BYTES = 45000;
+
+// 布尔参数显式识别 true/false/1/0（含字符串形式），其余回退默认值——
+// brief 与 detail 必须同口径，否则 "false"/"true" 会静默走到相反分支。
+function asBoolFlag(raw, fallback) {
+  if (raw === undefined || raw === null) return fallback;
+  if (raw === true || raw === 1 || raw === "true" || raw === "1") return true;
+  if (raw === false || raw === 0 || raw === "false" || raw === "0") return false;
+  return fallback;
+}
 
 // 记忆条目的绝对路径换成相对所属记忆目录的 path：省掉每条 ~90 字符的公共前缀，
 // 又保留「同名消歧 / 传给 memory_update|delete 的 rel」的用途。
@@ -298,37 +311,40 @@ function mcpListLimit(raw) {
 function projectList(value, args) {
   if (!value || typeof value !== "object" || value.ok === false) return value;
   const all = Array.isArray(value.items) ? value.items : [];
-  const brief = args?.brief !== false; // 默认 brief；brief:false 回完整字段（含 file）
-  let items = all;
-  if (brief) {
-    const dirs = readScopes(scopedCfg, cwd);
-    items = all.map((x) => {
-      // updated 只到天（localDate 返回 YYYY-MM-DD）：排序用精确 mtime，输出仍只给日期。
-      let mtimeMs = 0;
-      try {
-        mtimeMs = lstatSync(x.file).mtimeMs;
-      } catch {
-        /* 文件刚被删：按 0 排到最后 */
-      }
-      return {
-        name: x.name,
-        title: x.title,
-        type: x.type,
-        scope: x.scope,
-        updated: x.updated,
-        readOnly: x.readOnly === true,
-        rel: relFromScopes(x.file, dirs),
-        _mtimeMs: mtimeMs,
-      };
-    });
-    // 按 mtime 降序、同日按 name：否则 limit 截出来的「前 N 条」只是任意子集。
-    items = items
-      .slice()
-      .sort((a, b) => b._mtimeMs - a._mtimeMs || String(a.name).localeCompare(String(b.name)))
-      .map(({ _mtimeMs, ...rest }) => rest);
-  }
+  const brief = asBoolFlag(args?.brief, true); // 默认 brief；brief:false 回完整字段（含 file）
   const limit = mcpListLimit(args?.limit);
-  const page = items.slice(0, limit);
+  const dirs = readScopes(scopedCfg, cwd);
+  // 两种模式用同一排序（精确 mtime 降序，相同按 name 码点）：分页截出来的才是有意义的前 N 条。
+  const rows = all.map((x) => {
+    // updated 只到天（localDate 返回 YYYY-MM-DD）：排序用精确 mtime，输出仍只给日期。
+    let mtimeMs = 0;
+    try {
+      mtimeMs = lstatSync(x.file).mtimeMs;
+    } catch {
+      /* 文件刚被删：按 0 排到最后 */
+    }
+    return { x, mtimeMs };
+  });
+  rows.sort((a, b) => b.mtimeMs - a.mtimeMs || (a.x.name < b.x.name ? -1 : a.x.name > b.x.name ? 1 : 0));
+  const page = [];
+  for (const { x } of rows) {
+    if (page.length >= limit) break;
+    const item = brief
+      ? {
+          name: x.name,
+          // 索引行缺失时 title 会是空串：回退到 name，避免 brief 条目只剩一个字段可读。
+          title: x.title || x.name,
+          type: x.type,
+          scope: x.scope,
+          updated: x.updated,
+          readOnly: x.readOnly === true,
+          rel: relFromScopes(x.file, dirs),
+        }
+      : x;
+    const next = page.concat([item]);
+    if (page.length > 0 && Buffer.byteLength(JSON.stringify(next)) > MCP_LIST_MAX_BYTES) break;
+    page.push(item);
+  }
   return {
     ok: true,
     message: `${all.length} 条${page.length < all.length ? `（显示前 ${page.length} 条）` : ""}`,
@@ -340,7 +356,7 @@ function projectList(value, args) {
 
 function projectStatus(value, args) {
   if (!value || typeof value !== "object" || value.ok === false) return value;
-  if (args?.detail === true) return value; // 排障要全量：19 条断链全名 + extract 16 字段
+  if (asBoolFlag(args?.detail, false)) return value; // 排障要全量：19 条断链全名 + extract 16 字段
   const links = Array.isArray(value.brokenLinks) ? value.brokenLinks : [];
   const extract = value.extract && typeof value.extract === "object" ? value.extract : {};
   const preview = {};
@@ -485,22 +501,31 @@ function listResources() {
 }
 
 // readText 对 UTF-16/32 BOM、首字节 NUL、二进制统一返回空串；但「只有 BOM/空白」的文件
-// 是合法的空索引（新建项目还没写条目），不能当成不可读。
+// 是合法的空索引（新建项目还没写条目），不能当成不可读。扫描整个文件（>1MB 不可能是空索引），
+// 只看前几个字节会把「前 64 字节空白、后面有 NUL」的二进制误判成空索引。
 function emptyIndexIsLegit(file, size) {
   if (size === 0) return true;
+  const want = Math.min(size, 1 << 20);
   let buf;
   try {
     const fd = openSync(file, "r");
     try {
-      buf = Buffer.alloc(Math.min(size, 64));
-      readSync(fd, buf, 0, buf.length, 0);
+      buf = Buffer.alloc(want);
+      let got = 0;
+      while (got < want) {
+        const n = readSync(fd, buf, got, want - got, got);
+        if (n <= 0) break;
+        got += n;
+      }
+      buf = buf.subarray(0, got);
     } finally {
       closeSync(fd);
     }
   } catch {
     return false;
   }
-  if (buf[0] === 0x00) return false; // 首字节 NUL：UTF-16BE/32 或二进制
+  if (buf.length < size) return false; // 没读全：不能断言是空索引
+  if (buf.includes(0x00)) return false; // 任意位置 NUL：UTF-16/32 或二进制
   if (buf[0] === 0xff && buf[1] === 0xfe) return false; // UTF-16LE BOM
   if (buf[0] === 0xfe && buf[1] === 0xff) return false; // UTF-16BE BOM
   return buf.toString("utf8").replace(/^\uFEFF/, "").trim() === "";
@@ -523,12 +548,16 @@ function readResource(uri) {
   if (text === "" && st.size > 0 && !emptyIndexIsLegit(hit.file, st.size)) {
     return { error: `资源无法按文本读取（可能不是 UTF-8/GBK）：${uri}` };
   }
-  // 8MB 字节上限对 token 不够（2MB 的 MEMORY.md 仍有上百万字符）：按索引口径再封字符数。
-  if (text.length > MCP_RESOURCE_MAX_CHARS) {
-    const original = text.length;
+  // 字符与字节双封顶：客户端的预算按字节算，纯中文 25k 字符可达 75k bytes。
+  const original = text.length;
+  const bytes = Buffer.byteLength(text);
+  if (original > MCP_RESOURCE_MAX_CHARS || bytes > MCP_RESOURCE_MAX_BYTES) {
+    let cap = MCP_RESOURCE_MAX_CHARS;
+    if (bytes > MCP_RESOURCE_MAX_BYTES) {
+      cap = Math.min(cap, Math.max(1, Math.floor((original * MCP_RESOURCE_MAX_BYTES) / bytes)));
+    }
     const capped =
-      safeSliceChars(text, MCP_RESOURCE_MAX_CHARS) +
-      `\n\n…（已截断：原 ${original} 字符，仅返回前 ${MCP_RESOURCE_MAX_CHARS} 字符）`;
+      safeSliceChars(text, cap) + `\n\n…（已截断：原 ${original} 字符，仅返回前 ${cap} 字符）`;
     return { uri, mimeType: "text/markdown", text: capped };
   }
   return { uri, mimeType: "text/markdown", text };

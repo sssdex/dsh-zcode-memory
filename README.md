@@ -86,10 +86,10 @@ node mcp.mjs --root D:/DeepSeek-DSH/memories --cwd D:/zcode文件
 npx -y dsh-zcode-memory --root D:/DeepSeek-DSH/memories --cwd D:/zcode文件
 ```
 
-- 工具与插件完全一致：`memory_read / memory_recall / memory_save / memory_update / memory_delete / memory_list / memory_status / memory_reindex`；
+- 工具集与插件一致（`memory_list`/`memory_status` 另加 `limit`/`brief`/`detail`）：`memory_read / memory_recall / memory_save / memory_update / memory_delete / memory_list / memory_status / memory_reindex`；
 - 另把各 scope 的 `MEMORY.md` 暴露为 `memory://<scope>/MEMORY.md` 资源（`resources/list` / `resources/read`）；
 - `--extra-root <dir>` 挂额外只读根（可重复，或 `ZCODE_MEMORY_EXTRA_ROOTS` 传 JSON 数组）；`--fallback-cwd <dir>` 只读回退工作区；`--read-only` 关闭写入；`--global` 开启 global scope；
-- 省 token 的默认值：工具结果 minify（`--pretty` 恢复缩进）；`memory_list` 默认 `brief:true` + `limit:50`（只回 `name/title/type/scope/updated/readOnly/rel`，`brief:false` 才有 `file`）；`memory_status` 默认摘要（`detail:true` 看全量诊断）；`resources/read` 按 25,000 字符封顶。详见 [docs/LIMITS.md](https://github.com/sssdex/dsh-zcode-memory/blob/main/docs/LIMITS.md)；
+- 省 token 的默认值：工具结果 minify（`--pretty` 恢复缩进）；`memory_list` 默认 `brief:true` + `limit:50`（最大 200，且整页 ≤45,000 字节；只回 `name/title/type/scope/updated/readOnly/rel`，`brief:false` 才有 `file`）；`memory_status` 默认摘要（`detail:true` 看全量诊断）；`resources/read` 按 25,000 字符且 ≤45,000 字节封顶。详见 [docs/LIMITS.md](https://github.com/sssdex/dsh-zcode-memory/blob/main/docs/LIMITS.md)；
 - 环境变量：`ZCODE_MEMORY_ROOT` / `ZCODE_MEMORY_CWD` / `ZCODE_MEMORY_FALLBACK_CWD` / `ZCODE_MEMORY_READ_ONLY=1`。
 
 ZCode（`~/.zcode/cli/config.json` 的 `mcp.servers`）：
