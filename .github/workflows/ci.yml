@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test · node ${{ matrix.node }} · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, node: 20, tz: UTC }
+          - { os: ubuntu-latest, node: 22, tz: Asia/Shanghai }
+          - { os: ubuntu-latest, node: 24, tz: UTC }
+          - { os: windows-latest, node: 22, tz: Asia/Shanghai }
+    defaults:
+      run:
+        shell: bash
+    env:
+      TZ: ${{ matrix.tz }}
+      # DSH 宿主不参与测试；插件是零依赖 ESM，直接 node 跑。
+      ZCODE_MEMORY_DEBUG: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: 零依赖 / 语法守卫
+        run: node tools/check.mjs
+      - name: 30 套测试
+        run: npm test
+      - name: npm 包内容审计
+        run: npm pack --dry-run
+
+  coverage:
+    name: coverage · node 22
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 覆盖率（c8，子进程一并统计）
+        run: >
+          npx --yes c8@10
+          --reporter=text-summary
+          --reporter=lcovonly
+          --check-coverage
+          --lines 80
+          --functions 80
+          --branches 65
+          npm test
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-lcov
+          path: coverage/lcov.info
+          if-no-files-found: warn

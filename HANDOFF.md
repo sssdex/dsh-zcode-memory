@@ -1358,3 +1358,21 @@ v1.4.0 的选择器让模型**抄唯一键**（`main:project:net-tools.md`），
 - `activeRecallAborts` / `recallIdleCleanups` 仍是模块级集合，多 profile 实例会互相 abort/清理；未引入实例级注册表。
 - `_extract-state.json` 在关闭态仍按回合写游标（P3 旧取舍），未加节流。
 - 清单输入侧的前缀缓存稳定化仍未做（需先确认网关透传 cache 指标）。
+
+## 38. v1.5.0：结构 / CI / 索引容量 / 召回口径（2026-12-07）
+
+**响应外部评审的六条扣分项**
+
+- 分发断层：npm latest 仍是 1.1.2。v1.5.0 是 1.2.0 以来首次全量发布（本地已准备，npm 凭据待刷新）。
+- 单文件 8,595 行 + 零 CI：拆成 `index.js` + `lib/` 13 模块；新增 `.github/workflows/ci.yml`（Node 20/22/24 × Ubuntu、Windows 22、双时区）+ `tools/check.mjs` + c8 覆盖率（lines 85.4% / funcs 86.9% / branches 71.8%）。
+- 索引容量：`indexLine` 改为整行 ≤200 字符（原描述固定截 160），25k 预算可容纳约 120 条（原约 87）。
+- 召回注入率：新增 `autoRecallSelector:"keyword"`（跳过模型、毫秒级）与 `autoRecallStats` 计数（GET/POST + `/memory status`），把「低注入率」从感觉变成可核对数字。
+- 文档面：README 65 KB → 约 19 KB（快速开始 + 成本/限制速览），明细移到 `docs/CONFIG.md`、`docs/LIMITS.md`、`docs/VERIFICATION.md`。
+- 抽取成本：接口与默认值不变，docs 明确压成本组合（便宜路由、`autoExtractToolAgent:false`、`autoRecallSelector:"keyword"`）。
+
+**拆分要点（后续改代码先看这里）**
+
+- `index.js` 只留 `name`/`inject`/`apply`/`promptMemo*`，其余按依赖单向排列：base → state/index-render → memory → write → settings-state → viewer → http → guards → tools → extract → autorecall → sections。
+- **跨模块可变绑定必须放容器**：ESM 导入绑定只读，`sandboxHooks.grant/refresh`、`runtimeState.fileHint` 就是为此改的；新增跨模块可变状态照这个做。
+- 拆分由 AST 脚本按顶层声明生成（acorn + eslint-scope），不是手工搬：注释/空行随声明走；模板字符串里的假声明（viewer 内联 JS）不会被误拆。
+- 测试/CI：`npm run check` 拒绝裸包名 import；`npm run coverage` 本地跑 c8；CI 另跑 `npm pack --dry-run` 审计发布内容。

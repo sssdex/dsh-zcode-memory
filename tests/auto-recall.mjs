@@ -716,6 +716,32 @@ function selectorLlm(names, calls) {
   eq(agent._state.inserted.length, 2, "withdrawn recall must return its character budget");
 }
 
+// ---- Z. autoRecallSelector:"keyword"：不调模型、毫秒级注入，并有计数可查 ----
+// 选择器（模型）要 1–3 秒，单步回答的回合经常等不到；关键词模式是「提高注入率」的开关。
+{
+  const calls = [];
+  const session = sessionOf("sess-keyword");
+  const agent = agentOf(session);
+  const agents = { get: () => agent, list: () => [agent] };
+  const { ctx, emit, call } = makeCtx({ llm: selectorLlm(["net-tools.md"], calls), agents });
+  // 大小写归一：KEYWORD 也应走本地打分。
+  mod.apply(ctx, { memoriesRoot: root, enabled: true, autoRecall: true, autoRecallSelector: "KEYWORD" });
+  const before = ((await call("GET")).body || {}).autoRecallStats || {};
+  emit("session/event", session, { type: "turn/start", seq: 1, data: { turn: 1 } });
+  emit("session/event", session, {
+    type: "user/message", seq: 2,
+    data: { source: { kind: "user" }, content: [{ type: "text", text: "断网时先查什么？" }] },
+  });
+  await tick();
+  eq(calls.length, 0, "keyword 模式不得调用选择器模型");
+  eq(agent._state.inserted.length, 1, "keyword 模式应注入本地打分的命中");
+  const after = ((await call("GET")).body || {}).autoRecallStats || {};
+  eq((after.turns || 0) - (before.turns || 0), 1, "turns 计数应 +1");
+  eq((after.injected || 0) - (before.injected || 0), 1, "injected 计数应 +1");
+  ok((after.keywordHits || 0) - (before.keywordHits || 0) >= 1, "keywordHits 计数应 +1", after);
+  eq(after.lastInjectedAt > 0, true, "lastInjectedAt 应被记录");
+}
+
 console.log(fails.length ? `FAIL ${fails.length}:\n - ` + fails.join("\n - ") : "ALL PASS");
 try { rmSync(root, { recursive: true, force: true }); } catch {}
 try { rmSync(extRoot, { recursive: true, force: true }); } catch {}

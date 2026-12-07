@@ -3,7 +3,7 @@
 //   0 = 不限（与 plugin 风格语义一致）。
 // 用法: node index-budget.mjs [index.js 路径]
 import { pathToFileURL } from "node:url";
-import { mkdtempSync, mkdirSync, writeFileSync, readdirSync, rmSync, utimesSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -172,6 +172,46 @@ const bodyOf = (text) => {
   });
   check(text.includes("(10.md)"), "9: plugin 字符预算裁剪必须保住「中间位置、刚更新」的条目", text.slice(-400));
   check(text.length <= 1200, `9: 预算 300 下注入不应爆炸（实际 ${text.length}）`);
+}
+
+// --- 10. 索引行总长 ≤ 200 字符：标题更长时压缩描述，而不是整行超预算 ---
+// 25k 字符预算下，单行长度直接决定能装多少条（原生提示词要求「一行约 200 字符」）。
+{
+  const root = mkdtempSync(join(tmpdir(), "zcm-bud-line-"));
+  const cwd = mkdtempSync(join(tmpdir(), "zcm-bud-line-cwd-"));
+  const reg = { sections: [], contexts: [], tools: [], commands: [], handlers: new Map() };
+  const ctx = {
+    systemPrompt: { section: (o) => reg.sections.push(o), context: (o) => reg.contexts.push(o) },
+    tools: { register: (d) => reg.tools.push(d), schemas: () => [{ name: "write" }] },
+    commands: { register: () => {} },
+    on: (ev, fn) => {
+      if (!reg.handlers.has(ev)) reg.handlers.set(ev, []);
+      reg.handlers.get(ev).push(fn);
+    },
+    llm: { stream: async function* () {} },
+  };
+  mod.apply(ctx, { memoriesRoot: root, enabled: true, promptStyle: "native", agentMemoryStorageRoot: root });
+  const session = { header: { id: "sess-bud-line", cwd, createdAt: "2026-12-07T10:00:00.000Z" } };
+  const save = reg.tools.find((t) => t.name === "memory_save");
+  const title = "索引行总长上限测试标题".repeat(2); // 22 字
+  const description = "描述".repeat(200); // 400 字，远超旧的 160 字截断
+  const saved = await save.execute({ title, description, body: "body", scope: "project" }, { agent: { session } });
+  check(saved?.ok, "10: memory_save 应成功", saved);
+  const projRoot = join(root, "projects");
+  const dir = join(projRoot, readdirSync(projRoot)[0], "memory");
+  const md = readFileSync(join(dir, "MEMORY.md"), "utf8");
+  const line = md.split(/\r?\n/).find((l) => l.startsWith("- [") && l.includes("索引行总长上限测试标题"));
+  check(!!line, "10: 索引行应存在", md.slice(0, 200));
+  if (line) {
+    check(line.length <= 200, `10: 索引行应 ≤200 字符（实际 ${line.length}）`, line);
+    check(line.includes("描述描述"), "10: 描述仍应有内容", line);
+  }
+  try {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  } catch {
+    /* noop */
+  }
 }
 
 if (fails.length) {
