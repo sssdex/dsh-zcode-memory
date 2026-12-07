@@ -1,6 +1,6 @@
 # dsh-zcode-memory
 
-[![npm](https://img.shields.io/badge/npm-not%20published-lightgrey)](https://www.npmjs.com/package/dsh-zcode-memory)
+[![npm](https://img.shields.io/npm/v/dsh-zcode-memory)](https://www.npmjs.com/package/dsh-zcode-memory)
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![dsh](https://img.shields.io/badge/dsh-%3E%3D0.2.2--rc.3-4B32C3)](https://github.com/deepseek-ai)
 
@@ -12,7 +12,10 @@
 ## 快速开始
 
 ```bash
-# GitHub 安装（市场/CLI 同一入口；装的是默认分支 HEAD）
+# npm（v1.6.0+）
+dsh plugin --profile <profile> add dsh-zcode-memory
+
+# 或 GitHub 默认分支 HEAD
 dsh plugin --profile <profile> add github:sssdex/dsh-zcode-memory
 
 # 或本地开发（本仓库）
