@@ -200,6 +200,53 @@ const textOf = (b, session) => String(b.mem.text({ agent: { session } }));
   check(textOf(b, sub) === "", "subagent gets no index", textOf(b, sub).length);
 }
 
+// ---------- 7. epoch 表淘汰后不能再命中旧冻结文本 ----------
+// 旧实现按「每会话写次数」计数；32 个 sid 淘汰后重新从 0 计数，会与旧 freeze 的 epoch
+// 碰巧相等 → 写记忆后仍返回旧索引。改成全局单调序号后必须 reseed。
+{
+  const b = await boot();
+  const save = b.tool("memory_save");
+  const a = newSession(b.cwd, "sess-epoch-A");
+  await save.execute({ title: "EpochA1", description: "a", body: "a" }, { agent: { session: a } });
+  check(textOf(b, a).includes("EpochA1"), "epoch: A first save visible", textOf(b, a).length);
+  for (let i = 0; i < 33; i++) {
+    const s = newSession(b.cwd, `sess-epoch-flood-${i}`);
+    await save.execute({ title: `Flood${i}`, description: "f", body: "f" }, { agent: { session: s } });
+  }
+  await save.execute({ title: "EpochA2", description: "a2", body: "a2" }, { agent: { session: a } });
+  const after = textOf(b, a);
+  check(after.includes("EpochA2"), "epoch eviction must not serve the old frozen index", after.includes("EpochA1"));
+}
+
+// ---------- 8. agent memory 直写也必须刷新（它不在主 memoriesRoot 下） ----------
+{
+  const store = mkTmp("am-store");
+  const b = await boot({
+    agentMemoryEnabled: true,
+    agentMemoryScope: "user",
+    agentMemoryName: "probe",
+    agentMemoryStorageRoot: store,
+  });
+  const s = newSession(b.cwd);
+  const before = textOf(b, s);
+  check(before.includes("## MEMORY.md"), "agent memory index injected", before.slice(0, 200));
+  const amDir = join(store, "agent-memory", "probe");
+  mkdirSync(amDir, { recursive: true });
+  writeFileSync(join(amDir, "new.md"), "---\nname: new-agent-mem\ndescription: New Agent Mem\n---\n\nAGENT-BODY\n", "utf8");
+  writeFileSync(join(amDir, "MEMORY.md"), "- [New Agent Mem](new.md) — agent 直写\n", "utf8");
+  const post = b.reg.handlers.get("tools/post-execute") || [];
+  check(post.length > 0, "agent memory post-execute hook missing");
+  for (const fn of post) {
+    await fn(
+      { name: "write", arguments: JSON.stringify({ file_path: join(amDir, "new.md") }), agent: { session: s } },
+      { kind: "accept", value: { status: "completed", path: join(amDir, "new.md") } },
+      async () => ({ kind: "accept" }),
+    );
+  }
+  const after = textOf(b, s);
+  check(after.includes("New Agent Mem"), "agent memory direct write must reseed", { before: before.length, after: after.length });
+}
+
 console.log(fails.length ? `FAIL ${fails.length}:\n - ` + fails.join("\n - ") : "ALL PASS");
 if (!fails.length) {
   for (const d of temps) {

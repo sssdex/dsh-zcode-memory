@@ -129,7 +129,8 @@ try {
 
   // 8. resources：MEMORY.md 作为资源
   const resources = await request("resources/list", {});
-  const res = (resources.result?.resources || []).find((r) => r.uri === "memory://project/MEMORY.md");
+  // URI 现在带目录哈希（同一 scope 可能有 cwd/fallback 两个目录），按 description 定位。
+  const res = (resources.result?.resources || []).find((r) => r.description === join(memDir, "MEMORY.md"));
   ok(!!res, "resources/list 暴露项目 MEMORY.md", resources.result?.resources);
   if (res) {
     const readRes = await request("resources/read", { uri: res.uri });

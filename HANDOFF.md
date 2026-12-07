@@ -1386,3 +1386,54 @@ v1.4.0 的选择器让模型**抄唯一键**（`main:project:net-tools.md`），
 - 打包：`bin.dsh-zcode-memory-mcp` + `files` 含 `mcp.mjs`；`tools/check.mjs` 把它纳入零依赖 import 守卫。
 - 测试：`tests/mcp-server.mjs` 真 spawn 子进程，覆盖 initialize/list/save/read/recall/status/resources/错误码；`npm test` 31 套。
 - 发布凭据：npm 2026-09 起对 bypass-2FA token 直接 publish 会**自动转 staged publish**，`npm stage approve` 需要账号开启 2FA。2026-12-07 本机账号 `jiyicell` 仍是 2FA disabled，1.5.0/1.6.0 均已提交 GitHub，等 2FA 开启后 approve 或重发。
+
+## 40. 2026-12-07 审查修复（v1.6.0 工作树）
+
+四路只读审查（MCP/TOTP、lib 拆分、autoRecall/索引、安全/CI）后的收口；`npm test` 34 套全绿、`npm run check` 51 文件通过。工作树未提交、未提升版本。
+
+**MCP（mcp.mjs）**
+
+- P0：stdin 一行 `null` 直接崩进程 → line handler 先校验 JSON-RPC 对象（非 null/非数组），坏形态回 -32600；queue 链加 catch，单条坏消息不再杀进程。
+- 通知不再回响应（`id:null` 仍按请求处理）；initialize 只回支持的 protocolVersion；缺 jsonrpc/method 回 -32600。
+- 未知工具 / arguments 非对象 → -32602；未知参数/缺值 exit 2；支持 `--flag=value`。
+- `--extra-root` 真正实现（可重复，与 env 合并）。
+- resources：URI 带目录哈希（cwd/fallback/external 不再撞 URI）；每次读 `_settings.json`（关闭/坏文件 → 空列表，read → -32002）；读取改用 `readText`（GBK/BOM/symlink/8MB）。
+- 新增 `tests/mcp-hardening.mjs`。
+
+**TOTP**
+
+- `base32Decode` 拒绝残留 bit、短密钥（<10 字节）、非 ASCII 折叠；`normalizeTotpSecret` 只接受 totp+SHA1+6+30，参数名大小写不敏感，兼容省略 `//`；`--set-npm-totp` 处理 stdin EOF。
+- 恢复 `tests/totp.mjs`（先前的并发会话删掉了）并接入 `npm test`。
+
+**写/读守卫**
+
+- Windows UNC 别名（`\\localhost\C$\…`、`\\?\C:\…`、`\\.\C:\…`）先归一成盘符路径再 realpath；关闭态/只读/子代理的 UNC 直写不再因 `paths.length===0` 被放行。
+- `memory_delete` 补 `assertInside` + lstat 拒绝 symlink/junction（update 早就有）。
+- description 写侧/读侧统一 500 字符上限，recall/read 计入预算。
+
+**索引/召回**
+
+- `indexEpoch` 改全局单调 seq：32 槽淘汰后不再回绕命中旧冻结文本。
+- agent memory 直写纳入 post-execute bump roots（开启 agentMemory 时会话内立即可见）。
+- native newest 的 `linkLines` 只数本地可解析链接；`indexLine` 对 title 也做 ≤200 预算并防代理对截断。
+- 测试：index-freeze 新增 33 sid + agent memory；index-truncate 新增外部链接；index-budget 新增长标题/emoji。
+
+**工程**
+
+- `tools/check.mjs`：剥注释；覆盖 require/createRequire/变量 import/模板 import；client.js 的 `require("react")` 白名单；files 增 cordis.patch.yml 与 bin 目标；tests 目录每个套件必须在 `scripts.test`。
+- `tests/guard-hardening.mjs`：UNC 归一、关闭态 UNC 直写拒绝、delete junction、rel `../` 真实文件、description 20 万字符。
+- 已知仍未修（上一轮 P2）：autoRecall items 60s 缓存不失效、LRU 活跃判定、stats 撤回不回滚、inbox.remove 返回值、compaction+inflight、`_extract-state.json` 不在控制面拒绝清单、`--export` 固定 tmp 路径、stateSig 读大文件。
+
+**工作树异常**：本轮开始前有并发会话把 `tests/totp.mjs` 删除、`package.json` 从 1.7.0 还原到 1.6.0，但保留 `mcp.mjs`/`lib/totp.mjs`。本轮已恢复测试并统一接线；提交前确认没有其它会话继续写同一批文件。
+
+**四路复核后的追加修复（同日）**
+
+- TOTP：base32 只拒绝**非零** padding（合法的 16 字节密钥 = 26 字符不再被误拒），padded base32 可解析；补 11/16/32 字节正向断言。
+- settings：`readSettingsState` 把「字段存在但非布尔」（`"false"`/0/null）判为 `invalid`，MCP 与启动都 fail-closed；`boolFlag` 支持 `--global=false` 等。
+- MCP：resources list/read 同口径 lstat（目录/symlink 不再列出）；无 id 的结构无效请求也回 -32600；`settingsDisabled` 用 `scopedCfg.memoriesRoot`。
+- UNC：`isLocalHostName` 认 `networkInterfaces()` 的本机 LAN IP/IPv6，且不再用 host 第一段（`\\127.evil.com` 不再误映射）；guards 对未映射的 admin-share UNC 在关闭/只读/子代理态 fail-closed，控制面文件任何状态拒绝；`_extract-state.json` 纳入控制面比较。
+- 索引：`indexLine` 超长 slug 明确允许 >200（删除不可达硬截），char-only 超限也按本地链接精算 `linkLines`，`keptLinks` 复用 `picked.byAge`；`safeSliceChars` 统一到 base。
+- description：读侧 cap 但**不计入正文预算**（注释与实现统一）；`memory_update` 省略 description 时也 cap 旧值。
+- check：`import("x",)`/`import("x", {...})`、动态 require、`createRequire` 标识符均能拦住；非 g 正则避免 lastIndex。
+- 测试：guard-hardening 增加 LAN IP/writeEnabled/子代理 UNC、root-as-UNC、读侧 legacy description；mcp-hardening 增加 settings 类型与 id:null；index-budget 增加长 slug；index-truncate 增加 char-only；CI 标签改 34 套。
+- 复核结论：四路均无 P0；原 P0/P1 全部确认修复，复核新发现的 P1（base32 误拒、UNC LAN IP）已修并补测试。剩余为已知旧 P2（autoRecall 缓存/LRU/stats/inbox、`--export` tmp、stateSig/readUtf8Strict 无上限、`createRequire` 别名等 check 极端变体）。

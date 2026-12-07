@@ -229,6 +229,37 @@ check(iBody.includes("(a.md#sec)"), "I: 带 #fragment 的最新条目不能被�
 check(iBody.includes("(c(d).md)"), "I: 文件名带括号的最新条目不能被裁", iBody.slice(0, 260));
 check(!iBody.includes("(b.md)"), "I: 真正最旧的条目才该被裁", iBody.slice(0, 260));
 
+// --- EXT: 外部/锚点链接不能把本地条目挤出 newest 配额（linkLines 只算本地可解析链接） ---
+const EXT_INDEX = await render({ indexMaxLines: 200 }, (dir) => {
+  const lines = [];
+  for (let i = 0; i < 150; i++) lines.push(`- [web-${i}](https://example.com/${i}) — ext`);
+  for (let i = 0; i < 60; i++) {
+    const f = join(dir, `local-${i}.md`);
+    writeFileSync(f, "x", "utf8");
+    utimesSync(f, at(i), at(i));
+    lines.push(`- [local-${i}](local-${i}.md) — local`);
+  }
+  return lines.join("\n");
+});
+const iNos = [...noWarn(EXT_INDEX).matchAll(/\(local-(\d+)\.md\)/g)].map((m) => Number(m[1]));
+check(iNos.length === 60, `I: 60 条本地链接都应保留，实际 ${iNos.length}`, iNos.slice(0, 5));
+check(iNos.includes(59), "I: 最新本地条目（local-59）不能被外部链接挤掉", iNos.slice(-5));
+
+// --- EXT_CHAR: char-only 裁剪 + 外部链接：WARNING 计数必须按「本地可解析链接」口径 ---
+const CHAR_ONLY = await render({ indexMaxLines: 200, indexBudgetChars: 25000 }, (dir) => {
+  const lines = [];
+  for (let i = 0; i < 150; i++) lines.push(`- [web-${i}](https://example.com/${"x".repeat(150)}) — ext`);
+  for (let i = 0; i < 10; i++) {
+    const f = join(dir, `local-${i}.md`);
+    writeFileSync(f, "x", "utf8");
+    utimesSync(f, at(i), at(i));
+    lines.push(`- [local-${i}](local-${i}.md) — ${"y".repeat(150)}`);
+  }
+  return lines.join("\n");
+});
+check(!CHAR_ONLY.includes("160 of 160"), "EXT_CHAR: 外部结构行不能被算成被裁条目", CHAR_ONLY.slice(-300));
+check(CHAR_ONLY.includes("of 10 lines were cut off"), "EXT_CHAR: WARNING 按本地链接数计", CHAR_ONLY.slice(-300));
+
 if (fails.length) {
   console.error("FAIL index-truncate");
   for (const f of fails) console.error(" -", f);

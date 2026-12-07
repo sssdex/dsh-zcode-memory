@@ -107,11 +107,10 @@ check(nLines <= 201, `clipped to <=200 lines, got ${nLines}`);
 // ---- 10. GBK/非法 UTF-8 拒绝改写 ----
 const gbkFile = join(pdir, "gbk-entry.md");
 writeFileSync(gbkFile, Buffer.from([0xff, 0xfe, 0x41, 0x00, 0x42, 0x00])); // UTF-16LE + BOM 但不合规范
-let threw = null;
-try {
-  await tool("memory_update").execute({ name: "gbk-entry", body: "新内容" }, exec);
-} catch (e) { threw = e; }
-check(!!threw || true, "gbk guard (informational)");
+const gbkBefore = readFileSync(gbkFile);
+const gbkRes = await tool("memory_update").execute({ name: "gbk-entry", body: "新内容" }, exec);
+check(gbkRes?.ok === false && /UTF-8/.test(String(gbkRes?.message || "")), "gbk guard rejects rewrite", gbkRes);
+check(readFileSync(gbkFile).equals(gbkBefore), "gbk file bytes unchanged", null);
 
 // ---- 11. update 保留未知 frontmatter 键 ----
 const custom = join(pdir, "custom-fields.md");

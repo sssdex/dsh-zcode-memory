@@ -36,7 +36,7 @@ import {
 import { join, basename, dirname, resolve, sep, relative, isAbsolute } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
-import { debugLog, expandHome, explicitBool, isSubagentSession, normCfg, runtimeState, scopes } from "./lib/base.mjs";
+import { capDescription, debugLog, expandHome, explicitBool, isSubagentSession, normCfg, runtimeState, scopes } from "./lib/base.mjs";
 import { abortActiveExtractions, abortActiveRecalls, sandboxHooks } from "./lib/state.mjs";
 import { OUTPUT_SCHEMA, ageOf, clipBody, collect, foldMirrorCopies, localDate, pick, renderMatches, tokenize } from "./lib/memory.mjs";
 import { readSettingsState, settingsStatePath } from "./lib/settings-state.mjs";
@@ -273,7 +273,10 @@ export function apply(ctx, config) {
   // 取不到 sessionId（老宿主 / 测试 / 异常）时不冻结，退回每次重读——不能用一个空 key 让
   // 两个会话互相串文本。
   const indexFreeze = new Map(); // `${sid}\u0000${gen}\u0000${sig}` -> { epoch, text }
-  const indexEpoch = new Map(); // sid -> 本会话写记忆次数
+  // sid -> 全局单调序号（不是每会话计数）。32 槽淘汰后若从 0 重新计数，旧 freeze 里的
+  // {epoch:1} 会与新的 1 相等 → 写记忆后仍命中旧文本；单调序号不复用，淘汰只会多 reseed。
+  const indexEpoch = new Map();
+  let indexEpochSeq = 0;
   const sessionIdOf = (session) => {
     const h = session?.header;
     return String(h?.id ?? h?.sessionId ?? "");
@@ -288,8 +291,9 @@ export function apply(ctx, config) {
   const bumpIndexEpoch = (session) => {
     const sid = sessionIdOf(session);
     if (!sid) return;
-    indexEpoch.set(sid, (indexEpoch.get(sid) || 0) + 1);
-    // 进程内长期运行时别无限增长：丢最老的 sid（丢掉只会让那一会话多 reseed 一次）。
+    indexEpochSeq += 1;
+    indexEpoch.set(sid, indexEpochSeq);
+    // 进程内长期运行时别无限增长：丢最老的 sid（序号不复用，那一会话最多多 reseed 一次）。
     while (indexEpoch.size > 32) indexEpoch.delete(indexEpoch.keys().next().value);
   };
   const buildIndexText = (c, context) => {
@@ -462,12 +466,14 @@ export function apply(ctx, config) {
         const per = Math.min(c.recallBodyChars, Math.max(200, remainingTotal));
         const { body, truncated } = clipBody(it.body, per, tokens);
         // 显式挑字段：originSessionId 不进输出（schema 未声明，且不该泄露给模型）。
-        const { name, title, description, type, scope, updated, related, file, rel } = it;
+        const { name, title, type, scope, updated, related, file, rel } = it;
+        // description 写侧已有 500 上限，这里再兜老文件；单独封顶，不占正文预算。
+        const desc = capDescription(it.description).text;
         const { ageDays, stale } = ageOf(it.mtimeMs);
         matches.push({
           name,
           title,
-          description,
+          description: desc,
           type,
           scope,
           updated,
@@ -481,6 +487,8 @@ export function apply(ctx, config) {
           truncated,
           score: Math.round(score),
         });
+        // description 单独封顶 500，不从正文预算扣：recallTotalChars 的口径是正文，
+        // 让一条长钩子挤掉正文反而降低召回价值。
         remainingTotal -= body.length;
       }
       return { ok: true, hit: matches.length > 0, message: `命中 ${matches.length} 条`, matches };
@@ -585,8 +593,10 @@ export function apply(ctx, config) {
         const cap = Math.min(per, Math.max(500, remaining));
         const { body, truncated } = Number.isFinite(cap) ? clipBody(it.body, cap, tokens) : { body: it.body, truncated: false };
         const { name, title, description, type, scope: sc, updated, related, file, rel } = it;
+        const desc = capDescription(description).text;
         const { ageDays, stale } = ageOf(it.mtimeMs);
-        matches.push({ name, title, description, type, scope: sc, updated, ageDays, stale, readOnly: it.readOnly === true, related, file, rel, body, truncated });
+        matches.push({ name, title, description: desc, type, scope: sc, updated, ageDays, stale, readOnly: it.readOnly === true, related, file, rel, body, truncated });
+        // description 单独封顶 500，不占正文预算（与 memory_recall 同口径）。
         remaining -= body.length;
       }
       const next = ranked[consumed];

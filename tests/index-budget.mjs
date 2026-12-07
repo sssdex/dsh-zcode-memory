@@ -214,6 +214,22 @@ const bodyOf = (text) => {
   }
 }
 
+// --- 11: indexLine 的标题也受 200 预算约束，且不能切坏代理对 ---
+{
+  const { indexLine, INDEX_LINE_MAX_CHARS } = await import(new URL("../lib/index-render.mjs", import.meta.url).href);
+  const longTitle = indexLine({ title: "T".repeat(300), slug: "s", description: "D".repeat(300) });
+  check(longTitle.length <= INDEX_LINE_MAX_CHARS, `11: 长标题整行应 ≤200（实际 ${longTitle.length}）`, longTitle.slice(0, 80));
+  check(longTitle.startsWith("- [") && longTitle.includes("](s.md)"), "11: 长标题仍保留链接语法", longTitle.slice(0, 60));
+  const emoji = indexLine({ title: "emoji", slug: "e", description: "😀".repeat(150) });
+  check(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(emoji), "11: 不能留下孤立高位代理", emoji.slice(-20));
+  check(emoji.length <= INDEX_LINE_MAX_CHARS, `11: emoji 行应 ≤200（实际 ${emoji.length}）`, emoji.length);
+  // 超长 slug：链接目标不能截断（会指向不存在的文件），明确允许 >200，但链接必须完整。
+  const longSlug = "s".repeat(300);
+  const slugLine = indexLine({ title: "标题", slug: longSlug, description: "d" });
+  check(slugLine.includes(`](${longSlug}.md)`), "11: 超长 slug 保留完整链接（允许 >200）", slugLine.length);
+  check(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(slugLine), "11: 超长 slug 不产生孤立代理", null);
+}
+
 if (fails.length) {
   console.error("FAIL index-budget");
   for (const f of fails) console.error(" -", f);

@@ -39,7 +39,7 @@ jobs:
           node-version: ${{ matrix.node }}
       - name: 零依赖 / 语法守卫
         run: node tools/check.mjs
-      - name: 31 套测试
+      - name: 34 套测试
         run: npm test
         env:
           # Windows runner 的 %TEMP% 默认是 8.3 短名（RUNNER~1），插件路径会 realpath 成长名；
