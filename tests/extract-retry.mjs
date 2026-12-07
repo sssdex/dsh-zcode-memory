@@ -55,7 +55,10 @@ emit("session/event", session, { type: "assistant/message", seq: 3, data: { turn
 emit("agent/turn-stopping", { agent, turn: 1 });
 
 // 等两次调用与落盘
-for (let i = 0; i < 120; i++) {
+// 首次失败后插件按 5s 退避重试（lib/extract.mjs 的 nextRetryAt），等待窗口必须明显大于
+// 5s + 一次模型调用：c8 覆盖率插桩会把子进程拖慢，6s 太紧（CI coverage job 曾因此假红）。
+const deadline = Date.now() + 20000;
+while (Date.now() < deadline) {
   const p = join(root, "projects");
   if (existsSync(p)) {
     const s = readdirSync(p);
