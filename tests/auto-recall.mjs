@@ -277,7 +277,9 @@ function selectorLlm(names, calls) {
   const session = sessionOf("sess-fallback");
   const agent = agentOf(session);
   const agents = { get: () => agent, list: () => [agent] };
-  const llm = async function* () {
+  const calls = [];
+  const llm = async function* (options) {
+    calls.push(options);
     throw new Error("provider down");
   };
   const { ctx, emit } = makeCtx({ llm, agents });
@@ -285,6 +287,7 @@ function selectorLlm(names, calls) {
   emit("session/event", session, { type: "turn/start", seq: 1, data: { turn: 1 } });
   emit("session/event", session, { type: "user/message", seq: 2, data: { source: { kind: "user" }, content: [{ type: "text", text: "安卓构建链是什么？" }] } });
   await tick(140);
+  eq(calls.length, 1, "non-max-tokens failure must not be retried");
   eq(agent._state.inserted.length, 1, "keyword fallback should inject when selector fails");
   const text = agent._state.inserted[0]?.message?.content?.[0]?.text || "";
   ok(text.includes("Memory: android-build.md:"), "fallback should pick the keyword-matched memory", text.slice(0, 300));
@@ -354,6 +357,8 @@ function selectorLlm(names, calls) {
   const manifest = text.split("\n\nSelect memories relevant to:")[0].replace(/^Available memories:\n/, "");
   ok(manifest.length <= 240 + 2, "manifest must respect autoRecallManifestChars", manifest.length);
   ok(manifest.trim().split("\n").length >= 1, "at least one manifest line should fit");
+  // 空数组 = 模型明确说「都不相关」：不能再走关键词兜底（这条查询本来会命中 net-tools）。
+  eq(agent._state.inserted.length, 0, "empty selection must inject nothing, not fall back to keywords");
 }
 
 // ---- I. claimed 的消息不再从 turn-stopping 撤回 ----
@@ -458,10 +463,11 @@ function selectorLlm(names, calls) {
   const { ctx: ctx2, emit: emit2 } = makeCtx({ llm: llm2, agents: agents2 });
   mod.apply(ctx2, { memoriesRoot: root, enabled: true, autoRecall: true });
   emit2("session/event", session2, { type: "turn/start", seq: 1, data: { turn: 1 } });
-  emit2("session/event", session2, { type: "user/message", seq: 2, data: { source: { kind: "user" }, content: [{ type: "text", text: "zzzqqq" }] } });
+  // 这条查询能被关键词命中：若越界行号错误地触发兜底，注入数会变成 1。
+  emit2("session/event", session2, { type: "user/message", seq: 2, data: { source: { kind: "user" }, content: [{ type: "text", text: "断网怎么查？" }] } });
   await tick();
   eq(calls2.length, 1, "out-of-range answer must not be retried");
-  eq(agent2._state.inserted.length, 0, "out-of-range line number must not guess a memory");
+  eq(agent2._state.inserted.length, 0, "out-of-range line number must not guess or fall back");
 }
 
 // ---- M. 截断但可抢救：max-tokens 的 partial 里完整元素直接用，不重试 ----
@@ -475,11 +481,11 @@ function selectorLlm(names, calls) {
     const text = options.messages[0].content[0].text;
     const line = text.split("\n").find((l) => l.includes("net-tools.md"));
     const n = Number((line.match(/^-\s+#(\d+)/) || [])[1]);
-    const error = new Error("llm finish=max-tokens");
-    error.partial = `{"selected":[${n},`; // 逗号在，但数组没闭合
-    throw error;
-  };
-  const { ctx, emit } = makeCtx({ llm, agents });
+    // 走真实的 streamLlmTurn：先吐正文、再以 max-tokens 结束。这样测的是宿主 finish
+    // 路径 + error.partial 的集成，而不是手搓一个假 partial。
+    yield { type: "text-delta", text: `{"selected":[${n},` }; // 逗号在，数组没闭合
+    yield { type: "finish", reason: { kind: "max-tokens" } };
+  };  const { ctx, emit } = makeCtx({ llm, agents });
   mod.apply(ctx, { memoriesRoot: root, enabled: true, autoRecall: true });
   emit("session/event", session, { type: "turn/start", seq: 1, data: { turn: 1 } });
   emit("session/event", session, { type: "user/message", seq: 2, data: { source: { kind: "user" }, content: [{ type: "text", text: "zzzqqq" }] } });
@@ -502,7 +508,10 @@ function selectorLlm(names, calls) {
     const text = options.messages[0].content[0].text;
     const line = text.split("\n").find((l) => l.includes("android-build.md"));
     n = Number((line.match(/^-\s+#(\d+)/) || [])[1]);
-    if (calls.length === 1) throw new Error("llm finish=max-tokens");
+    if (calls.length === 1) {
+      yield { type: "finish", reason: { kind: "max-tokens" } };
+      return;
+    }
     yield { type: "text-delta", text: JSON.stringify({ selected: [n] }) };
     yield { type: "finish", reason: { kind: "stop" } };
   };
@@ -527,9 +536,9 @@ function selectorLlm(names, calls) {
   const agents = { get: () => agent, list: () => [agent] };
   const llm = async function* (options) {
     calls.push(options);
-    const error = new Error("llm finish=max-tokens");
-    error.partial = '{"selected":[1'; // 数字只有一半：可能是 1，也可能是 17
-    throw error;
+    // 真实 finish 路径：正文停在数字中间（可能是 1，也可能是 17）。
+    yield { type: "text-delta", text: '{"selected":[1' };
+    yield { type: "finish", reason: { kind: "max-tokens" } };
   };
   const { ctx, emit } = makeCtx({ llm, agents });
   mod.apply(ctx, { memoriesRoot: root, enabled: true, autoRecall: true });
@@ -538,6 +547,173 @@ function selectorLlm(names, calls) {
   await tick(160);
   eq(calls.length, 2, "unparseable truncation must use the retry budget");
   eq(agent._state.inserted.length, 0, "half-written index must never be guessed into a memory");
+}
+
+// ---- P. profile 没写 autoRecall：设置页偏好能把默认 false 打开，且坏状态文件不丢另一字段 ----
+{
+  try { rmSync(join(root, "_settings.json"), { force: true }); } catch {}
+  const calls = [];
+  const session = sessionOf("sess-profile-default");
+  const agent = agentOf(session);
+  const agents = { get: () => agent, list: () => [agent] };
+  const { ctx, emit, call } = makeCtx({ llm: selectorLlm([], calls), agents });
+  // 注意：config 里**没有** autoRecall 键（等价于新装 profile）。
+  mod.apply(ctx, { memoriesRoot: root, enabled: true });
+  const g0 = await call("GET");
+  ok(g0.body.configAutoRecall !== false, "profile 未写 autoRecall 不能被当成硬关闭", g0.body.configAutoRecall);
+  eq(g0.body.autoRecall, false, "默认仍然是关");
+  const on = await call("POST", { autoRecall: true });
+  eq(on.body.autoRecall, true, "设置页偏好应能打开默认关闭的 autoRecall");
+
+  // 坏状态文件：只 POST 一个字段，另一个字段要用当前有效值补齐，不能写出缺键文件。
+  writeFileSync(join(root, "_settings.json"), "{broken", "utf8");
+  const off = await call("POST", { autoRecall: false });
+  eq(off.body.autoRecall, false, "坏文件时 autoRecall 仍按请求生效");
+  const file = JSON.parse(readFileSync(join(root, "_settings.json"), "utf8"));
+  eq(typeof file.enabled, "boolean", "坏文件重写后 enabled 不应丢键", Object.keys(file));
+  eq(typeof file.autoRecall, "boolean", "坏文件重写后 autoRecall 应落盘", Object.keys(file));
+  // 恢复偏好，后面的组要的是开启态（设置文件跨组共享）。
+  await call("POST", { autoRecall: true, enabled: true });
+}
+
+// ---- Q. 撤回未领取的召回：recalled 回滚，下一轮还能再召回 ----
+{
+  const calls = [];
+  const session = sessionOf("sess-rollback");
+  const agent = agentOf(session);
+  const agents = { get: () => agent, list: () => [agent] };
+  const { ctx, emit } = makeCtx({ llm: selectorLlm(["net-tools.md"], calls), agents });
+  mod.apply(ctx, { memoriesRoot: root, enabled: true, autoRecall: true });
+  emit("session/event", session, { type: "turn/start", seq: 1, data: { turn: 1 } });
+  emit("session/event", session, { type: "user/message", seq: 2, data: { source: { kind: "user" }, content: [{ type: "text", text: "断网怎么查？" }] } });
+  await tick();
+  eq(agent._state.inserted.length, 1, "first turn injects");
+  emit("agent/turn-stopping", { agent });
+  ok(agent._state.removed.includes(agent._state.inserted[0].message.id), "unclaimed message removed");
+  emit("session/event", session, { type: "turn/start", seq: 3, data: { turn: 2 } });
+  emit("session/event", session, { type: "user/message", seq: 4, data: { source: { kind: "user" }, content: [{ type: "text", text: "断网怎么查？" }] } });
+  await tick();
+  eq(agent._state.inserted.length, 2, "withdrawn recall must be available again next turn");
+}
+
+// ---- R. 关闭 autoRecall：已排队未领取的召回消息要撤掉 ----
+{
+  const session = sessionOf("sess-drop-on-off");
+  const agent = agentOf(session);
+  const agents = { get: () => agent, list: () => [agent] };
+  const { ctx, emit, call } = makeCtx({ llm: selectorLlm(["net-tools.md"], []), agents });
+  mod.apply(ctx, { memoriesRoot: root, enabled: true, autoRecall: true });
+  emit("session/event", session, { type: "turn/start", seq: 1, data: { turn: 1 } });
+  emit("session/event", session, { type: "user/message", seq: 2, data: { source: { kind: "user" }, content: [{ type: "text", text: "断网怎么查？" }] } });
+  await tick();
+  const id = agent._state.inserted[0]?.message?.id;
+  ok(!!id, "recall injected before turning off");
+  const off = await call("POST", { autoRecall: false });
+  eq(off.body.autoRecall, false, "autoRecall off");
+  ok(agent._state.removed.includes(id), "queued recall must be removed when autoRecall is turned off");
+  await call("POST", { autoRecall: true });
+}
+
+// ---- S. 半截字符串里的 `]` 不当作数组结束（复查 F2）----
+{
+  writeFileSync(
+    join(memDir, "build2.md"),
+    "---\nname: build2\ndescription: 第二个构建条目\ntype: project\n---\n\nBUILD2-BODY\n",
+    "utf8",
+  );
+  const calls = [];
+  const session = sessionOf("sess-bracket");
+  const agent = agentOf(session);
+  const agents = { get: () => agent, list: () => [agent] };
+  const llm = async function* (options) {
+    calls.push(options);
+    // 字符串里的 `]` 不是数组结束；旧解析会从 `"build2` 里捞到名字并注入错误条目。
+    yield { type: "text-delta", text: '{"selected_memories":["build2],' };
+    yield { type: "finish", reason: { kind: "max-tokens" } };
+  };
+  const { ctx, emit } = makeCtx({ llm, agents });
+  mod.apply(ctx, { memoriesRoot: root, enabled: true, autoRecall: true });
+  emit("session/event", session, { type: "turn/start", seq: 1, data: { turn: 1 } });
+  emit("session/event", session, { type: "user/message", seq: 2, data: { source: { kind: "user" }, content: [{ type: "text", text: "zzzqqq" }] } });
+  await tick(160);
+  eq(calls.length, 2, "unterminated string yields no token; it must retry");
+  eq(agent._state.inserted.length, 0, "`]` inside a string must not close the array");
+}
+
+// ---- T. 清单预算小到一行都装不下：仍保留最新一条，不能静默关死（复查 F3）----
+{
+  const calls = [];
+  const session = sessionOf("sess-tiny-manifest");
+  const agent = agentOf(session);
+  const agents = { get: () => agent, list: () => [agent] };
+  const { ctx, emit } = makeCtx({ llm: selectorLlm([1], calls), agents });
+  mod.apply(ctx, { memoriesRoot: root, enabled: true, autoRecall: true, autoRecallManifestChars: 40 });
+  emit("session/event", session, { type: "turn/start", seq: 1, data: { turn: 1 } });
+  emit("session/event", session, { type: "user/message", seq: 2, data: { source: { kind: "user" }, content: [{ type: "text", text: "断网怎么查？" }] } });
+  await tick();
+  eq(calls.length, 1, "tiny manifest budget must still call the selector");
+  const manifest = (calls[0]?.messages?.[0]?.content?.[0]?.text || "").split("\n\nSelect memories relevant to:")[0];
+  ok(manifest.includes("#1 "), "at least the newest entry must stay in the manifest", manifest.slice(0, 120));
+  eq(agent._state.inserted.length, 1, "one entry must still be selectable");
+}
+
+// ---- U. 纯数字文件名不会被当成行号（复查 F7）----
+{
+  writeFileSync(join(memDir, "2024.md"), "---\nname: 2024\ndescription: 年度归档\ntype: reference\n---\n\nYEAR-MEM\n", "utf8");
+  const calls = [];
+  const session = sessionOf("sess-numeric-name");
+  const agent = agentOf(session);
+  const agents = { get: () => agent, list: () => [agent] };
+  const { ctx, emit } = makeCtx({ llm: selectorLlm(["2024"], calls), agents });
+  mod.apply(ctx, { memoriesRoot: root, enabled: true, autoRecall: true });
+  emit("session/event", session, { type: "turn/start", seq: 1, data: { turn: 1 } });
+  emit("session/event", session, { type: "user/message", seq: 2, data: { source: { kind: "user" }, content: [{ type: "text", text: "zzzqqq" }] } });
+  await tick();
+  eq(agent._state.inserted.length, 1, "numeric string must resolve as a name");
+  ok(agent._state.inserted[0].message.content[0].text.includes("YEAR-MEM"), "numeric name must pick that file, not index 2024");
+}
+
+// ---- V. 非 max-tokens 失败的 partial 不采信（复查 F9）----
+{
+  const calls = [];
+  const session = sessionOf("sess-bad-partial");
+  const agent = agentOf(session);
+  const agents = { get: () => agent, list: () => [agent] };
+  const llm = async function* (options) {
+    calls.push(options);
+    const error = new Error("provider down");
+    error.partial = '{"selected":[1]}'; // 结构完整，但这次调用是失败的
+    throw error;
+  };
+  const { ctx, emit } = makeCtx({ llm, agents });
+  mod.apply(ctx, { memoriesRoot: root, enabled: true, autoRecall: true });
+  emit("session/event", session, { type: "turn/start", seq: 1, data: { turn: 1 } });
+  emit("session/event", session, { type: "user/message", seq: 2, data: { source: { kind: "user" }, content: [{ type: "text", text: "断网怎么查？" }] } });
+  await tick(140);
+  eq(calls.length, 1, "provider failure must not be retried");
+  const text = agent._state.inserted[0]?.message?.content?.[0]?.text || "";
+  ok(text.includes("Memory: net-tools.md:"), "failed call must fall back to keywords, not salvage its partial", text.slice(0, 200));
+}
+
+// ---- W. 撤回后字符预算也回滚（复查 F13）----
+{
+  const calls = [];
+  const names = ["net-tools.md"];
+  const session = sessionOf("sess-chars-rollback");
+  const agent = agentOf(session);
+  const agents = { get: () => agent, list: () => [agent] };
+  const { ctx, emit } = makeCtx({ llm: selectorLlm(names, calls), agents });
+  mod.apply(ctx, { memoriesRoot: root, enabled: true, autoRecall: true, autoRecallTotalChars: 400 });
+  emit("session/event", session, { type: "turn/start", seq: 1, data: { turn: 1 } });
+  emit("session/event", session, { type: "user/message", seq: 2, data: { source: { kind: "user" }, content: [{ type: "text", text: "断网怎么查？" }] } });
+  await tick();
+  eq(agent._state.inserted.length, 1, "first turn injects");
+  emit("agent/turn-stopping", { agent });
+  names[0] = "android-build.md";
+  emit("session/event", session, { type: "turn/start", seq: 3, data: { turn: 2 } });
+  emit("session/event", session, { type: "user/message", seq: 4, data: { source: { kind: "user" }, content: [{ type: "text", text: "安卓构建链是什么？" }] } });
+  await tick();
+  eq(agent._state.inserted.length, 2, "withdrawn recall must return its character budget");
 }
 
 console.log(fails.length ? `FAIL ${fails.length}:\n - ` + fails.join("\n - ") : "ALL PASS");

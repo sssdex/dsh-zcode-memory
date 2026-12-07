@@ -16,4 +16,4 @@
 
 ## 测试
 
-`tests/auto-recall.mjs` 15 组（新增行号命中、partial 抢救、双倍重试、数字中间截断四组）；`npm test` 29 套全绿。
+`tests/auto-recall.mjs` 15 组（新增行号命中、partial 抢救、双倍重试、数字中间截断四组）；`npm test` 30 套全绿。

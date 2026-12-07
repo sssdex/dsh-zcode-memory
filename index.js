@@ -361,6 +361,14 @@ function normExtraReadRoots(v, mainRoot) {
 }
 
 // 配置归一化：YAML 里写 memoriesRoot: 会得到 null；写错类型不能每 step 抛 TypeError。
+// 从**原始** config（未叠加 DEFAULTS）取显式布尔：null = profile 没写这一项。
+// 不能拿 normCfg 之后的值判断「显式关闭」——DEFAULTS 里 autoRecall 本来就是 false。
+function explicitBool(value) {
+  if (value === "false" || value === "0" || value === 0) return false;
+  if (value === "true" || value === "1" || value === 1) return true;
+  return typeof value === "boolean" ? value : null;
+}
+
 function normCfg(config) {
   const c = { ...DEFAULTS, ...(config || {}) };
   if (typeof c.memoriesRoot !== "string" || !c.memoriesRoot.trim()) c.memoriesRoot = DEFAULTS.memoriesRoot;
@@ -2627,8 +2635,9 @@ function readSettingsState(cfg) {
 }
 
 // patch 只写传入的布尔字段（enabled / autoRecall），保留其它字段（含未来版本加的字段）。
-// 坏文件不阻塞开关（与抽取状态同一取舍）。
-function writeSettingsState(cfg, patch) {
+// 旧文件读不到/损坏时 prev 为空：缺失字段用 fallback（调用方的当前有效值）补齐，
+// 否则会写出只有一个字段的文件，另一字段读回变 null —— 等于把用户的「关闭」静默回滚。
+function writeSettingsState(cfg, patch, fallback) {
   const file = settingsStatePath(cfg);
   const dir = dirname(file);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
@@ -2640,9 +2649,12 @@ function writeSettingsState(cfg, patch) {
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) prev = parsed;
     }
   } catch {
-    /* 坏文件/不存在都直接覆盖 */
+    /* 坏文件/不存在：下面用 fallback 补齐 */
   }
   const next = { ...prev, version: 1 };
+  for (const key of ["enabled", "autoRecall"]) {
+    if (typeof next[key] !== "boolean" && typeof fallback?.[key] === "boolean") next[key] = fallback[key];
+  }
   if (patch && typeof patch.enabled === "boolean") next.enabled = patch.enabled;
   if (patch && typeof patch.autoRecall === "boolean") next.autoRecall = patch.autoRecall;
   atomicWrite(file, `${JSON.stringify(next, null, 2)}\n`);
@@ -3044,7 +3056,8 @@ function registerSettingsApi(ctx, readCfg, toggle, hooks = {}) {
                 if (hasAutoRecall) patch.autoRecall = body.autoRecall;
                 // profile 的 enabled:false 是硬关闭：允许落盘，但快照里的有效值仍为 false，
                 // 界面会显示「偏好已保存，但被 profile 配置压着」。autoRecall 同理。
-                writeSettingsState(readCfg(), patch);
+                const cur = readCfg();
+                writeSettingsState(cur, patch, { enabled: cur.enabled, autoRecall: cur.autoRecall });
                 if (hasEnabled) {
                   toggle.enabled = body.enabled;
                   afterToggle(body.enabled);
@@ -3142,10 +3155,20 @@ function abortActiveExtractions() {
 // 关闭自动召回 / 总开关 / 回合结束时统一 abort：选择器是纯读，abort 只需保证
 // 关闭后不会再往 inbox 推一条召回消息。
 const activeRecallAborts = new Set();
+// 关闭召回时清理「已排队未领取」的召回消息（abort 只作用于在途选择器）。
+// registerAutoRecall 注册；多 profile 实例各自注册一个。
+const recallIdleCleanups = new Set();
 function abortActiveRecalls() {
   for (const ac of activeRecallAborts) {
     try {
       ac.abort();
+    } catch {
+      /* noop */
+    }
+  }
+  for (const fn of recallIdleCleanups) {
+    try {
+      fn();
     } catch {
       /* noop */
     }
@@ -6713,16 +6736,20 @@ function registerAutoExtract(ctx, readCfg) {
 // 关键差异：它不靠模型自己想起来调 memory_recall，也不把全部正文塞进上下文。
 // 本实现用 runtime-context/form=recall 消息（DSH 已声明该 source 形状）走 next-step
 // inbox；选择失败时退回插件本地的关键词打分，保证没有模型路由也能工作。
-const RECALL_SELECTOR_SYSTEM = [
+// 上限随 autoRecallMaxFiles 走：写死 5 会让调大配额的用户仍然只拿到 5 条。
+function recallSelectorSystem(maxFiles) {
+  const cap = Math.max(1, Math.min(50, Number(maxFiles) || 5));
+  return [
   "You are selecting memories that will be useful to the coding agent as it processes a user's query.",
   "The first message lists the available memory files. Each line starts with a number (#12), followed by type, scope-qualified path, age and description.",
-  'Return a JSON object {"selected":[<number>, ...]} with the numbers of memories that are clearly useful for the query (up to 5).',
+  `Return a JSON object {"selected":[<number>, ...]} with the numbers of memories that are clearly useful for the query (up to ${cap}).`,
   "Use the leading #number of the line, not the path: if line #7 matches, return 7.",
   "Only include memories you are certain will be helpful based on the name and description. If unsure, leave it out.",
   "Be especially conservative with [user] and [project] overview memories: match on what the query IS ABOUT, not on surface keyword overlap.",
   "Do not select memories that were already recalled earlier in this conversation.",
   "Output JSON only, no prose.",
-].join("\n");
+  ].join("\n");
+}
 
 const RECALL_INSTRUCTION =
   "Retrieved for possible relevance — use only if it actually applies to what the user asked.";
@@ -6818,27 +6845,55 @@ function buildRecallText(picked, nowMs, budget, perFileCap) {
 function recallSelectionOf(raw) {
   const parsed = jsonObjectOf(raw);
   if (parsed) {
-    const list = Array.isArray(parsed.selected)
-      ? parsed.selected
-      : Array.isArray(parsed.selected_memories)
-        ? parsed.selected_memories
-        : null;
+    // 容忍模型把单个值写成标量；两个键同时出现时优先非空的（空数组 = 明确「都不要」，
+    // 但另一键里有内容说明它确实选了，不能因为键序把选择吞掉）。
+    const asList = (v) => (Array.isArray(v) ? v : v === undefined || v === null || v === "" ? null : [v]);
+    const a = asList(parsed.selected);
+    const b = asList(parsed.selected_memories);
+    const list = a && a.length ? a : b && b.length ? b : a || b;
     return list ? { ok: true, tokens: list } : { ok: false, tokens: [] };
   }
   const s = String(raw || "");
   const at = s.search(/"(?:selected|selected_memories)"\s*:\s*\[/);
   if (at < 0) return { ok: false, tokens: [] };
-  const body = s.slice(at).replace(/^[^[]*\[/, "");
-  // 只认完整元素：数组已闭合时取括号内，否则只取最后一个逗号之前的部分。
-  // 截断在数字/字符串中间（"1" 原本可能是 17、"net" 原本是 net-tools.md）时宁可丢掉：
-  // 指错记忆比少注入一条更糟。
-  const close = body.indexOf("]");
-  const keepTo = close >= 0 ? close : body.lastIndexOf(",");
-  if (keepTo < 0) return { ok: false, tokens: [] };
+  // 逐字符扫描，区分「字符串内」与「数组结构」：
+  // - 字符串里的 `]` 不能当成数组闭合（否则 `{"selected_memories":["build2],` 会捞出错的名字）；
+  // - 数字必须被逗号/右括号/空白完整收尾，截断在数字中间不采信；
+  // - 字符串必须闭合成对，截断在字符串中间不采信。
   const tokens = [];
-  const safe = body.slice(0, keepTo);
-  const re = /"((?:[^"\\]|\\.)*)"|(-?\d+)/g;
-  for (let m; (m = re.exec(safe)); ) tokens.push(m[1] !== undefined ? m[1] : Number(m[2]));
+  let inStr = false;
+  let esc = false;
+  let buf = "";
+  for (let i = s.indexOf("[", at) + 1; i > 0 && i < s.length; i++) {
+    const ch = s[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === "\\") esc = true;
+      else if (ch === '"') {
+        inStr = false;
+        tokens.push(buf);
+        buf = "";
+      } else buf += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      buf = "";
+      continue;
+    }
+    if (ch === "]") break;
+    if (ch === "," || /\s/.test(ch)) continue;
+    if (/[-0-9]/.test(ch)) {
+      let j = i;
+      let num = "";
+      while (j < s.length && /[-0-9]/.test(s[j])) num += s[j++];
+      // 末尾没有分隔符 = 数字可能被截断（"1" 原本可能是 17），宁可不采信。
+      if (/^-?\d+$/.test(num) && j < s.length && /[,\]\s]/.test(s[j])) tokens.push(Number(num));
+      i = j - 1;
+      continue;
+    }
+    break; // 非预期字符：停止，绝不猜
+  }
   return { ok: false, tokens };
 }
 
@@ -6871,10 +6926,18 @@ function recallPicker(items, c) {
     const seen = new Set();
     for (const token of tokens) {
       let it;
-      const raw = String(token ?? "").trim();
-      const n = typeof token === "number" ? token : /^#?\d+$/.test(raw) ? Number(raw.replace("#", "")) : NaN;
-      if (Number.isFinite(n)) it = n >= 1 && n <= items.length ? items[n - 1] : undefined;
-      else it = byKey.get(raw.replace(/^\.\//, "").toLowerCase());
+      if (typeof token === "number") {
+        it = Number.isInteger(token) && token >= 1 && token <= items.length ? items[token - 1] : undefined;
+      } else {
+        // 字符串一律先按名字/键解析：纯数字的字符串可能是**文件名**（`2024.md`），
+        // 不能直接当行号；只有查不到时才退回「#n 被模型写成字符串」的容忍路径。
+        const raw = String(token ?? "").trim().replace(/^\.\//, "");
+        it = byKey.get(raw.toLowerCase());
+        if (!it && /^#?\d+$/.test(raw)) {
+          const n = Number(raw.replace("#", ""));
+          it = n >= 1 && n <= items.length ? items[n - 1] : undefined;
+        }
+      }
       if (!it || seen.has(it.file)) continue;
       seen.add(it.file);
       out.push(it);
@@ -6886,24 +6949,34 @@ function recallPicker(items, c) {
 
 // 序号回答约 10–30 token；800 是给思考型模型留的余量（预算与 reasoning 共用）。
 const RECALL_SELECTOR_MAX_TOKENS = 800;
+const RECALL_QUERY_MAX_CHARS = 2000;
 
-async function pickRecallWithLlm(ctx, c, selection, items, query, signal) {
-  const manifest = items.map((it, i) => recallManifestLine(it, i + 1)).join("\n");
+async function pickRecallWithLlm(ctx, c, selection, items, query, signal, manifestText) {
+  // 清单只渲染一次：runRecall 里为预算算过行，再在这里重排会形成「两处渲染 + 位置型编号」
+  // 的结构性耦合，任一侧加过滤就会错位。
+  const manifest = typeof manifestText === "string" ? manifestText : items.map((it, i) => recallManifestLine(it, i + 1)).join("\n");
   const pick = recallPicker(items, c);
-  const ask = (maxTokens) =>
-    streamLlmText(
+  // 超长输入（整段粘贴）不进选择器：清单已经很长，query 没必要整段外发/计费。
+  const askQuery = String(query || "").slice(0, RECALL_QUERY_MAX_CHARS);
+  // 两次尝试共享一个总时限：重试不能把 autoRecallTimeoutMs 变成 2 倍。
+  const totalMs = Math.max(1000, Number(c.autoRecallTimeoutMs) || 20000);
+  const startedAt = Date.now();
+  const ask = (maxTokens) => {
+    const left = totalMs - (Date.now() - startedAt);
+    if (left < 500) throw new Error("recall selector deadline exceeded");
+    return streamLlmText(
       ctx,
       {
         provider: selection.provider,
         model: selection.model,
-        system: RECALL_SELECTOR_SYSTEM,
+        system: recallSelectorSystem(c.autoRecallMaxFiles),
         messages: [
           {
             role: "user",
             content: [
               {
                 type: "text",
-                text: `Available memories:\n${manifest}\n\nSelect memories relevant to:\n${query}`,
+                text: `Available memories:\n${manifest}\n\nSelect memories relevant to:\n${askQuery}`,
               },
             ],
           },
@@ -6911,23 +6984,27 @@ async function pickRecallWithLlm(ctx, c, selection, items, query, signal) {
         maxTokens,
         temperature: 0,
       },
-      c.autoRecallTimeoutMs,
+      left,
       signal,
     );
+  };
   for (let attempt = 0; attempt < 2; attempt++) {
     let raw = "";
     try {
       raw = await ask(RECALL_SELECTOR_MAX_TOKENS * (attempt + 1));
     } catch (error) {
       if (signal?.aborted) throw error;
-      // finish=max-tokens：预算被 reasoning/啰嗦吃光。先看截断正文里有没有抢救出完整选择，
-      // 有就直接用（省一次调用），没有才用双倍预算重试一次；其它错误直接抛给关键词兜底。
+      // 只有 max-tokens（预算被 reasoning/啰嗦吃光）才值得抢救与重试；
+      // aborted/error 的 partial 只是失败调用的残片，采信它等于把失败当成功。
+      const tooLong = /max-tokens/.test(String(error?.message || ""));
+      if (!tooLong) throw error;
       const partial = recallSelectionOf(error?.partial || "");
-      if (partial.ok || partial.tokens.length) {
+      if (partial.tokens.length) {
         debugLog("auto recall selector salvaged on error", { tokens: partial.tokens.length });
         return pick(partial.tokens);
       }
-      if (!/max-tokens/.test(String(error?.message || "")) || attempt === 1) throw error;
+      // partial 是完整的空数组也不当「明确都不要」：这次调用本身失败了。
+      if (attempt === 1) throw error;
       debugLog("auto recall selector retry", { maxTokens: RECALL_SELECTOR_MAX_TOKENS * 2 });
       continue;
     }
@@ -6960,20 +7037,46 @@ function registerAutoRecall(ctx, readCfg) {
   const states = new Map();
   const stateOf = (sid) => {
     let st = states.get(sid);
-    if (!st) {
-      st = {
-        turn: 0,
-        recalled: new Set(),
-        chars: 0,
-        inflight: null,
-        pendingIds: new Set(),
-        items: null,
-        itemsAt: 0,
-        itemsKey: "",
-        gen: undefined,
-      };
+    if (st) {
+      // 命中即移到队尾（LRU）：否则 FIFO 会先淘汰长期活跃的会话，连带丢掉 pendingIds
+      //（撤回能力）与 recalled/chars（重复注入、绕过预算）。
+      states.delete(sid);
       states.set(sid, st);
-      while (states.size > 16) states.delete(states.keys().next().value);
+      return st;
+    }
+    st = {
+      turn: 0,
+      recalled: new Set(),
+      chars: 0,
+      inflight: null,
+      pendingIds: new Map(), // id → 该消息注入的 pathKey[]，撤回时可回滚 recalled
+      items: null,
+      itemsAt: 0,
+      itemsKey: "",
+      gen: undefined,
+    };
+    states.set(sid, st);
+    while (states.size > 16) {
+      // 优先淘汰既没有在途选择器、也没有待撤回消息的；
+      // 全是活跃的才退化成最旧淘汰（不能无限增长）。
+      let victim;
+      for (const [key, s] of states) {
+        if (key === sid) continue;
+        if (!s.inflight && s.pendingIds.size === 0) {
+          victim = key;
+          break;
+        }
+      }
+      if (victim === undefined) {
+        for (const key of states.keys()) {
+          if (key !== sid) {
+            victim = key;
+            break;
+          }
+        }
+      }
+      if (victim === undefined) break;
+      states.delete(victim);
     }
     return st;
   };
@@ -6986,7 +7089,7 @@ function registerAutoRecall(ctx, readCfg) {
   };
   const sidOf = (session) => String(session?.header?.id ?? session?.header?.sessionId ?? "");
 
-  const inject = (agent, st, text) => {
+  const inject = (agent, st, text, files) => {
     if (typeof agent?.inbox?.prepend !== "function") return false;
     // 与 createUserMessage 一样冻结：inbox/session 之后会把它当不可变消息保存。
     const block = Object.freeze({ type: "text", text });
@@ -7000,9 +7103,40 @@ function registerAutoRecall(ctx, readCfg) {
       source: Object.freeze({ kind: "runtime-context", form: "recall" }),
     });
     agent.inbox.prepend("next-step", message);
-    st.pendingIds.add(message.id);
+    // 记下 chars：撤回时要连预算一起回滚，否则「注入-撤回」反复几次就把会话预算耗光，
+    // 而模型一个字都没看到。
+    st.pendingIds.set(message.id, { files: Array.isArray(files) ? files : [], chars: String(text || "").length });
     return true;
   };
+
+  // 撤回一条未领取的召回：把文件放回 recalled、预算退回。
+  const undoPending = (st, entry) => {
+    for (const f of entry?.files || []) st.recalled.delete(f);
+    const n = Number(entry?.chars) || 0;
+    if (n > 0) st.chars = Math.max(0, st.chars - n);
+  };
+
+  // 关掉召回时：撤掉已排队但未被领取的消息，并把它们从 recalled 里放回去
+  //（模型没看到 ≠ 已召回；否则这些文件在本会话里永远不会再被召回）。
+  const dropPending = () => {
+    for (const [sid, st] of states) {
+      if (!st.pendingIds.size) continue;
+      const agent = agentFor(sid);
+      const canRemove = typeof agent?.inbox?.remove === "function";
+      if (canRemove) {
+        for (const [id, entry] of st.pendingIds) {
+          try {
+            agent.inbox.remove(id);
+            undoPending(st, entry);
+          } catch {
+            /* 删不掉就保留 recalled/预算，避免下一轮重复注入 */
+          }
+        }
+      }
+      st.pendingIds.clear();
+    }
+  };
+  recallIdleCleanups.add(dropPending);
 
   const agentFor = (sid) => {
     const svc = agentsOf();
@@ -7016,10 +7150,20 @@ function registerAutoRecall(ctx, readCfg) {
     const c = readCfg();
     if (!c.enabled || !c.autoRecall) return;
     if (isSubagentSession(session)) return;
-    if (c.autoRecallTotalChars > 0 && st.chars >= c.autoRecallTotalChars) return;
+    // 剩余空间不足 80 字符时 buildRecallText 必然 break：这里提前退出，
+    // 否则每个输入都会付费调一次选择器却永远注入不了（预算死区）。
+    if (c.autoRecallTotalChars > 0 && st.chars >= c.autoRecallTotalChars - 80) return;
     // 清单缓存 60s：collect() 会读所有记忆正文；同一会话连续对话里没必要每轮重扫。
-    // cwd / 外部根变化立即失效；60s 内新建的记忆仍可由检查器下一轮看到。
-    const scopeKey = `${session?.header?.cwd || ""}|${(c.extraReadRoots || []).map((x) => x.root).join("~")}`;
+    // key 用**解析后的实际目录**（含 external 根、fallback、ancestor 结果），而不是原始配置字段：
+    // 热更 config 里的 cwd/identity/injectProject 等都会改变真实读取范围，必须让缓存失效。
+    let scopeKey;
+    try {
+      scopeKey = readScopes(c, session?.header?.cwd)
+        .map((s) => `${s.scope}:${pathKey(s.dir)}`)
+        .join("|");
+    } catch {
+      scopeKey = `${session?.header?.cwd || ""}|${(c.extraReadRoots || []).map((x) => x.root).join("~")}`;
+    }
     const nowMs = Date.now();
     if (!st.items || st.itemsKey !== scopeKey || nowMs - st.itemsAt > 60000) {
       st.items = collect(c.memoriesRoot, session?.header?.cwd, c).filter((it) => it.body || it.description);
@@ -7036,15 +7180,25 @@ function registerAutoRecall(ctx, readCfg) {
     const sorted = [...fresh].sort((a, b) => (Number(b.mtimeMs) || 0) - (Number(a.mtimeMs) || 0));
     const manifestCap = c.autoRecallManifestChars > 0 ? c.autoRecallManifestChars : 0;
     const manifestItems = [];
+    const manifestLines = [];
     let manifestUsed = 0;
     for (const it of sorted) {
       if (manifestItems.length >= 200) break;
       const line = recallManifestLine(it, manifestItems.length + 1);
       if (manifestCap && manifestUsed + line.length + 1 > manifestCap) break;
       manifestItems.push(it);
+      manifestLines.push(line);
       manifestUsed += line.length + 1;
     }
-    if (!manifestItems.length) return;
+    if (!manifestItems.length) {
+      // 预算小到一行都装不下（例如误把 manifestChars 调到 100）：至少保留最新一条，
+      // 否则选择器和关键词兜底都看不到任何条目，等于把功能静默关死。
+      const line = recallManifestLine(sorted[0], 1);
+      manifestItems.push(sorted[0]);
+      manifestLines.push(line);
+      debugLog("auto recall manifest cap too small", { cap: manifestCap, line: line.length });
+    }
+    const manifestText = manifestLines.join("\n");
     const selection =
       c.autoRecallProvider && c.autoRecallModel
         ? { provider: c.autoRecallProvider, model: c.autoRecallModel }
@@ -7059,7 +7213,7 @@ function registerAutoRecall(ctx, readCfg) {
       try {
         if (selection?.provider && selection?.model && typeof ctx.llm?.stream === "function") {
           try {
-            picked = await pickRecallWithLlm(ctx, c, selection, manifestItems, query, ac.signal);
+            picked = await pickRecallWithLlm(ctx, c, selection, manifestItems, query, ac.signal, manifestText);
           } catch (error) {
             debugLog("auto recall selector failed", String(error?.message || error));
             if (ac.signal.aborted) return;
@@ -7075,6 +7229,14 @@ function registerAutoRecall(ctx, readCfg) {
         // 注入前复查：开关可能在这几秒内被关掉；回合可能已经结束/换轮。
         const live = readCfg();
         if (!live.enabled || !live.autoRecall) return;
+        // readCfg 的跨进程刷新有 1s 节流；注入是唯一会写进上下文的地方，这里直读一次
+        // 设置文件，另一进程刚关掉时不至于再审进一条召回。
+        try {
+          const disk = readSettingsState(live);
+          if (disk.enabled === false || disk.autoRecall === false) return;
+        } catch {
+          /* 读不了就按进程内状态走 */
+        }
         if (st.inflight !== ac) return;
         if (st.turn !== turn) return;
         const liveAgent = agentFor(sidOf(session));
@@ -7083,15 +7245,20 @@ function registerAutoRecall(ctx, readCfg) {
         const budget = live.autoRecallTotalChars > 0 ? live.autoRecallTotalChars - st.chars : 0;
         const { text, used } = buildRecallText(picked, Date.now(), budget, live.autoRecallPerFileChars);
         if (!text || !used.length) return;
-        if (!inject(liveAgent, st, text)) return;
-        for (const { it } of used) st.recalled.add(pathKey(it.file));
+        const files = used.map(({ it }) => pathKey(it.file));
+        if (!inject(liveAgent, st, text, files)) return;
+        for (const f of files) st.recalled.add(f);
         st.chars += text.length;
         debugLog("auto recall injected", { files: used.map((x) => x.it.rel), chars: text.length });
       } finally {
         if (st.inflight === ac) st.inflight = null;
         activeRecallAborts.delete(ac);
       }
-    })();
+    })().catch((error) => {
+      // 注入阶段任何抛错（inbox 已关闭、agent 被 dispose、宿主 agents.get 抛错）都不能
+      // 变成 unhandled rejection：Node 直接退出、Electron 主进程会留一条拒绝。
+      debugLog("auto recall failed", String(error?.message || error));
+    });
   };
 
   ctx.on("session/event", (session, event) => {
@@ -7099,6 +7266,8 @@ function registerAutoRecall(ctx, readCfg) {
       const type = String(event?.type || "");
       const sid = sidOf(session);
       if (!sid) return;
+      // 子代理会话不召回，也不该占用 16 个状态槽（否则会把活跃主会话挤出去）。
+      if (isSubagentSession(session)) return;
       const st = stateOf(sid);
       // compaction 会换 contentGeneration：旧召回正文已被摘要遮蔽，允许重新召回；
       // 字符预算不重置（成本保护优先，宁可少召回也不再重复烧一轮）。
@@ -7106,7 +7275,8 @@ function registerAutoRecall(ctx, readCfg) {
       if (st.gen !== undefined && st.gen !== gen) st.recalled.clear();
       st.gen = gen;
       if (type === "turn/start") {
-        st.turn = Number(event.data?.turn) || st.turn;
+        const t = Number(event.data?.turn);
+        if (Number.isFinite(t)) st.turn = t;
         return;
       }
       if (type !== "user/message") return;
@@ -7119,7 +7289,8 @@ function registerAutoRecall(ctx, readCfg) {
       if (text.length < (c.autoRecallMinChars || 2)) return;
       if (text.startsWith("/")) return; // 斜杠命令不是查询
       if (text.startsWith("<system-reminder")) return;
-      st.turn = Number(event.data?.turn) || st.turn;
+      const t = Number(event.data?.turn);
+      if (Number.isFinite(t)) st.turn = t;
       const turn = st.turn;
       const agent = agentFor(sid);
       if (!agent) return;
@@ -7150,11 +7321,13 @@ function registerAutoRecall(ctx, readCfg) {
         st.inflight = null;
       }
       if (st.pendingIds.size && typeof agent?.inbox?.remove === "function") {
-        for (const id of st.pendingIds) {
+        for (const [id, entry] of st.pendingIds) {
           try {
             agent.inbox.remove(id);
+            // 撤回成功 = 模型从未看到这条召回：文件放回 recalled、预算退回。
+            undoPending(st, entry);
           } catch {
-            /* noop */
+            /* 删不掉就保留 recalled/预算，避免下一轮重复注入 */
           }
         }
         st.pendingIds.clear();
@@ -7946,8 +8119,11 @@ export function apply(ctx, config) {
   };
   const stateSig = () => {
     try {
-      const st = lstatSync(settingsPathNow());
-      return `${st.mtimeMs}:${st.size}`;
+      const file = settingsPathNow();
+      const st = lstatSync(file);
+      if (!st.isFile()) return `${st.mtimeMs}:${st.size}`;
+      // 内容也进签名：两个字段同时翻转时 size 可能不变，同一 mtime 刻度下会漏检。
+      return `${st.mtimeMs}:${st.size}:${readFileSync(file, "utf8")}`;
     } catch {
       return "";
     }
@@ -8005,8 +8181,12 @@ export function apply(ctx, config) {
     const c = normCfg(config);
     c.configEnabled = c.enabled;
     if (toggle.enabled === false) c.enabled = false;
-    c.configAutoRecall = c.autoRecall;
-    if (toggle.autoRecall === false) c.autoRecall = false;
+    // profile **显式**写 autoRecall:false 才是硬关闭。没写时 configAutoRecall 为 null
+    //（快照里按「未被 profile 压着」展示），设置页的偏好才能把默认 false 打开。
+    const profileRecall = explicitBool(config?.autoRecall);
+    c.configAutoRecall = profileRecall;
+    if (profileRecall === false) c.autoRecall = false;
+    else if (typeof toggle.autoRecall === "boolean") c.autoRecall = toggle.autoRecall;
     return c;
   };
   // sessionLog 创建时要读持久化游标：这里记下本 profile 的状态文件路径。

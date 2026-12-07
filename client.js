@@ -450,11 +450,16 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => { load('reset') }, [])
 
+      // 开关位置显示「已保存的偏好」（有就优先）：profile 压着时用有效值会让开关
+      // 永远回不到用户的选择（点一下又发同一个值）。
+      const enabledChecked = view !== null && (typeof view.stateEnabled === 'boolean' ? view.stateEnabled : view.enabled === true)
+      const recallChecked = view !== null && (typeof view.stateAutoRecall === 'boolean' ? view.stateAutoRecall : view.autoRecall === true)
+
       const toggle = () => {
         if (pending || view === null || view.configEnabled === false) return
         // 开关也占用同一个请求代际：在途的刷新/加载更多返回后不能再覆盖开关状态。
         const id = (reqRef.current += 1)
-        const next = view.enabled !== true
+        const next = !enabledChecked
         setPending(true)
         setSaved(false)
         setFailure('')
@@ -479,7 +484,9 @@ window.__ModuleLoader__.load({
       const toggleRecall = () => {
         if (pending || view === null || view.configAutoRecall === false) return
         const id = (reqRef.current += 1)
-        const next = view.autoRecall !== true
+        // 以「已保存的偏好」为基准：profile 硬关时偏好仍可能是 true，用有效值会永远点不回来。
+        const current = typeof view.stateAutoRecall === 'boolean' ? view.stateAutoRecall : view.autoRecall === true
+        const next = !current
         setPending(true)
         setSaved(false)
         setFailure('')
@@ -585,7 +592,7 @@ window.__ModuleLoader__.load({
               key: 'switch',
               type: 'button',
               role: 'switch',
-              'aria-checked': view.enabled === true ? 'true' : 'false',
+              'aria-checked': enabledChecked ? 'true' : 'false',
               'aria-label': t('toggle.label'),
               className: 'dsh-zmem-switch',
               disabled: pending || view.configEnabled === false,
@@ -612,7 +619,7 @@ window.__ModuleLoader__.load({
               key: 'switch',
               type: 'button',
               role: 'switch',
-              'aria-checked': view.autoRecall === true ? 'true' : 'false',
+              'aria-checked': recallChecked ? 'true' : 'false',
               'aria-label': t('recall.label'),
               className: 'dsh-zmem-switch',
               // 主开关关闭时仍允许保存偏好（重新打开记忆后生效）；只有 profile 硬关才禁用。

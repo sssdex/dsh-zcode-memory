@@ -29,7 +29,7 @@
 | 当前日期 | ✅ | 注入段带本地日期（`今天是 YYYY-MM-DD`），保存记忆时相对时间可正确换算；2026-12-05 实跑发现并修复 |
 | 自动抽取 | ✅ 后台 | v0.5：对齐 ZCode `memoryExtractionScheduler`，`agent/turn-stopping` 后调度一次 `ctx.llm` 抽取（默认开）；跳过 direct-memory-write / 用户文本过短 / 子代理 / 无 cwd |
 | 主动记忆 | ✅ 默认关 | 旧版 `tools/post-execute` 提示，v0.5 起默认关闭；开启时用 `source.kind=zcode-memory` + `form=notice`，DSH 渲染为 context 行而非用户气泡 |
-| 设置 UI | ❌ | DSH 只从原生 Schemastery `Config` 自动生成表单，零依赖插件无法导出；只能改 profile config |
+| 设置 UI | ✅（v1.3.0 起） | 当时（v0.5）判定只能改 profile；后由 `settings.section` + `client.js` 补上开关/清单页，Config 其余项仍改 profile |
 | 语义检索 | ❌ | 关键词 + 同义词，不是向量；主通路是"索引标题 → memory_read"，口语直查靠模型改写查询兜底 |
 | 会话去重 | ❌ | 同一 query 可重复召回（结果确定但费 token） |
 
@@ -1236,7 +1236,7 @@ P2 快修：read/recall 可写主根优先（recall 在 pick 前折叠）、fall
 - 会话内后台新抽取的记忆不进索引，正文仍可 `memory_read`/`recall`/`list`；下个会话或 compaction 可见。要旧行为设 `indexRefresh: "change"`。
 - 模型直写记忆文件（`write`/`edit`/`apply_patch`）**会**重读——它写进去的东西本会话就该看得见。
 - `tests/prompt-split.mjs` 第 2 例从「append 后必须刷新」改为「append 后必须**不**刷新」，规则段逐字符不变仍断言。
-- 新增 `tests/index-freeze.mjs`（6 组 / 27 条断言）。`npm test` 29 套全绿。
+- 新增 `tests/index-freeze.mjs`（6 组 / 27 条断言）。`npm test` 30 套全绿。
 
 **收益口径（2026-12-07 复核后更正）**
 
@@ -1266,7 +1266,7 @@ P2 快修：read/recall 可写主根优先（recall 在 pick 前折叠）、fall
 
 - 触发：`session/event` → `user/message` 且 `source.kind === "user"`。跳过：总开关/`autoRecall` 关、子代理、无 sid、文本 < `autoRecallMinChars`、`/` 开头、`<system-reminder>`、预算耗尽、索引为空、拿不到 agent。
 - 清单：`collect()` → 按 mtime 倒序前 200 条；行格式对齐 ZCode `zCe`（`- [type] rel (ISO): desc`）。
-- 选择器：`streamLlmText`（已有超时/abort 包装），system 要求只回 `{"selected_memories":[...]}`；按 rel/name/name.md/basename 映射；失败/超时退回 `pick()` 关键词。
+- 选择器：`streamLlmText`（已有超时/abort 包装），system 要求只回 `{"selected_memories":[...]}`；按 rel/name/name.md/basename 映射；失败/超时退回 `pick()` 关键词。（v1.4.2 起主格式改为行号 `{"selected":[n]}`，旧键仍兼容；见 §36）
 - 注入：手工构造 `{ id: randomUUID(), role:"user", content:[{type:"text",text}], source:{kind:"runtime-context", form:"recall"} }`，`agent.inbox.prepend("next-step", message)`。零依赖下不能 import `createUserMessage`；`runtime-context` + `recall` 在 DSH `MessageSourceMap`/`ContextFormed` 里是声明过的形状，UI 走 `contextProducer` 的 inject 分支，抽取器按 `source.kind === "user"` 过滤时不会把它当真人输入。
 - 时机：选择器在后台跑；完成时复查开关、`st.turn`、`agent` 同一实例、`agent.status !== "idle"`。因此**单步回答的回合通常来不及用上召回**——与 ZCode 相同（它也是下一步才消费 prefetch）。
 - 生命周期：`agent/turn-stopping` abort 在途选择器并 `inbox.remove` 尚未领取的消息（避免漏到下一轮）；`agent/inbox/claimed` 清 pending id；每会话状态（已召回路径集合、累计字符、inflight、pendingIds）上限 16 个会话。
@@ -1323,3 +1323,38 @@ v1.4.0 的选择器让模型**抄唯一键**（`main:project:net-tools.md`），
 - 测试：`tests/auto-recall.mjs` 新增 L（行号命中 + 越界不猜）、M（partial 抢救不重试）、N（无 partial 双倍重试）、O（数字中间截断不猜）4 组，共 15 组；`npm test` 29 套全绿。
 - 版本 1.4.2，`RELEASE-NOTES-v1.4.2.md`；README 机制/成本段补行号口径与「极端情况每轮最多两次调用」。
 - 已知未做（本轮刻意）：清单输入侧的 provider 前缀缓存优化（按 key 稳定排序 + 已召回条目不删行），前提是确认网关透传 cache 指标。
+
+## 37. v1.4.3：三路独立审查后的收口（2026-12-07）
+
+三个只读审查子代理分别看「选择器路径」「设置/生命周期」「文档一致性 + 测试缺口」。确认并修复：
+
+**设置与持久化**
+
+- profile **未写** `autoRecall` 被误判成硬关闭：`readCfg` 原来用 `normCfg` 后的值，而 `DEFAULTS.autoRecall=false` → `configAutoRecall` 恒 false，设置页禁用且偏好传不进。改为 `explicitBool(config.autoRecall)`（null=没写）。
+- `writeSettingsState` 读旧文件失败时只写本次字段 → 另一字段消失、读回 null → 关闭被静默回滚。改为缺失字段用当前有效值补齐（`fallback` 参数），POST 单点更新。
+- 客户端两个开关的 `aria-checked`/下一次写入改用「已保存偏好」（`stateEnabled/stateAutoRecall ?? 有效值`），profile 压着时也能点回自己的选择。
+- `stateSig` 加入文件内容（同 mtime/同长度的双字段翻转不再漏检）；注入前直读一次设置文件；关闭时 `abortActiveRecalls` 顺带撤排队消息（`recallIdleCleanups`）。
+
+**自动召回**
+
+- 异步 IIFE 补 `.catch`：注入阶段抛错（inbox 关闭/agent dispose）不再变成 unhandled rejection（实测 Node 会 EXIT=1）。
+- `recallSelectionOf` 的半截 JSON 抢救改为状态机扫描：区分字符串内外，字符串必须闭合、数字必须被 `,`/`]`/空白收尾；`{"selected_memories":["build2],` 不再捞出 `build2`。
+- 只对 `finish=max-tokens` 抢救/重试；失败调用的 partial 与「空数组 partial」不再被当成明确选择；两次尝试共享 `autoRecallTimeoutMs` 总时限。
+- 清单一行为空时强行保留最新一条（预算配太小不再把功能静默关死）；`chars >= total-80` 直接跳过（预算死区不再每轮白调选择器）。
+- `pendingIds` 改 `Map<id,{files,chars}>`：撤回未领取消息时回滚 `recalled` **与** `chars`。
+- 字符串 token 先按名字/键解析，纯数字文件名（`2024.md`）不会被当成行号；`selected` 标量自动包数组、与 `selected_memories` 并存时优先非空。
+- query 截 2000 字符再进选择器；system 的 "up to N" 跟随 `autoRecallMaxFiles`。
+- 16 槽状态表改 LRU 并跳过 `inflight`/`pendingIds` 非空项；子代理会话不再建状态。
+
+**文档/测试**
+
+- 隐私口径补「本轮用户输入（query）也会发给选择器路由」；删除「无设置页/无内嵌 GUI」两条过期结论；`extraReadRoots` 消费方补自动召回；`dsh-llm` 依赖说明补选择器；套数 29→30。
+- `tests/auto-recall.mjs` 15→23 组：新增 P（profile 默认 + 坏文件）、Q（撤回回滚 recalled）、R（关闭撤排队）、S（字符串内 `]`）、T（超小清单）、U（纯数字名）、V（失败 partial 不采信）、W（撤回回滚预算）；M/N/O 改为真实 `streamLlmTurn` 的 finish 路径；E 补「非 max-tokens 不重试」，H 补「空数组不兜底」，L 越界用例改用可被关键词命中的查询。
+- `npm test` 30 套全绿；版本 1.4.3，`RELEASE-NOTES-v1.4.3.md`。
+
+**已知未做（有意）**
+
+- `ctx.llm.stream` 未显式传 `reasoningEffort`（宿主 schema 支持但各 provider 行为未验证，写错参数风险大于收益）；README 只建议选择器配非思考模型。
+- `activeRecallAborts` / `recallIdleCleanups` 仍是模块级集合，多 profile 实例会互相 abort/清理；未引入实例级注册表。
+- `_extract-state.json` 在关闭态仍按回合写游标（P3 旧取舍），未加节流。
+- 清单输入侧的前缀缓存稳定化仍未做（需先确认网关透传 cache 指标）。
