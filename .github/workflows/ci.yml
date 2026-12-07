@@ -39,7 +39,7 @@ jobs:
           node-version: ${{ matrix.node }}
       - name: 零依赖 / 语法守卫
         run: node tools/check.mjs
-      - name: 30 套测试
+      - name: 31 套测试
         run: npm test
       - name: npm 包内容审计
         run: npm pack --dry-run

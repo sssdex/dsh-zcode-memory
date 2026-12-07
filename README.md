@@ -6,7 +6,7 @@
 
 在 DeepSeek Harness 里**读写** ZCode / WorkBuddy 的文件式长期记忆（零依赖、无构建）。
 
-> v1.5.0：单文件拆成 `lib/` 多模块（零依赖不变）、GitHub Actions CI（Node 20/22/24 × Linux/Windows + c8 覆盖率）、索引行按原生「约 200 字符」封顶、自动召回新增 `keyword` 选择器模式与命中计数。旧版变更见 [docs/VERIFICATION.md](https://github.com/sssdex/dsh-zcode-memory/blob/main/docs/VERIFICATION.md)。
+> v1.6.0：新增 **MCP stdio 服务器**（`mcp.mjs`，同一引擎给 ZCode/Claude Desktop 用）；v1.5.0：单文件拆成 `lib/` 多模块（零依赖不变）、GitHub Actions CI（Node 20/22/24 × Linux/Windows + c8 覆盖率）、索引行按原生「约 200 字符」封顶、自动召回新增 `keyword` 选择器模式与命中计数。旧版变更见 [docs/VERIFICATION.md](https://github.com/sssdex/dsh-zcode-memory/blob/main/docs/VERIFICATION.md)。
 
 
 ## 快速开始
@@ -70,6 +70,36 @@ dsh plugin --profile <profile> add D:/DeepSeek-Workspace/dsh-zcode-memory
 | `memory_list` | 列出当前 workspace 可见记忆 |
 | `memory_status` | 结构化目录（`dir`/`scope`/`readOnly`/`external`/`fallback`/`anchor`）、文件数、索引行、断链 |
 | `memory_reindex` | 索引自愈：补缺行、删悬空行、报近重复（默认 dry-run） |
+
+## MCP 服务器
+
+同一套记忆引擎也能作为 **MCP stdio 服务器**跑，不依赖 DSH（v1.6.0）：
+
+```bash
+# 仓库内直接跑
+node mcp.mjs --root D:/DeepSeek-DSH/memories --cwd D:/zcode文件
+
+# 或从 npm（bin: dsh-zcode-memory-mcp）
+npx -y dsh-zcode-memory-mcp --root D:/DeepSeek-DSH/memories --cwd D:/zcode文件
+```
+
+- 工具与插件完全一致：`memory_read / memory_recall / memory_save / memory_update / memory_delete / memory_list / memory_status / memory_reindex`；
+- 另把各 scope 的 `MEMORY.md` 暴露为 `memory://<scope>/MEMORY.md` 资源（`resources/list` / `resources/read`）；
+- `--extra-root <dir>` 挂额外只读根（可重复，或 `ZCODE_MEMORY_EXTRA_ROOTS` 传 JSON 数组）；`--fallback-cwd <dir>` 只读回退工作区；`--read-only` 关闭写入；`--global` 开启 global scope；
+- 环境变量：`ZCODE_MEMORY_ROOT` / `ZCODE_MEMORY_CWD` / `ZCODE_MEMORY_FALLBACK_CWD` / `ZCODE_MEMORY_READ_ONLY=1`。
+
+ZCode（`~/.zcode/cli/config.json` 的 `mcp.servers`）：
+
+```json
+{
+  "zcode-memory": {
+    "command": "node",
+    "args": ["D:/DeepSeek-Workspace/dsh-zcode-memory/mcp.mjs", "--root", "D:/DeepSeek-DSH/memories", "--cwd", "D:/zcode文件"]
+  }
+}
+```
+
+Claude Desktop / Cursor 等客户端把 `command` 换成 `npx`、`args` 换成 `["-y", "dsh-zcode-memory-mcp", "--root", "...", "--cwd", "..."]` 即可。MCP 进程不做后台抽取/召回（没有宿主 LLM 路由），只响应显式工具调用。
 
 ## 命令
 

@@ -27,6 +27,7 @@ function walk(dir, out = []) {
 
 const runtimeFiles = [
   join(root, "index.js"),
+  join(root, "mcp.mjs"),
   join(root, "client.js"),
   ...walk(join(root, "lib")),
 ];
@@ -56,6 +57,7 @@ for (const file of runtimeFiles) {
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 const files = new Set(pkg.files || []);
 ok(files.has("index.js"), "package.json files 缺少 index.js");
+ok(files.has("mcp.mjs"), "package.json files 缺少 mcp.mjs（MCP 服务器不会进 npm 包）");
 ok(files.has("lib"), "package.json files 缺少 lib（拆分后的模块不会进 npm 包）");
 ok(files.has("client.js"), "package.json files 缺少 client.js");
 for (const f of ["index.js", "client.js"]) {

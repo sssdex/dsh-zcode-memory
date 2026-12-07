@@ -1376,3 +1376,13 @@ v1.4.0 的选择器让模型**抄唯一键**（`main:project:net-tools.md`），
 - **跨模块可变绑定必须放容器**：ESM 导入绑定只读，`sandboxHooks.grant/refresh`、`runtimeState.fileHint` 就是为此改的；新增跨模块可变状态照这个做。
 - 拆分由 AST 脚本按顶层声明生成（acorn + eslint-scope），不是手工搬：注释/空行随声明走；模板字符串里的假声明（viewer 内联 JS）不会被误拆。
 - 测试/CI：`npm run check` 拒绝裸包名 import；`npm run coverage` 本地跑 c8；CI 另跑 `npm pack --dry-run` 审计发布内容。
+
+## 39. v1.6.0：MCP stdio 服务器（2026-12-07）
+
+- `mcp.mjs`：用 `plugin.apply(mockCtx, cfg)` 捕获插件注册的工具，再以 MCP `tools/call` 转发——**同一份实现**，不复制写/读逻辑；mock 宿主下 settings API（`ctx.inject` 缺失，try/catch 跳过）、sandbox、抽取都不运行。
+- 协议：stdio newline-delimited JSON-RPC 2.0；`initialize` 回显客户端 protocolVersion；工具清单用插件 `parameters` 当 `inputSchema`；资源 `memory://<scope>/MEMORY.md`。
+- 关键坑：`readScopes()` 读的是归一化配置（`injectProject` 默认值由 `normCfg` 补），raw cfg 会让资源列举为空——mcp.mjs 里单独 `normCfg(cfg)` 一次。
+- 生命周期：MCP 进程不注册 `session/event` 之外的东西；`autoExtract/autoRecall` 显式关掉（无宿主 LLM 路由）。stdin 关闭即退出；写操作串行（`queue.then`）避免读-改-写并发。
+- 打包：`bin.dsh-zcode-memory-mcp` + `files` 含 `mcp.mjs`；`tools/check.mjs` 把它纳入零依赖 import 守卫。
+- 测试：`tests/mcp-server.mjs` 真 spawn 子进程，覆盖 initialize/list/save/read/recall/status/resources/错误码；`npm test` 31 套。
+- 发布凭据：npm 2026-09 起对 bypass-2FA token 直接 publish 会**自动转 staged publish**，`npm stage approve` 需要账号开启 2FA。2026-12-07 本机账号 `jiyicell` 仍是 2FA disabled，1.5.0/1.6.0 均已提交 GitHub，等 2FA 开启后 approve 或重发。
