@@ -86,7 +86,6 @@ CI 配置见 [`.github/workflows/ci.yml`](https://github.com/sssdex/dsh-zcode-me
 ```bash
 # npm（推荐）
 dsh plugin --profile <profile> add dsh-zcode-memory
-
 # 或 GitHub 默认分支 HEAD
 dsh plugin --profile <profile> add github:sssdex/dsh-zcode-memory
 
@@ -266,8 +265,9 @@ dsh plugin --profile <profile> add D:/DeepSeek-Workspace/dsh-zcode-memory
 
 ## 版本
 
-- **v1.7.2**（当前源码）：仅文档更新，代码与 1.7.1 一致。
-- **v1.7.1**（npm `latest`）：MCP 加固、写守卫与索引修复。1.7.0 因包含已撤下的 TOTP 生成器被 deprecate，默认安装已切到 1.7.1。
+- **v1.7.4**（npm `latest`，当前源码）：`description` 改为新定位，代码与 1.7.2 一致。
+- v1.7.3 与 1.7.4 内容相同，因 npm staged publish 的 409 冲突而补发，已 deprecate 指向 1.7.4。
+- v1.7.1：MCP 加固、写守卫与索引修复。1.7.0 因包含已撤下的 TOTP 生成器被 deprecate。
 - 变更记录与下载：[GitHub Releases](https://github.com/sssdex/dsh-zcode-memory/releases) · [npm](https://www.npmjs.com/package/dsh-zcode-memory)
 
 ## 交接
