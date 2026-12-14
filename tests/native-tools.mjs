@@ -38,6 +38,8 @@ const tools = {
     };
   },
 };
+// DSH 0.2.3+ 用 ctx.tools.getAll()；用同一份定义覆盖新路径（schemas 保留以测回退）。
+tools.getAll = tools.schemas;
 
 const reg = { sections: [], contexts: [], tools: [], commands: [], handlers: new Map() };
 const ctx = {

@@ -51,6 +51,8 @@ async function scenario({ llm, tools, signal, cfg = {} }) {
         concluded: false,
       })),
   };
+  // DSH 0.2.3+ 用 ctx.tools.getAll()；同一份定义覆盖新路径（schemas 保留以测回退）。
+  defTools.getAll = defTools.schemas;
   const ctx = {
     systemPrompt: { section: (o) => reg.sections.push(o), context: (o) => reg.contexts.push(o) },
     tools: defTools,

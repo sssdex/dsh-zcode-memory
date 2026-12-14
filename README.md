@@ -265,7 +265,8 @@ dsh plugin --profile <profile> add D:/DeepSeek-Workspace/dsh-zcode-memory
 
 ## 版本
 
-- **v1.7.4**（npm `latest`，当前源码）：`description` 改为新定位，代码与 1.7.2 一致。
+- **v1.7.5**（npm `latest`，当前源码）：兼容 DSH 0.3.0 —— `ctx.tools.schemas()` 已在 0.2.3 起移除，改用 `ctx.tools.getAll(agent)`，恢复「真工具抽取」路径（旧版 DSH 自动回退 `schemas()`）。
+- v1.7.4：`description` 改为新定位，代码与 1.7.2 一致。
 - v1.7.3 与 1.7.4 内容相同，因 npm staged publish 的 409 冲突而补发，已 deprecate 指向 1.7.4。
 - v1.7.1：MCP 加固、写守卫与索引修复。1.7.0 因包含已撤下的 TOTP 生成器被 deprecate。
 - 变更记录与下载：[GitHub Releases](https://github.com/sssdex/dsh-zcode-memory/releases) · [npm](https://www.npmjs.com/package/dsh-zcode-memory)
