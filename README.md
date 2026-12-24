@@ -18,6 +18,7 @@
 - **不绑定某个 harness**：`memoriesRoot` 只是参数，`--root D:/xxx/memories` 指向哪都行；DSH/ZCode/WorkBuddy 只是消费者，没有 ZCode 也能独立跑。
 - **token 花在刀刃上**：索引常驻、正文按需；索引按会话冻结，写记忆不会在会话中途重发 prompt 前缀；自动召回的选择器只回行号（约 10–30 token）。
 - **写入有边界**：UNC/LAN IP 别名、junction、symlink、敏感段、控制面文件、子代理、只读模式都被守卫；GBK/BOM/CRLF 不会被静默重编码。
+- **可按 Agent 预设隔离**：设置页可关闭指定预设的记忆访问；该预设不注入记忆、不自动召回或抽取，`memory_*`、`/memory`、落到记忆目录的原生 `read/grep/glob` 与直写都被拒绝，已有沙箱授权立即撤销。
 - **能自愈**：`memory_reindex` 补缺行、删悬空行、报近重复；与 ZCode 并发写同一库时用乐观并发检查，不丢外部追加的行。
 
 ## 测试与验证
@@ -26,7 +27,7 @@
 
 | 项 | 值 |
 |---|---|
-| 测试套数 | **34 套**（串行 `npm test`，任一失败即中止） |
+| 测试套数 | **35 套**（串行 `npm test`，任一失败即中止） |
 | 测试代码 | **8,112 行**（对 9,668 行源码，测试/源码 ≈ 0.84） |
 | 覆盖率 | **lines 85.43% · functions 86.89% · branches 71.89%**（c8，含子进程插桩） |
 | CI | **5 个 job 全绿**：Node 20/22/24 × Ubuntu + Windows 22，`TZ` 分 UTC 与 Asia/Shanghai |
@@ -205,12 +206,13 @@ npx -y dsh-zcode-memory --root ./memories --cwd .
 
 ## 设置页
 
-桌面版 **设置 → 记忆（ZCode 记忆）**（`settings.section` 槽位，order 83）。两个开关 + 一份清单：
+桌面版 **设置 → 记忆（ZCode 记忆）**（`settings.section` 槽位，order 83）。三项设置 + 一份清单：
 
 | 区域 | 行为 |
 |---|---|
 | 总开关 | 关闭后：停止索引/规则注入与后台抽取；所有 `memory_*` 与直写记忆一律拒绝；在途抽取被 abort；关闭期间对话不缓冲、重开不补抽；授权立即撤销。记忆文件原样保留，重开即恢复。不重建插件、不需重启 |
 | 自动召回 | 独立开关。开启后每轮真人输入跑一次选择器并注入 ≤`autoRecallMaxFiles` 条正文；关闭时 abort 在途选择器。只读，不影响写入/抽取 |
+| Agent 预设记忆访问 | 从宿主 `agentPresets` 注册表列出可用预设（显示名 / id / 说明），默认全部允许读写。关闭某个预设后：不注入规则与索引（含 agent memory），不自动召回、不自动抽取，`memory_*` 与 `/memory` 全部拒绝，`write/edit/apply_patch` 直写记忆目录内的 `.md` 和原生 `read/grep/glob` 读取记忆目录都被守卫拒绝；不授予并立即撤销该会话的记忆目录沙箱写权限。隔离期间的对话不缓冲、之后解除也不补抽 |
 | 记忆清单 | 列出 `memoriesRoot` 下**所有工作区 + 全局**的记忆，按 mtime 倒序，默认 200 条并可「加载更多」；点开正文，带搜索与刷新 |
 
 **开关语义**：写在 `<memoriesRoot>/_settings.json`。
@@ -219,6 +221,7 @@ npx -y dsh-zcode-memory --root ./memories --cwd .
 - 文件**存在但读不出**（损坏/超大/symlink/非文件）→ 按**关闭**处理（fail-closed：坏文件不能把开关悄悄打开）；
 - profile 的 `enabled: false` 是**硬关闭**：页面开关置灰，页面上只能再关不能打开；
 - 有效值 = `profile.enabled && (settings.enabled !== false)`。多进程共用时每进程最多 1 秒重读一次，切换后另一进程最多 1 秒内仍可能完成一次已在途的写入。
+- `excludedAgentPresets` 是按预设 id 保存的字符串数组（trim、去重、最多 200 项、单项 ≤200 字符）；字段存在但类型不对按坏状态文件处理（启动时 fail-closed）。预设身份优先取宿主注册表的实时组合/会话记录，再回退到 `session.header.agentPreset` 与日志的 `agent-preset/selected`。
 
 接口走同源路由 `/dsh-zcode-memory-api`，校验 TCP 对端 loopback、`Host`、`Origin`、`Sec-Fetch-Site`，POST 强制 `application/json`；非本机/跨站返回 403/415。**本机反向代理 / SSH 隧道不属于本机信任**（对端仍是 127.0.0.1，接口无 token，无法区分）。详见 [docs/LIMITS.md](https://github.com/sssdex/dsh-zcode-memory/blob/main/docs/LIMITS.md)。
 
@@ -262,6 +265,7 @@ dsh plugin --profile <profile> add D:/DeepSeek-Workspace/dsh-zcode-memory
 - **自动抽取/召回都花钱**：抽取默认 5 分钟合并一次；召回每轮一次选择器调用。压成本：`autoExtractProvider/Model` 指到便宜路由、`autoRecallSelector:"keyword"` 完全跳过选择器。
 - **自动抽取会漏细节**：只取最近一窗对话，合并窗口内的中间细节可能不落盘；重要事实请直接让模型 `memory_save`。
 - **外部只读根永不写入**；嵌套 junction/symlink 不支持；与 ZCode 并发写同一库时是最后写入者生效。
+- **预设隔离到插件与文件工具层**：被排除预设不注入、插件工具/命令拒绝、原生 `read/grep/glob` 显式指向记忆目录时拒绝、直写守卫拒绝并撤沙箱写授权；`shell`/`run_code` 任意代码与已进入模型上下文的历史消息无法由插件追溯，强隔离需配合 DSH 沙箱/权限。MCP stdio 没有 DSH Agent 预设上下文，不受此名单影响。
 
 ## 版本
 

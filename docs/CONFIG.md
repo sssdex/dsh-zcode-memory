@@ -77,6 +77,8 @@ profile 配置示例：
     recallTopK: 5
 ```
 
+设置页偏好另存于 `<memoriesRoot>/_settings.json`（不属于 profile 配置）：布尔开关 `enabled` / `autoRecall`，以及不读取、不写入记忆的 Agent 预设 id 数组 `excludedAgentPresets`。该名单只在 DSH 会话里按 Agent 预设生效；MCP stdio 没有预设上下文，不会应用它。
+
 ## 与 ZCode 原生对齐度
 
 | 项 | 原生 | 本插件 |

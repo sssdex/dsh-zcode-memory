@@ -97,6 +97,14 @@ window.__ModuleLoader__.load({
       'recall.masterOff': '总开关关闭时自动召回不会运行。',
       'recall.preferenceOnBlocked': '偏好：开；但 profile 配置把自动召回硬关闭了，改回 profile 后生效。',
 
+      'presets.label': 'Agent 预设记忆访问',
+      'presets.hint': '默认所有预设都能读取和写入记忆。关闭某个预设后，该预设的会话不会注入记忆或自动召回，也不会自动抽取写入；memory_* 工具、/memory 命令和直接写入记忆文件都会被拒绝。其它预设不受影响。',
+      'presets.allow': '允许 {name} 读取和写入记忆',
+      'presets.denied': '已禁止读写',
+      'presets.unregistered': '当前注册表未提供',
+      'presets.broken': '预设加载异常',
+      'presets.empty': '当前没有从 Agent 预设注册表读到可用预设。',
+
       'list.title': '记忆清单',
       'list.hint': '这里列出所有工作区和全局的记忆，按更新时间倒序；模型注入只覆盖当前工作区（以及按配置开启的全局），所以页面条数可能多于模型可见条数。默认显示最新 200 条，可「加载更多」；点一行展开正文。',
       'list.refresh': '刷新',
@@ -162,6 +170,14 @@ window.__ModuleLoader__.load({
       'recall.pending': 'Saving…',
       'recall.masterOff': 'Auto-recall does not run while memory is off.',
       'recall.preferenceOnBlocked': 'Preference: on; the profile config hard-disables auto-recall. It takes effect once the profile is restored.',
+
+      'presets.label': 'Memory access by agent preset',
+      'presets.hint': 'By default every preset can read and write memory. Turn off a preset to make its sessions skip memory injection and auto-recall, stop auto-extraction writes, and reject memory_* tools, the /memory command, and direct writes to memory files. Other presets are unaffected.',
+      'presets.allow': 'Allow {name} to read and write memory',
+      'presets.denied': 'Read/write blocked',
+      'presets.unregistered': 'Not in current registry',
+      'presets.broken': 'Preset failed to load',
+      'presets.empty': 'No presets are available from the agent preset registry.',
 
       'list.title': 'Memories',
       'list.hint': 'Lists workspace and global memories across all workspaces, newest first. Model injection only covers the current workspace (and global when enabled), so this page can show more than the model sees. The newest 200 load first; use “Load more” for older ones. Click a row to read the body.',
@@ -276,6 +292,15 @@ window.__ModuleLoader__.load({
 .dsh-zmem-moreBtn:hover:not(:disabled){border-color:var(--dsw-alias-border-l3)}
 .dsh-zmem-moreBtn:disabled{opacity:.6;cursor:default}
 .dsh-zmem-note{color:var(--dsw-alias-label-tertiary,var(--dsw-alias-label-secondary));font-size:11px}
+
+.dsh-zmem-presetList{display:flex;flex-direction:column;margin:0;padding:0;list-style:none}
+.dsh-zmem-presetRow{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:9px 2px;border-top:1px solid var(--dsw-alias-separator-primary,var(--dsw-alias-border-l1))}
+.dsh-zmem-presetRow:first-child{border-top:0}
+.dsh-zmem-presetText{display:flex;flex-direction:column;gap:2px;min-width:0}
+.dsh-zmem-presetName{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-weight:600}
+.dsh-zmem-presetId{color:var(--dsw-alias-label-secondary);font:11px/16px "Cascadia Code",Consolas,monospace;overflow-wrap:anywhere}
+.dsh-zmem-presetDesc{margin:0;color:var(--dsw-alias-label-secondary);font-size:11px;line-height:16px;overflow-wrap:anywhere}
+.dsh-zmem-presetDenied{color:var(--dsw-alias-state-error-primary)}
 
 .dsh-zmem-status{font-size:11px;color:var(--dsw-alias-label-secondary);min-height:16px}
 .dsh-zmem-error{color:var(--dsw-alias-state-error-primary)}
@@ -505,6 +530,34 @@ window.__ModuleLoader__.load({
         })
       }
 
+      // Agent 预设访问开关：switch 打开 = 允许读写，关闭 = 加入 excludedAgentPresets。
+      // 不新增 useState，沿用 pending/saved/failure 与 reqRef 请求代际，避免在途 GET 覆盖新状态。
+      const togglePreset = (presetId) => {
+        const current = viewRef.current
+        if (pending || current === null) return
+        const id = (reqRef.current += 1)
+        const excluded = Array.isArray(current.excludedAgentPresets) ? current.excludedAgentPresets : []
+        const next = excluded.includes(presetId)
+          ? excluded.filter((x) => x !== presetId)
+          : [...excluded, presetId]
+        setPending(true)
+        setSaved(false)
+        setFailure('')
+        postState({ excludedAgentPresets: next }).then((body) => {
+          if (!mounted.current || id !== reqRef.current) return
+          setView((prev) => (prev ? { ...prev, ...body } : prev))
+          setSaved(true)
+        }, (error) => {
+          if (!mounted.current || id !== reqRef.current) return
+          setFailure(t('page.saveFailed', { message: errorText(error, t) }))
+        }).finally(() => {
+          if (mounted.current) {
+            setPending(false)
+            setLoadingMore(false)
+          }
+        })
+      }
+
       if (failure !== '' && view === null) {
         return h('div', { className: 'dsh-zmem-page' }, [
           h('div', { key: 'banner', className: 'dsh-zmem-banner' }, [
@@ -545,6 +598,28 @@ window.__ModuleLoader__.load({
             : view.configAutoRecall === false && view.stateAutoRecall === true
               ? t('recall.preferenceOnBlocked')
               : t('recall.stateOff')
+
+      const excludedPresets = Array.isArray(view.excludedAgentPresets) ? view.excludedAgentPresets : []
+      const excludedPresetSet = new Set(excludedPresets)
+      const registeredPresets = Array.isArray(view.availableAgentPresets) ? view.availableAgentPresets : []
+      const registeredPresetIds = new Set(registeredPresets.map((p) => p.id))
+      // 已保存但注册表里暂时没有的 ID 也要显示（否则用户没地方把它加回来）。
+      const presetRows = [
+        ...registeredPresets.map((p) => ({
+          id: String(p.id),
+          name: p.name ? String(p.name) : String(p.id),
+          description: p.description ? String(p.description) : '',
+          broken: p.broken === true,
+          unregistered: false,
+        })),
+        ...excludedPresets.filter((id) => !registeredPresetIds.has(id)).map((id) => ({
+          id: String(id),
+          name: String(id),
+          description: '',
+          broken: false,
+          unregistered: true,
+        })),
+      ]
 
       return h('div', { className: 'dsh-zmem-page' }, [
         h('div', { key: 'head', className: 'dsh-zmem-pageHead' }, [
@@ -628,6 +703,51 @@ window.__ModuleLoader__.load({
             }, h('span', { key: 'thumb', className: 'dsh-zmem-thumb', 'aria-hidden': 'true' })),
           ]),
           h('p', { key: 'state', className: 'dsh-zmem-cardHint' }, recallStateLine),
+        ]),
+
+        // ---- 按 Agent 预设隔离记忆读写 ----
+        h('section', { key: 'presets', className: 'dsh-zmem-card' }, [
+          h('div', { key: 'copy' }, [
+            h('div', { key: 'title', className: 'dsh-zmem-cardTitle' }, t('presets.label')),
+            h('p', { key: 'hint', className: 'dsh-zmem-cardHint' }, t('presets.hint')),
+          ]),
+          presetRows.length === 0
+            ? h('p', { key: 'empty', className: 'dsh-zmem-cardHint' }, t('presets.empty'))
+            : h('ul', { key: 'list', className: 'dsh-zmem-presetList' }, presetRows.map((p) => {
+                const blocked = excludedPresetSet.has(p.id)
+                return h('li', { key: p.id, className: 'dsh-zmem-presetRow' }, [
+                  h('div', { key: 'text', className: 'dsh-zmem-presetText' }, [
+                    h('div', { key: 'name', className: 'dsh-zmem-presetName' }, [
+                      h('span', { key: 'label' }, p.name),
+                      blocked
+                        ? h('span', { key: 'denied', className: 'dsh-zmem-badge dsh-zmem-presetDenied' }, t('presets.denied'))
+                        : null,
+                      p.unregistered
+                        ? h('span', { key: 'unreg', className: 'dsh-zmem-badge' }, t('presets.unregistered'))
+                        : null,
+                      p.broken
+                        ? h('span', { key: 'broken', className: 'dsh-zmem-badge dsh-zmem-presetDenied' }, t('presets.broken'))
+                        : null,
+                    ]),
+                    p.name !== p.id
+                      ? h('code', { key: 'id', className: 'dsh-zmem-presetId' }, p.id)
+                      : null,
+                    p.description
+                      ? h('p', { key: 'desc', className: 'dsh-zmem-presetDesc' }, p.description)
+                      : null,
+                  ]),
+                  h('button', {
+                    key: 'switch',
+                    type: 'button',
+                    role: 'switch',
+                    'aria-checked': blocked ? 'false' : 'true',
+                    'aria-label': t('presets.allow', { name: p.name }),
+                    className: 'dsh-zmem-switch',
+                    disabled: pending,
+                    onClick: () => togglePreset(p.id),
+                  }, h('span', { key: 'thumb', className: 'dsh-zmem-thumb', 'aria-hidden': 'true' })),
+                ])
+              })),
         ]),
 
         // ---- 记忆清单 ----
