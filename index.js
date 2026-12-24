@@ -46,6 +46,7 @@ import { registerAutoRemember, registerMemoryCommand, registerSandboxGrants, reg
 import { extractStatePath, registerAutoExtract } from "./lib/extract.mjs";
 import { registerAutoRecall } from "./lib/autorecall.mjs";
 import { agentHasWriteTools, agentMemoryRoot, buildAgentMemoryIndex, buildAgentMemoryRules, buildNativeMemoryIndex, buildNativeMemoryRules, buildPluginMemoryIndex, buildPluginMemoryRules } from "./lib/sections.mjs";
+import { bindPresetRegistry, isPresetExcluded, memoryAccessDenied } from "./lib/preset-gate.mjs";
 export { name, inject } from "./lib/base.mjs";
 // 注入文本的 memo key：只取会改变输出的输入（cwd、开关、索引文件 mtime/size）。
 // 取不到 stat 或出现异常就回空 key（不命中缓存），避免把「文件刚创建」挡在缓存后面。
@@ -57,12 +58,15 @@ export function promptMemoBaseParts(cfg, context) {
   const session = context?.agent?.session;
   if (!cfg.enabled || isSubagentSession(session)) return null;
   const cwd = session?.header?.cwd;
+  const preset = String(session?.header?.agentPreset || "");
+  // 被排除的预设整段都不注入：不缓存空结果，也不参与其它会话的 memo。
+  if (isPresetExcluded(cfg, preset)) return null;
   // agentPreset 必须进 key：agentMemoryName 留空时，段文本取决于每个会话的 preset；
   // 两个同 cwd 会话在 200ms 内先后求值，否则会把 12KB 的 agent memory 段串给对方。
   const parts = [
     String(cwd || ""),
     expandHome(cfg.memoriesRoot),
-    String(session?.header?.agentPreset || ""),
+    preset,
     cfg.promptStyle,
     cfg.injectDate ? "d1" : "d0",
     cfg.injectProject ? "p1" : "p0",
@@ -92,6 +96,8 @@ export function promptMemoBaseParts(cfg, context) {
     cfg.agentMemoryScope,
     cfg.agentMemoryStorageRoot,
     cfg.agentMemoryName,
+    // 排除名单会改变注入是否为空：热更新后 200ms 内的 memo 必须失效。
+    [...(Array.isArray(cfg.excludedAgentPresets) ? cfg.excludedAgentPresets : [])].sort().join("~"),
   ];
   return { cwd, parts };
 }
@@ -125,6 +131,27 @@ export function promptMemoKey(cfg, context) {
 }
 
 export function apply(ctx, config) {
+  // agentPresets 是 DSH 0.3.x 的可选宿主服务，常驻在独立的组隔离域：根 ctx.get 在
+  // 真机上可能拿不到注册表（设置页会看不到预设）。用可选注入捕获服务，供预设列表
+  // 与实时作用域判定共用；没有该服务的旧宿主自动跳过，header 兜底照常工作。
+  let injectedPresetRegistry = null;
+  bindPresetRegistry(ctx, () => injectedPresetRegistry);
+  try {
+    if (typeof ctx.inject === "function") {
+      ctx.inject(["agentPresets"], (scoped) => {
+        injectedPresetRegistry = scoped?.agentPresets || null;
+        try {
+          scoped?.effect?.(() => () => {
+            if (injectedPresetRegistry === scoped.agentPresets) injectedPresetRegistry = null;
+          });
+        } catch {
+          /* 失败不影响注册表句柄本身 */
+        }
+      });
+    }
+  } catch {
+    /* 宿主没有可选注入能力：保留回退路径 */
+  }
   // 设置页开关：_settings.json 的 enabled 只用来「再关一层」，不能推翻 profile 的 enabled:false。
   // 运行中每秒最多 stat 一次文件：desktop/headless/TUI 可能共用同一个 memoriesRoot，
   // 只在 apply 时读一次会让另一个进程的开关永远不生效。
@@ -138,6 +165,8 @@ export function apply(ctx, config) {
     enabled: initial.error ? false : initial.enabled,
     // autoRecall 是独立偏好：创建/坏文件时 null = 跟随 profile；总开关关闭时它无所谓。
     autoRecall: initial.error ? null : initial.autoRecall,
+    // 不读写记忆的 Agent 预设 ID 列表（规范化后保存）；坏状态文件启动时仍按总开关关闭处理。
+    excludedAgentPresets: initial.error ? [] : [...(initial.excludedAgentPresets || [])],
     error: initial.error,
   };
   const stateSig = () => {
@@ -167,6 +196,17 @@ export function apply(ctx, config) {
       abortActiveRecalls();
     }
   }
+  // 排除名单变化（本进程 POST 或另一进程改文件）：立即重算 sandbox 授权，
+  // 并中止在途抽取/召回。真正的落盘与注入处还会重读状态再做一次兜底检查。
+  function afterExclusionsChanged() {
+    try {
+      sandboxHooks.refresh?.(toggle.enabled !== false);
+    } catch {
+      /* noop */
+    }
+    abortActiveExtractions();
+    abortActiveRecalls();
+  }
   const refreshToggle = (force) => {
     const now = Date.now();
     if (!force && now - lastCheck < 1000) return;
@@ -176,12 +216,14 @@ export function apply(ctx, config) {
     const next = readSettingsState(normCfg(config));
     const wasOff = toggle.enabled === false;
     const wasRecallOff = toggle.autoRecall === false;
+    const wasExcluded = (toggle.excludedAgentPresets || []).join("\u0000");
     if (next.missing) {
       // 从没设置过 → 跟随 profile；外部删除了已有文件 → 保持上一次的选择，
       // 不能让「删文件」变成悄悄打开记忆。
       if (lastSig === "") {
         toggle.enabled = null;
         toggle.autoRecall = null;
+        toggle.excludedAgentPresets = [];
         toggle.error = "";
       }
     } else if (next.error) {
@@ -190,12 +232,14 @@ export function apply(ctx, config) {
     } else {
       toggle.enabled = next.enabled;
       toggle.autoRecall = next.autoRecall;
+      toggle.excludedAgentPresets = [...(next.excludedAgentPresets || [])];
       toggle.error = "";
     }
     lastSig = sig;
     const isOff = toggle.enabled === false;
     // 另一个进程改了开关：本进程也要立刻撤/补授权并 abort 在途抽取。
     if (isOff !== wasOff) afterToggle(!isOff);
+    if ((toggle.excludedAgentPresets || []).join("\u0000") !== wasExcluded) afterExclusionsChanged();
     // 另一个进程关掉自动召回：abort 在途选择器，避免关闭后仍注入。
     if (!wasRecallOff && toggle.autoRecall === false) abortActiveRecalls();
   };
@@ -210,6 +254,7 @@ export function apply(ctx, config) {
     c.configAutoRecall = profileRecall;
     if (profileRecall === false) c.autoRecall = false;
     else if (typeof toggle.autoRecall === "boolean") c.autoRecall = toggle.autoRecall;
+    c.excludedAgentPresets = [...(toggle.excludedAgentPresets || [])];
     return c;
   };
   // sessionLog 创建时要读持久化游标：这里记下本 profile 的状态文件路径。
@@ -246,6 +291,8 @@ export function apply(ctx, config) {
       const c = readCfg();
       const toolDependent = c.writeEnabled && (c.promptStyle === "native" || c.agentMemoryEnabled);
       const baseKey = keyFn(c, context);
+      // 预设排除（含注册表才能解析出的情形）不缓存：每次都直接求值，空结果不会串给别的会话。
+      if (memoryAccessDenied(c, ctx, context?.agent)) return fn(context);
       const key = baseKey && toolDependent
         ? `${baseKey}|wt${agentHasWriteTools(ctx, context?.agent) ? 1 : 0}`
         : baseKey;
@@ -315,6 +362,7 @@ export function apply(ctx, config) {
     return parts.join("\n\n");
   };
   const indexText = (c, context) => {
+    if (memoryAccessDenied(c, ctx, context?.agent)) return "";
     if (c.indexRefresh !== "session") return buildIndexText(c, context);
     const session = context?.agent?.session;
     const sid = sessionIdOf(session);
@@ -359,6 +407,8 @@ export function apply(ctx, config) {
     if (!c.enabled) return "";
     // 子代理拿不到记忆：ZCode 原生同样不给 subagent 项目记忆，避免委派过程被当成本项目事实。
     if (isSubagentSession(context?.agent?.session)) return "";
+    // 被排除的 Agent 预设：不注入规则/提示，连 agent memory 段也一并跳过。
+    if (memoryAccessDenied(c, ctx, context?.agent)) return "";
     const cwd = context?.agent?.session?.header?.cwd;
     const hasWrite = agentHasWriteTools(ctx, context?.agent);
     const parts = [];
@@ -428,6 +478,8 @@ export function apply(ctx, config) {
     async execute(args, exec) {
       const c = readCfg();
       if (!c.enabled) return { ok: false, message: "zcode-memory is disabled in settings." };
+      const presetDenied = memoryAccessDenied(c, ctx, exec?.agent);
+      if (presetDenied) return { ok: false, message: presetDenied, matches: [] };
       const cwd = exec?.agent?.session?.header?.cwd;
       const query = String(args?.query ?? "").trim().slice(0, 2000);
       if (!query) return { ok: false, message: "query 不能为空。" };
@@ -522,6 +574,8 @@ export function apply(ctx, config) {
     async execute(args, exec) {
       const c = readCfg();
       if (!c.enabled) return { ok: false, message: "zcode-memory is disabled in settings." };
+      const presetDenied = memoryAccessDenied(c, ctx, exec?.agent);
+      if (presetDenied) return { ok: false, message: presetDenied, matches: [] };
       const cwd = exec?.agent?.session?.header?.cwd;
       const want = String(args?.name ?? "").trim().slice(0, 300);
       if (!want) return { ok: false, message: "name 不能为空。" };
@@ -624,5 +678,5 @@ export function apply(ctx, config) {
   registerExternalStamping(ctx, readCfg, { bumpIndexEpoch });
   registerSubagentGuard(ctx, readCfg);
   // 设置页：展示记忆 + 开关（依赖 webServer，缺失时静默降级）。
-  registerSettingsApi(ctx, readCfg, toggle, { refresh: refreshToggle, afterToggle });
+  registerSettingsApi(ctx, readCfg, toggle, { refresh: refreshToggle, afterToggle, afterExclusionsChanged });
 }

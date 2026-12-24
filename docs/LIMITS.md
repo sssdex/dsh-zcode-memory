@@ -41,8 +41,9 @@
 - **真工具路径的运行时失败**：路由接受 `tools` 但持续返回 `finish=error/max-tokens` 时不会自动降级（避免把瞬时故障误判为不支持）；游标不推进、按退避重试，可在 `/memory status` 看到 `lastError`。确认路由不支持 tools 后设 `autoExtractNativeTools: false`。旧版 DSH 的单调用 `execute` 形状会被自动探测并永久退回 JSON 模式。
 - **超长记忆不 replace**：旧正文超过 12,000 字符时 `replace` 直接跳过（`replace target too long`），避免只看到截断后的旧正文就整段覆盖、丢掉尾部事实；`update`（只合并）不受此限制。
 - **子代理隔离只到工具层**：`memory_*`、`memory_reindex`、`write/edit/apply_patch` 写记忆根都会拒绝，但 `bash`/`pwsh` 重定向、`run_code` 这类任意代码无法在插件层可靠解析；读类工具也不拦。要更强隔离，应在 DSH 的沙箱/文件系统策略层限制，而不是靠记忆插件。
+- **Agent 预设隔离的边界**：设置页关闭某预设后，该预设的会话不注入规则/索引（含 agent memory）、不自动召回/自动抽取；全部 `memory_*` 与 `/memory` 拒绝；`write/edit/apply_patch` 直写记忆目录内的 `.md`、原生 `read/grep/glob` 的显式路径参数指向记忆目录（主根、`extraReadRoots`、启用的 agent-memory 根）都会被 pre-execute 拒绝；`sandboxPolicy` 记忆目录写授权被撤销。隔离期消息不缓冲，解除后不补抽。仍无法可靠拦截 `shell`/`run_code` 中任意代码对文件的读取或写入，且已经进入模型上下文的历史消息不会追溯删除；MCP stdio 没有 Agent 预设上下文，不受 `excludedAgentPresets` 影响。
 - **依赖 `dsh-llm`**：`inject` 声明了 `llm`；没有挂载 dsh-llm 的最小 profile 会连只读记忆一起不加载（DSH base profile 都带 llm）。
-- **设置页只覆盖开关与清单**：`settings.section`（`client.js`）提供总开关、自动召回开关与只读清单；`Config` 的其它参数仍需改 profile。
+- **设置页覆盖开关、预设隔离与清单**：`settings.section`（`client.js`）提供总开关、自动召回开关、按 Agent 预设控制记忆读写与只读清单；`Config` 的其它参数仍需改 profile。
 - **查看器是静态导出**：`/memory export` 生成 HTML（所有工作区 + 搜索 + 正文预览），不是 ZCode 那种内嵌面板。
 - **召回以「索引 + memory_read」为主**：口语直查 `memory_recall` 的 top-3 约 70–85%，靠索引标题辨认 + 模型改写查询兜底；不是向量检索。
 - 同一 query 不去重：重复调用会重复返回。

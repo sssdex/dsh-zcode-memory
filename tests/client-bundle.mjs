@@ -277,6 +277,32 @@ if (captured) {
         const disabledTree = renderWith({ ...view, enabled: false, configEnabled: false });
         const sw = findClass(disabledTree, "dsh-zmem-switch");
         ok(sw && sw.props.disabled === true, "config hard-off must disable the switch", sw && sw.props.disabled);
+
+        // Agent 预设开关：打开=允许（默认），关闭=禁止读写；注册表缺失但已保存的预设仍显示以便恢复。
+        const presetTree = renderWith({
+          ...view,
+          excludedAgentPresets: ["codex-ptc-lite", "retired-preset"],
+          availableAgentPresets: [
+            { id: "standard", name: "Standard", description: "Default preset" },
+            { id: "codex-ptc-lite", name: "Codex-PTC-lite", description: "PTC coding preset" },
+          ],
+        });
+        const presetSwitches = findAllClass(presetTree, "dsh-zmem-switch");
+        eq(presetSwitches.length, 5, "preset card adds one switch per registered or saved-excluded preset");
+        const presetRows = findAllClass(presetTree, "dsh-zmem-presetRow");
+        eq(presetRows.length, 3, "two registered presets plus one unregistered saved exclusion");
+        if (presetRows.length === 3) {
+          const swOf = (row) => findClass(row, "dsh-zmem-switch");
+          eq(swOf(presetRows[0])?.props["aria-checked"], "true", "allowed preset switch is on");
+          eq(swOf(presetRows[1])?.props["aria-checked"], "false", "excluded preset switch is off");
+          eq(swOf(presetRows[2])?.props["aria-checked"], "false", "saved exclusion missing from registry stays off");
+          eq(swOf(presetRows[0])?.props["aria-label"], "presets.allow", "preset switch uses the translated allow label");
+          ok(!findClassHas(presetRows[0], "dsh-zmem-presetDenied"), "allowed preset has no blocked badge");
+          ok(!!findClassHas(presetRows[1], "dsh-zmem-presetDenied"), "excluded preset shows blocked badge");
+          ok(!!findClassHas(presetRows[2], "dsh-zmem-presetDenied"), "unregistered saved exclusion shows blocked badge");
+          ok(!!findClass(presetRows[2], "dsh-zmem-badge"), "unregistered saved exclusion shows unregistered badge");
+          ok(!findClass(presetRows[1], "dsh-zmem-badge"), "registered excluded preset has no unregistered badge");
+        }
       } catch (e) {
         fails.push(`loaded component render threw: ${e && e.message}`);
       }
