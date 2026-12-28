@@ -239,6 +239,7 @@ npx -y dsh-zcode-memory --root ./memories --cwd .
 | `indexBudgetChars` / `indexMaxLines` | `25000` / `200` | 索引字符/行上限；`0` = 不限 |
 | `indexRefresh` | `"session"` | 索引按会话冻结，避免中途重发 prompt 前缀 |
 | `promptStyle` | `"native"` | `native` 逐字符复刻 ZCode；`plugin` 中文指引 |
+| `descriptionMaxChars` | `500` | 新记忆摘要/hook 的硬上限；控体积可设 `80`（建议写 60–80 字） |
 | `autoExtract` | `true` | 回合结束后台抽取；`false` 只靠模型主动 `memory_save` |
 | `autoExtractMinIntervalMs` | `300000` | 抽取合并窗口（5 分钟）；`0` = 每回合都抽 |
 | `autoRecall` | `false` | 每轮自动召回；设置页可单独开关 |
