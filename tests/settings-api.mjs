@@ -68,12 +68,14 @@ function makeCtx() {
     },
     llm: { stream: async function* () {} },
     inject(names, cb) {
-      ok(Array.isArray(names) && names.includes("webServer"), "must inject webServer", names);
+      ok(Array.isArray(names) && (names.includes("webServer") || names.includes("agentPresets")),
+        "inject names must be webServer or agentPresets", names);
       const scoped = {
-        webServer: { register: (r) => { reg.route = r; return () => {}; } },
         effect: (fn) => fn(),
         logger: { warn: (m) => reg.warns.push(String(m)) },
       };
+      if (names.includes("webServer")) scoped.webServer = { register: (r) => { reg.route = r; return () => {}; } };
+      if (names.includes("agentPresets")) scoped.agentPresets = { list: async () => [{ id: "standard" }] };
       cb(scoped);
     },
     logger: { warn: (m) => reg.warns.push(String(m)) },
